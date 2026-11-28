@@ -6,6 +6,12 @@ MatchRoute помогает проверить и обработать игро�
 
 Это самостоятельная Windows-версия на основе [fnport](https://github.com/YUNGSLXRD/fnport) от YUNGSLXRD, базовый коммит [5fa4656](https://github.com/YUNGSLXRD/fnport/commit/5fa4656b9d8e8c86dc06bdde83be6fedf8356337). Проект не связан с Epic Games.
 
+## Скриншоты
+
+![Главная вкладка «Обзор» с состоянием маршрутизации и пингом до серверов Epic](docs/img/matchroute-overview.jpg)
+
+![Вкладка «Подключения» с выбором профиля и правилами для сервисов Epic](docs/img/matchroute-connections.jpg)
+
 ## Запуск
 
 1. Скачайте **MatchRoute-v…-windows-x64-setup.exe** со [страницы релизов](https://github.com/kabachok-hub/matchroute/releases) и запустите установщик.
@@ -31,7 +37,7 @@ MatchRoute помогает проверить и обработать игро�
 Для сборки из исходников на Windows x64 нужны PowerShell 7, Go 1.26.10 и NSIS 3.13. Команды `go` и `makensis` должны быть доступны в `PATH`.
 
 ```powershell
-pwsh -File windows/build-matchroute.ps1 -Version v0.1.4
+pwsh -File windows/build-matchroute.ps1 -Version v0.1.5
 ```
 
 Скрипт проверяет хеши сторонних архивов, собирает sing-box из зафиксированной ревизии, запускает проверки Go и создаёт установщик и файл контрольной суммы в **windows/dist**.
