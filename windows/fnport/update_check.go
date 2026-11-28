@@ -23,9 +23,10 @@ type releaseUpdate struct {
 }
 
 type githubRelease struct {
-	Tag    string `json:"tag_name"`
-	Draft  bool   `json:"draft"`
-	Assets []struct {
+	Tag        string `json:"tag_name"`
+	Draft      bool   `json:"draft"`
+	Prerelease bool   `json:"prerelease"`
+	Assets     []struct {
 		Name  string `json:"name"`
 		URL   string `json:"browser_download_url"`
 		State string `json:"state"`
@@ -96,7 +97,7 @@ func newestInstaller(releases []githubRelease, current string) *releaseUpdate {
 	for _, release := range releases {
 		tag := strings.TrimPrefix(release.Tag, "matchroute-")
 		remote, ok := strings.CutPrefix(tag, "v")
-		if release.Draft || !ok || !newerSemver(remote, current) ||
+		if release.Draft || release.Prerelease || !ok || !newerSemver(remote, current) ||
 			(best != nil && !newerSemver(remote, best.version)) {
 			continue
 		}

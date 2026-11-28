@@ -31,14 +31,18 @@ func echo(t *testing.T) {
 	}()
 }
 
-func TestProbeAndPing(t *testing.T) {
+func TestProbeDetectsFrozenFlows(t *testing.T) {
 	echo(t)
 	host := netip.MustParseAddr("127.0.0.1")
 	rs, err := Probe(host, 2, nil, 0)
 	if err != nil || len(rs) != 2 || Count(rs, "frozen") != 2 {
 		t.Fatalf("probe %v %v", rs, err)
 	}
-	if rtt := Ping(host, 3); rtt <= 0 {
+}
+
+func TestPingReceivesLoopbackReply(t *testing.T) {
+	echo(t)
+	if rtt := Ping(netip.MustParseAddr("127.0.0.1"), 3); rtt <= 0 {
 		t.Fatal("no ping reply")
 	}
 }

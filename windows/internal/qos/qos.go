@@ -194,7 +194,8 @@ func Ping(host netip.Addr, packets int) time.Duration {
 			}
 			seq := int(binary.BigEndian.Uint16(buf[2:4]))
 			if seq <= i {
-				rtt := time.Since(sent[seq])
+				// A reply can arrive within the same clock tick. Zero means no reply.
+				rtt := max(time.Since(sent[seq]), time.Nanosecond)
 				if best == 0 || rtt < best {
 					best = rtt
 				}

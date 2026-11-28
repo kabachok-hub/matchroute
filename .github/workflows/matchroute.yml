@@ -1,0 +1,76 @@
+name: MatchRoute Windows installer
+
+on:
+  push:
+    tags: ['matchroute-v*']
+  workflow_dispatch:
+    inputs:
+      version:
+        description: 'Installer version (for example, v0.1.4)'
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  windows:
+    runs-on: windows-2025
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: actions/setup-go@924ae3a1cded613372ab5595356fb5720e22ba16 # v6.5.0
+        with:
+          go-version: '1.26.10'
+          cache-dependency-path: windows/go.sum
+      - name: Build Windows installer
+        shell: pwsh
+        env:
+          MATCHROUTE_VERSION_INPUT: ${{ inputs.version }}
+        run: |
+          $version = if ($env:GITHUB_REF_TYPE -eq 'tag') {
+              $env:GITHUB_REF_NAME -replace '^matchroute-', ''
+          } else {
+              $env:MATCHROUTE_VERSION_INPUT
+          }
+          if ($version -notmatch '^v\d+\.\d+\.\d+$') { throw 'Expected a version such as v0.1.4.' }
+          $archive = Join-Path $env:RUNNER_TEMP 'nsis-3.13.zip'
+          Invoke-WebRequest -Uri 'https://downloads.sourceforge.net/project/nsis/NSIS%203/3.13/nsis-3.13.zip' -OutFile $archive
+          if ((Get-FileHash -LiteralPath $archive).Hash -ne 'BA63DFFC4410EE89193E1CB5A41989991BD77C61068DA17E3156D136B7B0B3D8') {
+              throw 'NSIS archive SHA-256 mismatch.'
+          }
+          Expand-Archive -LiteralPath $archive -DestinationPath $env:RUNNER_TEMP
+          $nsis = Join-Path $env:RUNNER_TEMP 'nsis-3.13/makensis.exe'
+          & ./windows/build-matchroute.ps1 -Version $version -MakeNSIS $nsis -OutputDirectory dist/matchroute-release
+      - name: Check Windows networking helpers
+        working-directory: windows
+        run: go test -count=1 ./internal/...
+      - name: Verify installer and uninstaller
+        working-directory: windows
+        shell: pwsh
+        run: |
+          $setup = Get-ChildItem -LiteralPath dist/matchroute-release -Filter '*-setup.exe' -File
+          $install = Join-Path $env:ProgramFiles 'MatchRoute'
+          if (Test-Path -LiteralPath $install) { throw 'MatchRoute is already installed on the runner.' }
+          $result = Start-Process -FilePath $setup.FullName -ArgumentList '/S' -WindowStyle Hidden -Wait -PassThru
+          $uninstaller = Join-Path $install 'Uninstall.exe'
+          try {
+              if ($result.ExitCode -ne 0) { throw "Installer exited with $($result.ExitCode)." }
+              $env:MATCHROUTE_TEST_INSTALLED_EXE = Join-Path $install 'MatchRoute.exe'
+              Get-Item -LiteralPath $env:MATCHROUTE_TEST_INSTALLED_EXE -ErrorAction Stop | Out-Null
+              go test -count=1 ./fnport -run '^TestStartupSchedulerLifecycle$' -v
+              if ($LASTEXITCODE -ne 0) { throw 'Scheduled task test failed.' }
+          } finally {
+              if (Test-Path -LiteralPath $uninstaller) {
+                  $result = Start-Process -FilePath $uninstaller -ArgumentList '/S' -WindowStyle Hidden -Wait -PassThru
+                  if ($result.ExitCode -ne 0) { throw "Uninstaller exited with $($result.ExitCode)." }
+              }
+          }
+          if (Test-Path -LiteralPath $env:MATCHROUTE_TEST_INSTALLED_EXE) { throw 'MatchRoute.exe was left behind.' }
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: MatchRoute-Windows-x64
+          path: |
+            windows/dist/matchroute-release/*-setup.exe
+            windows/dist/matchroute-release/SHA256SUMS.txt
+          if-no-files-found: error

@@ -488,6 +488,14 @@ func (v *view) header(gtx C) D {
 					})
 				}),
 				layout.Rigid(func(gtx C) D {
+					if updateInfo.Load() == nil {
+						return D{}
+					}
+					return layout.Inset{Bottom: 10, Left: 24, Right: 24}.Layout(gtx, func(gtx C) D {
+						return v.label(12, colMuted, "Перед установкой закройте MatchRoute через значок в трее.").Layout(gtx)
+					})
+				}),
+				layout.Rigid(func(gtx C) D {
 					return layout.Inset{Left: 24, Right: 24, Bottom: 10}.Layout(gtx, v.navigation)
 				}),
 			)

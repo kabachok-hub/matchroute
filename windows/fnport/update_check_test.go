@@ -24,13 +24,13 @@ func TestNewestInstaller(t *testing.T) {
 	}
 	got := newestInstaller(releases, "0.1.3")
 	want := releaseUpdate{
-		version: "0.1.5",
-		setup:   releaseDownloads + "matchroute-v0.1.5/MatchRoute-v0.1.5-windows-x64-setup.exe",
+		version: "0.1.4",
+		setup:   releaseDownloads + "matchroute-v0.1.4/MatchRoute-v0.1.4-windows-x64-setup.exe",
 	}
 	if got == nil || *got != want {
 		t.Fatalf("update = %+v, want %+v", got, want)
 	}
-	if got := newestInstaller(releases, "0.1.5"); got != nil {
-		t.Fatalf("same version, drafts and incomplete releases must be ignored: %+v", got)
+	if got := newestInstaller(releases, "0.1.4"); got != nil {
+		t.Fatalf("same version, prereleases, drafts and incomplete releases must be ignored: %+v", got)
 	}
 }
