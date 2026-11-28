@@ -52,7 +52,8 @@ jobs:
           if (-not $downloaded) { throw 'Could not download the verified NSIS archive.' }
           Expand-Archive -LiteralPath $archive -DestinationPath $env:RUNNER_TEMP
           $nsis = Join-Path $env:RUNNER_TEMP 'nsis-3.13/makensis.exe'
-          & ./windows/build-matchroute.ps1 -Version $version -MakeNSIS $nsis -OutputDirectory dist/matchroute-release
+          $go = (Get-Command go -CommandType Application | Select-Object -First 1).Source
+          & ./windows/build-matchroute.ps1 -Version $version -Go $go -MakeNSIS $nsis -OutputDirectory dist/matchroute-release
       - name: Check Windows networking helpers
         working-directory: windows
         run: go test -count=1 ./internal/...
