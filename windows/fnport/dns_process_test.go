@@ -62,4 +62,8 @@ func TestSelectedProcessDNS(t *testing.T) {
 	if len(b.addedRoutes) != 0 || b.leases.ServiceOf(netip.MustParseAddr("192.0.2.42")) != "" {
 		t.Fatal("an application query created routing policy for other applications")
 	}
+	router.settings.AllIPv4 = true
+	if got := b.answer(context.Background(), wire, false); !bytes.Equal(got, reply) {
+		t.Fatal("full IPv4 mode did not tunnel a DNS query from the shared resolver")
+	}
 }

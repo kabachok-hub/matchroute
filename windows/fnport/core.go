@@ -313,10 +313,10 @@ func (c *controller) startLocked() {
 		logf("Подключение %s: ядро готово; сервисы Epic: %t, Discord: %t", vpn.ProtocolLabel(set.Connection.Protocol), set.Connection.Epic, set.Connection.Discord)
 	}
 
-	// Only full-process rules need 0.0.0.0/1 + 128.0.0.0/1. Service and domain rules
+	// Full IPv4 and full-process rules need 0.0.0.0/1 + 128.0.0.0/1. Service and domain rules
 	// use interface DNS + dynamic /32 routes (+ Discord voice UDP prefixes when Discord is on),
 	// keeping the rest of the PC's traffic on the native Windows network stack.
-	cfg.captureAll = set.Connection.Enabled && len(set.Connection.Processes) > 0
+	cfg.captureAll = set.Connection.tunnelsAllIPv4() || (set.Connection.Enabled && len(set.Connection.Processes) > 0)
 	routed := append([]netip.Prefix(nil), cfg.routes...)
 	if cfg.captureAll {
 		routed = append(routed, netip.MustParsePrefix("0.0.0.0/1"), netip.MustParsePrefix("128.0.0.0/1"))
@@ -379,7 +379,9 @@ func (c *controller) startLocked() {
 		}
 		router.trace = trace
 	}
-	if cfg.captureAll {
+	if set.Connection.tunnelsAllIPv4() {
+		logf("Подключения: интернет-трафик TCP и UDP по IPv4 направляется через подключение")
+	} else if cfg.captureAll {
 		logf("Подключения: перехват IPv4 включён для выбранных приложений (%d), остальные процессы идут напрямую", len(set.Connection.Processes))
 	} else if !set.Connection.Enabled {
 		logf("Дополнительное подключение выключено: сервисы Epic и Discord идут напрямую")

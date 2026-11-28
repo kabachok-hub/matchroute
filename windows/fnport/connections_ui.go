@@ -131,6 +131,8 @@ type connectionView struct {
 	epic          widget.Bool
 	epicRouting   widget.Enum // "auto" or "always"
 	discord       widget.Bool
+	youtube       widget.Bool
+	allIPv4       widget.Bool
 	showConfig    widget.Bool
 	trace         widget.Bool
 	traceOpen     widget.Clickable
@@ -217,6 +219,8 @@ func (cv *connectionView) load(s settings) {
 		cv.epicRouting.Value = "auto"
 	}
 	cv.discord.Value = s.Connection.Discord
+	cv.youtube.Value = s.Connection.YouTube
+	cv.allIPv4.Value = s.Connection.AllIPv4
 
 	proto := s.Connection.Protocol
 	if proto == "" {
@@ -407,6 +411,8 @@ func (cv *connectionView) draft() (connectionSettings, networkTraceSettings, err
 		Epic:         cv.epic.Value,
 		EpicAlways:   cv.epicRouting.Value == "always",
 		Discord:      cv.discord.Value,
+		YouTube:      cv.youtube.Value,
+		AllIPv4:      cv.allIPv4.Value,
 		Domains:      domains,
 		Processes:    connectionProcessLines(cv.processes.Text()),
 		Final:        final,
@@ -1118,7 +1124,7 @@ func (v *view) connectionsBody(gtx C) D {
 			if disabled {
 				gtx = gtx.Disabled()
 			}
-			kids := v.sectionTitle("Подключение", "Обход замедления и блокировок для сервисов Epic, Discord и выбранных сайтов. Игра идёт напрямую.")
+			kids := v.sectionTitle("Подключение", "Выберите WARP или свой VPN и укажите ниже, какой трафик направлять через него.")
 			kids = append(kids, layout.Rigid(v.connectionModeSelector), vspace(14))
 			switch cv.mode {
 			case "off":
@@ -1141,7 +1147,16 @@ func (v *view) connectionsBody(gtx C) D {
 			if disabled {
 				gtx = gtx.Disabled()
 			}
-			kids := v.sectionTitle("Что направлять через подключение", "Игровой UDP Fortnite обрабатывается отдельно от выбранного VPN-подключения.")
+			kids := v.sectionTitle("Что направлять через подключение", "Чтобы оставить только игровую маршрутизацию Fortnite, выберите «Выключено» вверху и нажмите «Применить».")
+			kids = append(kids, layout.Rigid(func(gtx C) D {
+				return v.switchRow(gtx, &cv.allIPv4, "Весь интернет-трафик IPv4", "TCP и UDP идут через выбранный VPN. IPv6 и локальная сеть идут напрямую.")
+			}))
+			if cv.allIPv4.Value {
+				return layout.Flex{Axis: layout.Vertical}.Layout(gtx, kids...)
+			}
+			kids = append(kids, vspace(10), layout.Rigid(func(gtx C) D {
+				return v.switchRow(gtx, &cv.youtube, "YouTube", "Сайт, видеопоток и изображения YouTube.")
+			}))
 			kids = append(kids, layout.Rigid(func(gtx C) D {
 				return v.switchRow(gtx, &cv.epic, "Сервисы Epic", "Вход в аккаунт, магазин, обновления и голосовой чат пати")
 			}))

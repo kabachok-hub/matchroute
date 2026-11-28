@@ -169,6 +169,7 @@ type view struct {
 	checkDone      chan error // completion delivered back to the UI thread
 	checkMsg       string
 	checkErr       bool
+	profileCheck   profileCheckView
 	adapters       []wnet.IfaceInfo
 	autoAdapter    string // resolved when the settings draft is loaded, not while drawing
 	fakeFiles      []fakes.File
@@ -189,6 +190,9 @@ func newView(ctl *controller, ping *pinger, check *checker, open func(string), o
 	th.Face = fonts.UI
 	th.TextSize = unit.Sp(14)
 	v := &view{ctl: ctl, ping: ping, check: check, open: open, onQuit: onQuit, th: th}
+	v.profileCheck.fortnite.Value = true
+	v.profileCheck.youtube.Value = true
+	v.profileCheck.discord.Value = true
 	v.logo = paint.NewImageOp(icon.Draw(96, icon.None))
 	v.flowList.Axis = layout.Vertical
 	v.mainList.Axis = layout.Vertical
@@ -563,7 +567,13 @@ func (v *view) title(s string) layout.FlexChild {
 func (v *view) mainTab(gtx C) D {
 	st, errText := v.ctl.state()
 	c, s := v.stateLook()
+	heading := "Маршрутизация Fortnite"
 	sub, subC := "Пакеты Fortnite идут по обычному маршруту.", colMuted
+	allIPv4 := v.ctl.settings().Connection.tunnelsAllIPv4()
+	if allIPv4 {
+		heading = "Маршрутизация IPv4"
+		sub = "Интернет-трафик идёт по обычному маршруту."
+	}
 	switch st {
 	case stateStarting:
 		sub = "Создаётся адаптер и настраиваются маршруты."
@@ -571,6 +581,9 @@ func (v *view) mainTab(gtx C) D {
 		sub = "Восстанавливается обычная маршрутизация."
 	case stateOn:
 		sub = "Обработка игрового трафика включена. " + v.ctl.fakeLabel() + "."
+		if allIPv4 {
+			sub = "Публичные IPv4-соединения TCP и UDP направляются через выбранное подключение."
+		}
 	}
 	if errText != "" && st == stateOff {
 		sub, subC = "Не включилось: "+errText, colRed
@@ -581,18 +594,18 @@ func (v *view) mainTab(gtx C) D {
 	v.animating = v.animating || more
 	// a list, so the page scrolls when the check's results make it taller than the window
 	return v.list(gtx, &v.mainList, 1, func(gtx C, _ int) D {
-		return layout.Inset{Right: 10}.Layout(gtx, func(gtx C) D { return v.mainColumn(gtx, st, titleC, s, sub, subC) })
+		return layout.Inset{Right: 10}.Layout(gtx, func(gtx C) D { return v.mainColumn(gtx, st, titleC, heading, s, sub, subC) })
 	})
 }
 
-func (v *view) mainColumn(gtx C, st state, titleC color.NRGBA, s, sub string, subC color.NRGBA) D {
+func (v *view) mainColumn(gtx C, st state, titleC color.NRGBA, heading, s, sub string, subC color.NRGBA) D {
 	return layout.Flex{Axis: layout.Vertical}.Layout(gtx,
 		layout.Rigid(func(gtx C) D {
 			return v.card(gtx, func(gtx C) D {
 				return layout.Flex{Alignment: layout.Middle}.Layout(gtx,
 					layout.Flexed(1, func(gtx C) D {
 						return layout.Flex{Axis: layout.Vertical}.Layout(gtx,
-							layout.Rigid(v.label(14, colMuted, "Маршрутизация Fortnite").Layout),
+							layout.Rigid(v.label(14, colMuted, heading).Layout),
 							vspace(7),
 							layout.Rigid(bold(v.label(29, titleC, s)).Layout),
 							vspace(6),
@@ -1173,7 +1186,8 @@ func (v *view) settingsTab(gtx C) D {
 		}
 	}
 	running, lines, res, wait := v.check.state()
-	if v.runCheck.Clicked(gtx) && !running && wait <= 0 && v.checkDone == nil {
+	v.updateProfileCheck(gtx, running || v.checkDone != nil)
+	if v.runCheck.Clicked(gtx) && !running && wait <= 0 && v.checkDone == nil && !v.profileCheck.busy() {
 		v.check.start(v.ctl.settings())
 		v.reportMsg, v.checkMsg = "", ""
 	}
@@ -1200,6 +1214,7 @@ func (v *view) settingsTab(gtx C) D {
 	sections := []layout.Widget{
 		v.startupCard,
 		func(gtx C) D { return v.checkCard(gtx, running, lines, res, wait) },
+		func(gtx C) D { return v.profileCheckCard(gtx, running || v.checkDone != nil) },
 		v.themeCard,
 		v.adapterCard,
 		v.fakeCard,
@@ -1328,7 +1343,7 @@ func (v *view) checkCard(gtx C, running bool, lines []string, res *checkResult, 
 		kids := v.sectionTitle("Проверка провайдера", "Сохраняет ли роутер порт, есть ли заморозка, какие фейк и TTL подходят. "+
 			"Около 1–3 минут, пробы с паузами, чтобы не насторожить провайдера.")
 		label := "Проверить"
-		enabled := !running && wait <= 0
+		enabled := !running && wait <= 0 && !v.profileCheck.busy()
 		if running {
 			label = "Идёт проверка…"
 		} else if wait > 0 {

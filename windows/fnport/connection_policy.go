@@ -22,6 +22,16 @@ var devTrace = "off"
 
 var discordDomains = vpn.DiscordDomains
 
+var youtubeDomains = []string{"youtube.com", "googlevideo.com", "ytimg.com", "youtu.be", "youtube-nocookie.com", "youtubei.googleapis.com"}
+
+func (s connectionSettings) matchesExtraDomain(domain string) bool {
+	return vpn.MatchDomain(domain, s.Domains) || (s.YouTube && vpn.MatchDomain(domain, youtubeDomains))
+}
+
+func (s connectionSettings) tunnelsAllIPv4() bool {
+	return s.Enabled && s.AllIPv4
+}
+
 func selectedProcess(name string, names []string) bool {
 	name = strings.ToLower(filepath.Base(strings.ReplaceAll(strings.TrimSpace(name), `\`, "/")))
 	if name == "" {
@@ -45,7 +55,7 @@ func (s connectionSettings) selects(owner wnet.ProcessOwner, domain string) bool
 	if s.Discord && (selectedProcess(owner.Name, []string{"Discord.exe", "DiscordPTB.exe", "DiscordCanary.exe"}) || vpn.MatchDomain(domain, vpn.DiscordDomains)) {
 		return true
 	}
-	if vpn.MatchDomain(domain, s.Domains) {
+	if s.matchesExtraDomain(domain) {
 		return true
 	}
 	return selectedProcess(owner.Name, s.Processes)
@@ -271,6 +281,9 @@ func (r *connectionRouter) observe(proto uint8, src, dst netip.AddrPort, domain,
 func (r *connectionRouter) selectedUDP(src, dst netip.AddrPort, game bool) bool {
 	if r == nil || !r.settings.Enabled {
 		return false
+	}
+	if r.settings.tunnelsAllIPv4() {
+		return vpn.IsRoutableIPv4(dst.Addr())
 	}
 	matchPort := (dst.Port() >= 9000 && dst.Port() <= 9999) || (dst.Port() >= 15000 && dst.Port() <= 15999)
 	if (game || matchPort) && len(r.settings.Processes) == 0 && r.ownerLookup == nil {

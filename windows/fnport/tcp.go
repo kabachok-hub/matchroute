@@ -122,7 +122,8 @@ func (t *tcpRelay) accept(r *tcp.ForwarderRequest) {
 		return
 	}
 
-	if t.connection != nil && (t.connection.settings.Enabled || t.connection.trace != nil) {
+	allIPv4 := t.connection != nil && t.connection.settings.tunnelsAllIPv4()
+	if !allIPv4 && t.connection != nil && (t.connection.settings.Enabled || t.connection.trace != nil) {
 		svc := ""
 		if t.connection.leases != nil {
 			svc = t.connection.leases.ServiceOf(dst.Addr())
@@ -139,17 +140,27 @@ func (t *tcpRelay) accept(r *tcp.ForwarderRequest) {
 				return
 			}
 		}
-	} else if (t.warp.Load() != nil || t.warpWait.Load()) && (dst.Port() == 443 || t.epicIP(dst.Addr())) {
+	} else if !allIPv4 && (t.warp.Load() != nil || t.warpWait.Load()) && (dst.Port() == 443 || t.epicIP(dst.Addr())) {
 		t.acceptSplit(r, dst)
 		return
 	}
 
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-	out, err := wnet.DialTCP(ctx, dst)
+	var out net.Conn
+	var err error
+	throughTunnel := allIPv4 && vpn.IsRoutableIPv4(dst.Addr())
+	if throughTunnel {
+		out, err = t.connection.dial(ctx, dst, false)
+	} else {
+		out, err = wnet.DialTCP(ctx, dst)
+	}
 	cancel()
 	if err != nil {
 		t.failed.Add(1)
 		r.Complete(true)
+		if throughTunnel {
+			t.connection.reportFailure(false, err)
+		}
 		return
 	}
 	var wq waiter.Queue
@@ -222,7 +233,7 @@ func (t *tcpRelay) acceptSplit(r *tcp.ForwarderRequest, dst netip.AddrPort) {
 			}
 			isDiscord := cs.Discord && (vpn.MatchDomain(name, vpn.DiscordDomains) || (name == "" && svc == "discord") ||
 				selectedProcess(owner.Name, []string{"Discord.exe", "DiscordPTB.exe", "DiscordCanary.exe"}))
-			isExtra := vpn.MatchDomain(name, cs.Domains) || (name == "" && svc == "extra")
+			isExtra := cs.matchesExtraDomain(name) || (name == "" && svc == "extra")
 			isProc := selectedProcess(owner.Name, cs.Processes)
 			isEpicConn = cs.Epic && (vpn.MatchEpic(name, nil) || (name == "" && (svc == "epic" || t.epicIP(dst.Addr()))))
 

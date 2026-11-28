@@ -73,6 +73,37 @@ func TestConnectionPolicyKeepsFortniteUDPDirect(t *testing.T) {
 	}
 }
 
+func TestConnectionPolicyYouTubePreset(t *testing.T) {
+	settings := connectionSettings{Enabled: true, YouTube: true, Domains: []string{"example.org"}}
+	for _, domain := range []string{"www.youtube.com", "rr1.googlevideo.com", "i.ytimg.com", "youtubei.googleapis.com", "app.example.org"} {
+		if !settings.selects(wnet.ProcessOwner{}, domain) {
+			t.Errorf("expected %s to enter the tunnel", domain)
+		}
+	}
+	settings.YouTube = false
+	if settings.selects(wnet.ProcessOwner{}, "www.youtube.com") || !settings.selects(wnet.ProcessOwner{}, "app.example.org") {
+		t.Fatal("disabling the preset changed the custom-domain policy")
+	}
+}
+
+func TestConnectionPolicyAllIPv4(t *testing.T) {
+	src := netip.MustParseAddrPort("10.254.77.2:12345")
+	router := &connectionRouter{settings: connectionSettings{Enabled: true, AllIPv4: true}}
+	game := netip.MustParseAddrPort("18.1.2.3:9000")
+	if !router.selectedUDP(src, game, true) || !router.selectedUDP(src, netip.MustParseAddrPort("1.1.1.1:443"), false) {
+		t.Fatal("public IPv4 UDP did not enter the tunnel")
+	}
+	for _, endpoint := range []string{"192.168.1.1:53", "127.0.0.1:123", "[2606:4700:4700::1111]:53"} {
+		if router.selectedUDP(src, netip.MustParseAddrPort(endpoint), false) {
+			t.Errorf("unexpected tunnel for %s", endpoint)
+		}
+	}
+	router.settings.Enabled = false
+	if router.selectedUDP(src, game, true) {
+		t.Fatal("disabled connection carried the game")
+	}
+}
+
 func TestNativeAWGRejectsSecretsAndUnsupportedConfig(t *testing.T) {
 	for _, raw := range []string{`{"private_key":"secret"}`, `{"unknown":"secret"}`, `{"endpoint":"secret"}`} {
 		err := validateNativeAWG(json.RawMessage(raw))

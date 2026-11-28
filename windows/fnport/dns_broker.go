@@ -75,7 +75,7 @@ func (b *winDNSBroker) service(host string) string {
 	if s.Discord && vpn.MatchDomain(host, vpn.DiscordDomains) {
 		return "discord"
 	}
-	if vpn.MatchDomain(host, s.Domains) {
+	if s.matchesExtraDomain(host) {
 		return "extra"
 	}
 	return ""
@@ -125,7 +125,10 @@ func (b *winDNSBroker) answer(parent context.Context, wire []byte, selectedProce
 		return vpn.DNSFailure(wire, dnsmessage.RCodeFormatError)
 	}
 	svc := b.service(q[0].Name.String())
-	tunnelDNS := svc != "" || selectedProcess
+	allIPv4 := b.router.settings.tunnelsAllIPv4()
+	host := strings.TrimSuffix(strings.ToLower(q[0].Name.String()), ".")
+	localName := !strings.Contains(host, ".") || vpn.MatchDomain(host, []string{"local", "home.arpa"})
+	tunnelDNS := svc != "" || selectedProcess || (allIPv4 && !localName)
 	if tunnelDNS && (q[0].Type == dnsmessage.TypeAAAA || q[0].Type == dnsTypeHTTPS) {
 		return vpn.DNSFailure(wire, dnsmessage.RCodeSuccess)
 	}
@@ -141,7 +144,7 @@ func (b *winDNSBroker) answer(parent context.Context, wire []byte, selectedProce
 		}
 		// While Epic is in direct-first mode and the tunnel is still starting up,
 		// fall back to physical DNS and route the learned Epic IP into fnport.
-		if err != nil && !selectedProcess && svc == "epic" && !b.router.always.Load() && ctx.Err() == nil {
+		if err != nil && !allIPv4 && !selectedProcess && svc == "epic" && !b.router.always.Load() && ctx.Err() == nil {
 			reply, err = forwardPhysicalDNS(ctx, wire)
 		}
 	} else {
@@ -241,6 +244,9 @@ func (b *winDNSBroker) refreshServiceRoutes(ctx context.Context, tunnelReady boo
 	}
 	if len(s.Domains) > 0 {
 		resolveGroup("extra", s.Domains, true)
+	}
+	if s.YouTube {
+		resolveGroup("extra", youtubeDomains, true)
 	}
 }
 
