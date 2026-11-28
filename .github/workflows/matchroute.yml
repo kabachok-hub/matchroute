@@ -35,10 +35,21 @@ jobs:
           }
           if ($version -notmatch '^v\d+\.\d+\.\d+$') { throw 'Expected a version such as v0.1.4.' }
           $archive = Join-Path $env:RUNNER_TEMP 'nsis-3.13.zip'
-          Invoke-WebRequest -Uri 'https://downloads.sourceforge.net/project/nsis/NSIS%203/3.13/nsis-3.13.zip' -OutFile $archive
-          if ((Get-FileHash -LiteralPath $archive).Hash -ne 'BA63DFFC4410EE89193E1CB5A41989991BD77C61068DA17E3156D136B7B0B3D8') {
-              throw 'NSIS archive SHA-256 mismatch.'
+          $expectedHash = 'BA63DFFC4410EE89193E1CB5A41989991BD77C61068DA17E3156D136B7B0B3D8'
+          $downloadUrls = @(
+              'https://downloads.sourceforge.net/project/nsis/NSIS%203/3.13/nsis-3.13.zip?use_mirror=deac-fra',
+              'https://sourceforge.net/projects/nsis/files/NSIS%203/3.13/nsis-3.13.zip/download',
+              'https://deac-fra.dl.sourceforge.net/project/nsis/NSIS%203/3.13/nsis-3.13.zip'
+          )
+          $downloaded = $false
+          foreach ($url in $downloadUrls) {
+              & curl.exe --fail --silent --show-error --location --max-time 90 --output $archive $url
+              if ($LASTEXITCODE -eq 0 -and (Get-FileHash -LiteralPath $archive).Hash -eq $expectedHash) {
+                  $downloaded = $true
+                  break
+              }
           }
+          if (-not $downloaded) { throw 'Could not download the verified NSIS archive.' }
           Expand-Archive -LiteralPath $archive -DestinationPath $env:RUNNER_TEMP
           $nsis = Join-Path $env:RUNNER_TEMP 'nsis-3.13/makensis.exe'
           & ./windows/build-matchroute.ps1 -Version $version -MakeNSIS $nsis -OutputDirectory dist/matchroute-release
