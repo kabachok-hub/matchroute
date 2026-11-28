@@ -104,6 +104,59 @@ func TestConnectionPolicyAllIPv4(t *testing.T) {
 	}
 }
 
+func TestConnectionPolicyAllIPv4BypassGames(t *testing.T) {
+	src := netip.MustParseAddrPort("10.254.77.2:12345")
+	game := netip.MustParseAddrPort("18.1.2.3:9000")
+	other := netip.MustParseAddrPort("1.1.1.1:443")
+
+	router := &connectionRouter{
+		settings: connectionSettings{Enabled: true, AllIPv4: true, BypassGames: true, BypassGameIDs: []string{"fortnite", "roblox"}},
+		ownerLookup: func(_ uint8, _, _ netip.AddrPort) (wnet.ProcessOwner, error) {
+			return wnet.ProcessOwner{Name: "RobloxPlayerBeta.exe"}, nil
+		},
+	}
+	if router.selectedUDP(src, game, true) {
+		t.Fatal("Fortnite game UDP entered the tunnel when BypassGames is enabled")
+	}
+	if router.selectedUDP(src, other, false) {
+		t.Fatal("Roblox UDP entered the tunnel when Roblox is in BypassGameIDs")
+	}
+	router.ownerLookup = func(_ uint8, _, _ netip.AddrPort) (wnet.ProcessOwner, error) {
+		return wnet.ProcessOwner{Name: "chrome.exe"}, nil
+	}
+	if !router.selectedUDP(src, other, false) {
+		t.Fatal("browser UDP should still enter the tunnel in AllIPv4 + BypassGames")
+	}
+}
+
+func TestConnectionPolicyGamePresetsThroughVPN(t *testing.T) {
+	s := connectionSettings{Enabled: true, Games: []string{"roblox", "dbd", "valorant", "cs2", "tarkov", "rust", "minecraft", "warframe", "gta"}}
+	if !s.capturesProcesses() {
+		t.Fatal("game presets should enable process capture")
+	}
+	for _, tc := range []struct {
+		proc, domain string
+		want         bool
+	}{
+		{"RobloxPlayerBeta.exe", "", true},
+		{"", "tr.rbxcdn.com", true},
+		{"DeadByDaylight-Win64-Shipping.exe", "", true},
+		{"VALORANT-Win64-Shipping.exe", "", true},
+		{"", "auth.riotgames.com", true},
+		{"cs2.exe", "", true},
+		{"EscapeFromTarkov.exe", "", true},
+		{"RustClient.exe", "", true},
+		{"javaw.exe", "", true},
+		{"Warframe.x64.exe", "", true},
+		{"GTA5.exe", "", true},
+		{"chrome.exe", "example.org", false},
+	} {
+		if got := s.selects(wnet.ProcessOwner{Name: tc.proc}, tc.domain); got != tc.want {
+			t.Errorf("selects(%q, %q) = %v, want %v", tc.proc, tc.domain, got, tc.want)
+		}
+	}
+}
+
 func TestNativeAWGRejectsSecretsAndUnsupportedConfig(t *testing.T) {
 	for _, raw := range []string{`{"private_key":"secret"}`, `{"unknown":"secret"}`, `{"endpoint":"secret"}`} {
 		err := validateNativeAWG(json.RawMessage(raw))

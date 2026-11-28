@@ -64,7 +64,8 @@ func (g *gui) show() {
 }
 
 func (win *window) run() {
-	win.w.Option(app.Title("MatchRoute"), app.Size(unit.Dp(880), unit.Dp(660)), app.MinSize(unit.Dp(760), unit.Dp(560)))
+	win.w.Option(app.Title("MatchRoute"), app.Decorated(false), app.Size(unit.Dp(880), unit.Dp(660)), app.MinSize(unit.Dp(760), unit.Dp(560)))
+	win.v.onWindowAction = func(act system.Action) { win.w.Perform(act) }
 
 	ctx, cancel := context.WithCancel(context.Background())
 	go win.g.ping.run(ctx, func() { changes.Add(1) })
@@ -85,7 +86,7 @@ func (win *window) run() {
 			st, _ := win.g.ctl.state()
 			running, _, _, wait := win.g.check.state()
 			if c := changes.Load(); c != last ||
-				(st == stateOn && (win.v.tab == tabSummary || win.v.tab == tabWarp) && n%2 == 0) ||
+				(st == stateOn && (win.v.tab == tabMain || win.v.tab == tabSummary || win.v.tab == tabWarp) && n%2 == 0) ||
 				(win.v.tab == tabSettings && (running || wait > 0) && n%2 == 0) {
 				last = c
 				win.w.Invalidate()
@@ -100,10 +101,16 @@ func (win *window) run() {
 			if e.HWND != 0 {
 				hwnd := e.HWND
 				win.v.pickAWGFile = func() (string, error) { return pickNativeAWGFile(hwnd) }
+				win.v.pickPresetFile = func() (string, error) { return pickPresetFile(hwnd) }
+				win.v.savePresetFile = func() (string, error) { return savePresetFile(hwnd) }
 				smoothMove(hwnd)
-				win.v.onTheme = func(dark bool) { titleBar(hwnd, dark) }
-				titleBar(hwnd, win.v.dark)
+				dark := win.v.themeDark()
+				win.v.applyThemePalette(dark)
+				win.v.onTheme = func(d bool) { titleBar(hwnd, d) }
+				titleBar(hwnd, dark)
 			}
+		case app.ConfigEvent:
+			win.v.winMaximized = e.Config.Mode == app.Maximized
 		case app.DestroyEvent:
 			win.v.connections.cancelImport()
 			cancel()
@@ -151,10 +158,11 @@ func titleBar(hwnd uintptr, dark bool) {
 	}
 	set(20, d)                                                                                   // DWMWA_USE_IMMERSIVE_DARK_MODE
 	set(19, d)                                                                                   // the same attribute on Windows 10 before 20H1
+	set(33, 2)                                                                                   // DWMWA_WINDOW_CORNER_PREFERENCE = DWMWCP_ROUND
 	cref := func(c color.NRGBA) uint32 { return uint32(c.B)<<16 | uint32(c.G)<<8 | uint32(c.R) } // COLORREF
-	set(35, cref(colTitle))                                                                      // DWMWA_CAPTION_COLOR
+	set(35, cref(colBg))                                                                         // DWMWA_CAPTION_COLOR matches app canvas
 	set(36, cref(colText))                                                                       // DWMWA_TEXT_COLOR
-	set(34, cref(colLine))                                                                       // DWMWA_BORDER_COLOR
+	set(34, cref(colBg))                                                                         // DWMWA_BORDER_COLOR
 }
 
 func init() {

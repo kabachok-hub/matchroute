@@ -55,8 +55,9 @@ type checkResult struct {
 	EpicWarp    []epicResult // the same through WARP; nil when there was no tunnel
 	Loss        int          // % of packets the line lost to the beacons without a freeze; 0 = none seen
 
-	PortKept  string // "yes", "no", "unknown"
-	Freeze    string // "yes", "no", "no_reply", "unclear"
+	PortKept   string // "yes", "no", "unknown"
+	ForeignVPN string
+	Freeze     string // "yes", "no", "no_reply", "unclear"
 	Fake      string // "works", "partial", "kills", "fails", "harmless", "unclear", "lower", ""
 	TTL       int    // recommended
 	FakeFile  string // recommended fake
@@ -187,6 +188,15 @@ func (k *checker) warpForCheck(cur settings) *warpTunnel {
 	return w
 }
 
+func activeForeignTunnel() string {
+	for _, i := range wnet.Interfaces() {
+		if i.Tunnel && !wnet.IsAppAdapter(i.Alias) {
+			return i.Alias
+		}
+	}
+	return ""
+}
+
 func (k *checker) run(cur settings) *checkResult {
 	defer func() {
 		k.mu.Lock()
@@ -197,7 +207,10 @@ func (k *checker) run(cur settings) *checkResult {
 			w.close()
 		}
 	}()
-	r := &checkResult{PortKept: "unknown", Settings: cur}
+	r := &checkResult{PortKept: "unknown", Settings: cur, ForeignVPN: activeForeignTunnel()}
+	if r.ForeignVPN != "" {
+		k.say("ВНИМАНИЕ: активен сторонний ВПН (%s) — проверка провайдера может ошибаться.", r.ForeignVPN)
+	}
 	usePhysical(cur.Adapter)
 
 	k.say("Сохраняет ли роутер исходящий порт…")
@@ -423,6 +436,9 @@ func finish(r *checkResult, cur settings) *checkResult {
 	add := func(s string) { r.Summary = append(r.Summary, s) }
 	rec := cur
 	defer func() {
+		if r.ForeignVPN != "" {
+			add(fmt.Sprintf("ВНИМАНИЕ: во время проверки был включён сторонний ВПН (%s) — выключите его для точной проверки провайдера.", r.ForeignVPN))
+		}
 		if blocked := epicBlocked(r.Epic); len(blocked) > 0 {
 			add(fmt.Sprintf("Сервисы Epic напрямую не открываются (%s): если не получается войти или скачать "+
 				"обновление, причина может быть в этом.", strings.Join(blocked, ", ")))

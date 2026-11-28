@@ -1,11 +1,13 @@
 package main
 
 import (
+	"context"
 	"fmt"
 	"image"
 	"image/color"
 	"io"
 	"math"
+	"os"
 	"strconv"
 	"strings"
 	"time"
@@ -15,6 +17,7 @@ import (
 	"gioui.org/io/clipboard"
 	"gioui.org/io/event"
 	"gioui.org/io/pointer"
+	"gioui.org/io/system"
 	"gioui.org/layout"
 	"gioui.org/op"
 	"gioui.org/op/clip"
@@ -27,7 +30,6 @@ import (
 	"github.com/YUNGSLXRD/fnport/windows/internal/fakes"
 	"github.com/YUNGSLXRD/fnport/windows/internal/fonts"
 	"github.com/YUNGSLXRD/fnport/windows/internal/geo"
-	"github.com/YUNGSLXRD/fnport/windows/internal/icon"
 	"github.com/YUNGSLXRD/fnport/windows/internal/vpn"
 	"github.com/YUNGSLXRD/fnport/windows/internal/wnet"
 )
@@ -51,17 +53,17 @@ type palette struct {
 
 var (
 	darkPalette = palette{dark: true,
-		bg: rgb(0x101827), side: rgb(0x172337), card: rgb(0x1b2b41), field: rgb(0x142036), line: rgb(0x334761),
-		hover: rgb(0x243951), title: rgb(0x2c445e),
-		text: rgb(0xeaf4ff), muted: rgb(0xa1b8d1), gray: rgb(0x7590ad), green: rgb(0x67e8c8),
-		greenBg: color.NRGBA{0x67, 0xe8, 0xc8, 0x24}, yellow: rgb(0xeab308), red: rgb(0xef4444), onGreen: rgb(0x0c0c0d),
-		btnHover: rgb(0x385775), primaryHover: rgb(0x087b72), ringHover: rgb(0x2f6b45)}
+		bg: rgb(0x11131a), side: rgb(0x151822), card: rgb(0x1a1e2a), field: rgb(0x131620), line: rgb(0x2b3144),
+		hover: rgb(0x222737), title: rgb(0x252b3d),
+		text: rgb(0xf0f4fc), muted: rgb(0x94a0b8), gray: rgb(0x69758f), green: rgb(0x67e8c8),
+		greenBg: color.NRGBA{0x67, 0xe8, 0xc8, 0x22}, yellow: rgb(0xf59e0b), red: rgb(0xef4444), onGreen: rgb(0x0b1114),
+		btnHover: rgb(0x2c344a), primaryHover: rgb(0x3ad4b1), ringHover: rgb(0x2c6e5f)}
 	lightPalette = palette{
-		bg: rgb(0xeef5fb), side: rgb(0xddebf6), card: rgb(0xffffff), field: rgb(0xeef5fb), line: rgb(0xc0d6e8),
-		hover: rgb(0xd6e8f6), title: rgb(0xc8e2f3),
-		text: rgb(0x172337), muted: rgb(0x425e75), gray: rgb(0xa1a1aa), green: rgb(0x087b72),
-		greenBg: color.NRGBA{0x16, 0xa3, 0x4a, 0x1c}, yellow: rgb(0xca8a04), red: rgb(0xdc2626), onGreen: rgb(0xffffff),
-		btnHover: rgb(0xcfcfd8), primaryHover: rgb(0x15803d), ringHover: rgb(0x86c79d)}
+		bg: rgb(0xf1f5fa), side: rgb(0xe4edf6), card: rgb(0xffffff), field: rgb(0xf4f7fb), line: rgb(0xc8d8e8),
+		hover: rgb(0xdde9f5), title: rgb(0xcfe0f2),
+		text: rgb(0x141c2b), muted: rgb(0x4b627a), gray: rgb(0x8e9bab), green: rgb(0x0b8a7d),
+		greenBg: color.NRGBA{0x0b, 0x8a, 0x7d, 0x1c}, yellow: rgb(0xca8a04), red: rgb(0xdc2626), onGreen: rgb(0xffffff),
+		btnHover: rgb(0xd7e2ee), primaryHover: rgb(0x097368), ringHover: rgb(0x7ac4b8)}
 )
 
 var (
@@ -111,13 +113,19 @@ type view struct {
 	ping        *pinger
 	check       *checker
 	open        func(path string) // opens a file or folder in Windows
-	pickAWGFile func() (string, error)
-	onQuit      func()
+	pickAWGFile    func() (string, error)
+	pickPresetFile func() (string, error)
+	savePresetFile func() (string, error)
+	onQuit         func()
 
-	onTheme func(dark bool) // the window repaints its title bar
+	onTheme        func(dark bool) // the window repaints its title bar
+	onWindowAction func(system.Action)
+	winMaximized   bool
+	winMin         widget.Clickable
+	winMax         widget.Clickable
+	winClose       widget.Clickable
 
 	th                  *material.Theme
-	logo                paint.ImageOp
 	tab                 tab
 	tabSince            time.Time
 	tabs                [5]widget.Clickable
@@ -127,6 +135,9 @@ type view struct {
 	sysLight            bool
 	sysChecked          time.Time
 	titleAnim           colorAnim
+	ringAnim            colorAnim
+	glyphAnim           colorAnim
+	fillAnim            colorAnim
 	pingNow             widget.Clickable
 	connProbe           widget.Clickable
 	autoPingConnections bool
@@ -166,11 +177,21 @@ type view struct {
 	licenses       widget.Clickable
 	runCheck       widget.Clickable
 	applyCheck     widget.Clickable
-	checkDone      chan error // completion delivered back to the UI thread
-	checkMsg       string
-	checkErr       bool
-	profileCheck   profileCheckView
-	adapters       []wnet.IfaceInfo
+	checkDone         chan error // completion delivered back to the UI thread
+	checkMsg          string
+	checkErr          bool
+	profileCheck      profileCheckView
+	quickSetup        widget.Clickable
+	quickSetupRunning bool
+	quickSetupMsg     string
+	quickSetupErr     bool
+	foreignTunnel     string
+	presetExport      widget.Clickable
+	presetImport      widget.Clickable
+	presetDone        chan presetActionResult
+	presetMsg         string
+	presetErr         bool
+	adapters          []wnet.IfaceInfo
 	autoAdapter    string // resolved when the settings draft is loaded, not while drawing
 	fakeFiles      []fakes.File
 	saveMsg        string
@@ -193,7 +214,6 @@ func newView(ctl *controller, ping *pinger, check *checker, open func(string), o
 	v.profileCheck.fortnite.Value = true
 	v.profileCheck.youtube.Value = true
 	v.profileCheck.discord.Value = true
-	v.logo = paint.NewImageOp(icon.Draw(96, icon.None))
 	v.flowList.Axis = layout.Vertical
 	v.mainList.Axis = layout.Vertical
 	v.logs.Axis = layout.Vertical
@@ -217,7 +237,13 @@ func fill(gtx C, c color.NRGBA, r int) D {
 func (v *view) card(gtx C, w layout.Widget) D {
 	gtx.Constraints.Min.X = gtx.Constraints.Max.X
 	return layout.Background{}.Layout(gtx,
-		func(gtx C) D { return fill(gtx, colCard, gtx.Dp(12)) },
+		func(gtx C) D {
+			r := gtx.Dp(16)
+			d := fill(gtx, colCard, r)
+			rr := clip.UniformRRect(image.Rectangle{Max: d.Size}, r)
+			paint.FillShape(gtx.Ops, colLine, clip.Stroke{Path: rr.Path(gtx.Ops), Width: 1}.Op())
+			return d
+		},
 		func(gtx C) D { return layout.UniformInset(unit.Dp(18)).Layout(gtx, w) })
 }
 
@@ -264,9 +290,9 @@ func (v *view) button(gtx C, c *widget.Clickable, s string, primary, enabled boo
 	}
 	return c.Layout(gtx, func(gtx C) D {
 		return layout.Background{}.Layout(gtx,
-			func(gtx C) D { return fill(gtx, bg, gtx.Dp(8)) },
+			func(gtx C) D { return fill(gtx, bg, gtx.Dp(12)) },
 			func(gtx C) D {
-				return layout.Inset{Top: 8, Bottom: 8, Left: 16, Right: 16}.Layout(gtx, bold(v.label(14, fg, s)).Layout)
+				return layout.Inset{Top: 9, Bottom: 9, Left: 18, Right: 18}.Layout(gtx, bold(v.label(14, fg, s)).Layout)
 			})
 	})
 }
@@ -401,15 +427,19 @@ func (v *view) themeDark() bool {
 	return !v.sysLight
 }
 
+func (v *view) applyThemePalette(dark bool) {
+	v.dark, v.themed = dark, true
+	if dark {
+		usePalette(darkPalette)
+	} else {
+		usePalette(lightPalette)
+	}
+	v.th.Palette = material.Palette{Bg: colBg, Fg: colText, ContrastBg: colGreen, ContrastFg: colOnGreen}
+}
+
 func (v *view) frame(gtx C) {
 	if dark := v.themeDark(); dark != v.dark || !v.themed {
-		v.dark, v.themed = dark, true
-		if dark {
-			usePalette(darkPalette)
-		} else {
-			usePalette(lightPalette)
-		}
-		v.th.Palette = material.Palette{Bg: colBg, Fg: colText, ContrastBg: colGreen, ContrastFg: colOnGreen}
+		v.applyThemePalette(dark)
 		if v.onTheme != nil {
 			v.onTheme(dark)
 		}
@@ -438,71 +468,153 @@ func (v *view) frame(gtx C) {
 			v.open(up.setup)
 		}
 	}
+	if v.onWindowAction != nil {
+		if v.winMin.Clicked(gtx) {
+			v.onWindowAction(system.ActionMinimize)
+		}
+		if v.winMax.Clicked(gtx) {
+			if v.winMaximized {
+				v.onWindowAction(system.ActionUnmaximize)
+			} else {
+				v.onWindowAction(system.ActionMaximize)
+			}
+		}
+		if v.winClose.Clicked(gtx) {
+			v.onWindowAction(system.ActionClose)
+		}
+	}
 	v.animating = false
 	paint.Fill(gtx.Ops, colBg)
-	layout.Flex{Axis: layout.Vertical}.Layout(gtx,
-		layout.Rigid(v.header),
+	layout.Flex{Axis: layout.Horizontal}.Layout(gtx,
+		layout.Rigid(v.sidebar),
 		layout.Flexed(1, func(gtx C) D {
-			// the page fades in and slides up a little after a tab switch
-			// (no layer at all once the transition is over: an opacity layer costs a render pass)
-			if t := easeOut(float64(gtx.Now.Sub(v.tabSince)) / float64(tabAnim)); t < 1 {
-				v.animating = true
-				defer paint.PushOpacity(gtx.Ops, float32(0.35+0.65*t)).Pop()
-				defer pushOffset(gtx, 0, int(float64(gtx.Dp(14))*(1-t))).Pop()
-			}
-			return layout.UniformInset(unit.Dp(24)).Layout(gtx, func(gtx C) D {
-				switch v.tab {
-				case tabSummary:
-					return v.summary(gtx)
-				case tabLog:
-					return v.logTab(gtx)
-				case tabWarp:
-					return v.warpTab(gtx)
-				case tabSettings:
-					return v.settingsTab(gtx)
-				}
-				return v.mainTab(gtx)
-			})
+			return layout.Flex{Axis: layout.Vertical}.Layout(gtx,
+				layout.Rigid(v.windowBar),
+				layout.Flexed(1, func(gtx C) D {
+					// the page fades in and slides up a little after a tab switch
+					// (no layer at all once the transition is over: an opacity layer costs a render pass)
+					if t := easeOut(float64(gtx.Now.Sub(v.tabSince)) / float64(tabAnim)); t < 1 {
+						v.animating = true
+						defer paint.PushOpacity(gtx.Ops, float32(0.35+0.65*t)).Pop()
+						defer pushOffset(gtx, 0, int(float64(gtx.Dp(12))*(1-t))).Pop()
+					}
+					return layout.Inset{Top: 6, Bottom: 22, Left: 24, Right: 24}.Layout(gtx, func(gtx C) D {
+						switch v.tab {
+						case tabSummary:
+							return v.summary(gtx)
+						case tabLog:
+							return v.logTab(gtx)
+						case tabWarp:
+							return v.warpTab(gtx)
+						case tabSettings:
+							return v.settingsTab(gtx)
+						}
+						return v.mainTab(gtx)
+					})
+				}),
+			)
 		}))
 	if v.animating {
 		gtx.Execute(op.InvalidateCmd{})
 	}
 }
 
-func (v *view) header(gtx C) D {
-	gtx.Constraints.Min.X = gtx.Constraints.Max.X
-	return layout.Stack{}.Layout(gtx,
-		layout.Expanded(func(gtx C) D { return fill(gtx, colSide, 0) }),
-		layout.Stacked(func(gtx C) D {
-			return layout.Flex{Axis: layout.Vertical}.Layout(gtx,
-				layout.Rigid(func(gtx C) D {
-					return layout.Inset{Top: 17, Bottom: 14, Left: 24, Right: 24}.Layout(gtx, func(gtx C) D {
-						return layout.Flex{Alignment: layout.Middle}.Layout(gtx,
-							layout.Rigid(widget.Image{Src: v.logo, Scale: 34.0 / 96}.Layout),
-							hspace(12),
-							layout.Rigid(bold(v.label(21, colText, "MatchRoute")).Layout),
-							layout.Flexed(1, func(gtx C) D { return D{Size: image.Pt(gtx.Constraints.Min.X, 0)} }),
-							layout.Rigid(func(gtx C) D {
-								if up := updateInfo.Load(); up != nil {
-									return v.button(gtx, &v.openUpdate, "Скачать обновление v"+up.version, true, true)
-								}
-								return mono(v.label(12, colMuted, version)).Layout(gtx)
-							}),
-						)
-					})
-				}),
-				layout.Rigid(func(gtx C) D {
-					if updateInfo.Load() == nil {
-						return D{}
+func (v *view) windowBar(gtx C) D {
+	if v.onWindowAction == nil {
+		return D{}
+	}
+	h := gtx.Dp(34)
+	btn := func(c *widget.Clickable, kind int) layout.FlexChild {
+		return layout.Rigid(func(gtx C) D {
+			w := gtx.Dp(42)
+			gtx.Constraints = layout.Exact(image.Pt(w, h))
+			return c.Layout(gtx, func(gtx C) D {
+				if c.Hovered() {
+					bg := colHover
+					if kind == 2 {
+						bg = colRed
 					}
-					return layout.Inset{Bottom: 10, Left: 24, Right: 24}.Layout(gtx, func(gtx C) D {
-						return v.label(12, colMuted, "Перед установкой закройте MatchRoute через значок в трее.").Layout(gtx)
-					})
-				}),
-				layout.Rigid(func(gtx C) D {
-					return layout.Inset{Left: 24, Right: 24, Bottom: 10}.Layout(gtx, v.navigation)
-				}),
-			)
+					paint.FillShape(gtx.Ops, bg, clip.Rect{Max: image.Pt(w, h)}.Op())
+				}
+				fg := colMuted
+				if c.Hovered() {
+					fg = colText
+				}
+				cx, cy := float32(w)/2, float32(h)/2
+				s := float32(gtx.Dp(4.5))
+				var p clip.Path
+				p.Begin(gtx.Ops)
+				switch kind {
+				case 0: // minimize
+					p.MoveTo(f32.Pt(cx-s, cy+s*0.3))
+					p.LineTo(f32.Pt(cx+s, cy+s*0.3))
+				case 1: // maximize
+					p.MoveTo(f32.Pt(cx-s, cy-s))
+					p.LineTo(f32.Pt(cx+s, cy-s))
+					p.LineTo(f32.Pt(cx+s, cy+s))
+					p.LineTo(f32.Pt(cx-s, cy+s))
+					p.Close()
+				case 2: // close
+					p.MoveTo(f32.Pt(cx-s, cy-s))
+					p.LineTo(f32.Pt(cx+s, cy+s))
+					p.MoveTo(f32.Pt(cx+s, cy-s))
+					p.LineTo(f32.Pt(cx-s, cy+s))
+				}
+				paint.FillShape(gtx.Ops, fg, clip.Stroke{Path: p.End(), Width: float32(max(1, gtx.Dp(1.4)))}.Op())
+				return D{Size: image.Pt(w, h)}
+			})
+		})
+	}
+	return layout.Flex{Alignment: layout.Middle}.Layout(gtx,
+		layout.Flexed(1, func(gtx C) D {
+			sz := image.Pt(gtx.Constraints.Max.X, h)
+			area := clip.Rect{Max: sz}.Push(gtx.Ops)
+			system.ActionInputOp(system.ActionMove).Add(gtx.Ops)
+			area.Pop()
+			return D{Size: sz}
+		}),
+		btn(&v.winMin, 0),
+		btn(&v.winMax, 1),
+		btn(&v.winClose, 2),
+	)
+}
+
+func (v *view) sidebar(gtx C) D {
+	w := gtx.Dp(176)
+	gtx.Constraints.Min.X = w
+	gtx.Constraints.Max.X = w
+	gtx.Constraints.Min.Y = gtx.Constraints.Max.Y
+	return layout.Stack{}.Layout(gtx,
+		layout.Expanded(func(gtx C) D {
+			paint.FillShape(gtx.Ops, colSide, clip.Rect{Max: gtx.Constraints.Min}.Op())
+			paint.FillShape(gtx.Ops, colLine, clip.Rect{Min: image.Pt(gtx.Constraints.Min.X-1, 0), Max: gtx.Constraints.Min}.Op())
+			if v.onWindowAction != nil {
+				drag := clip.Rect{Max: image.Pt(gtx.Constraints.Min.X, gtx.Dp(26))}.Push(gtx.Ops)
+				system.ActionInputOp(system.ActionMove).Add(gtx.Ops)
+				drag.Pop()
+			}
+			return D{Size: gtx.Constraints.Min}
+		}),
+		layout.Stacked(func(gtx C) D {
+			return layout.Inset{Top: 22, Bottom: 16, Left: 12, Right: 13}.Layout(gtx, func(gtx C) D {
+				return layout.Flex{Axis: layout.Vertical}.Layout(gtx,
+					layout.Rigid(v.navigation),
+					layout.Flexed(1, func(gtx C) D { return D{Size: gtx.Constraints.Min} }),
+					layout.Rigid(func(gtx C) D {
+						up := updateInfo.Load()
+						if up == nil {
+							return layout.Inset{Left: 8, Bottom: 2}.Layout(gtx, mono(v.label(11, colGray, version)).Layout)
+						}
+						return layout.Flex{Axis: layout.Vertical}.Layout(gtx,
+							layout.Rigid(func(gtx C) D {
+								return v.smallButton(gtx, &v.openUpdate, "Обновить до v"+up.version, true)
+							}),
+							vspace(6),
+							layout.Rigid(v.label(11, colMuted, "Закройте в трее перед установкой").Layout),
+						)
+					}),
+				)
+			})
 		}),
 	)
 }
@@ -511,8 +623,8 @@ func (v *view) navigation(gtx C) D {
 	glyphs := [...]glyph{glyphHome, glyphList, glyphLog, glyphCloud, glyphGear}
 	kids := make([]layout.FlexChild, 0, len(tabNames))
 	for i, name := range tabNames {
-		kids = append(kids, layout.Flexed(1, func(gtx C) D {
-			return layout.Inset{Right: 6}.Layout(gtx, func(gtx C) D {
+		kids = append(kids, layout.Rigid(func(gtx C) D {
+			return layout.Inset{Bottom: 6}.Layout(gtx, func(gtx C) D {
 				return v.tabs[i].Layout(gtx, func(gtx C) D {
 					active := v.tab == tab(i)
 					fg, bg := colMuted, colSide
@@ -522,13 +634,31 @@ func (v *view) navigation(gtx C) D {
 						bg = colHover
 					}
 					return layout.Stack{}.Layout(gtx,
-						layout.Expanded(func(gtx C) D { return fill(gtx, bg, gtx.Dp(8)) }),
+						layout.Expanded(func(gtx C) D {
+							d := fill(gtx, bg, gtx.Dp(12))
+							if active {
+								barW := max(3, gtx.Dp(3))
+								padY := gtx.Dp(8)
+								bar := image.Rect(0, padY, barW, max(padY+4, d.Size.Y-padY))
+								paint.FillShape(gtx.Ops, colGreen, clip.UniformRRect(bar, barW).Op(gtx.Ops))
+							}
+							return d
+						}),
 						layout.Stacked(func(gtx C) D {
-							return layout.Inset{Top: 9, Bottom: 9, Left: 10, Right: 10}.Layout(gtx, func(gtx C) D {
+							gtx.Constraints.Min.X = gtx.Constraints.Max.X
+							return layout.Inset{Top: 10, Bottom: 10, Left: 14, Right: 12}.Layout(gtx, func(gtx C) D {
+								iconCol := fg
+								if active {
+									iconCol = colGreen
+								}
+								lbl := v.label(14, fg, name)
+								if active {
+									lbl = bold(lbl)
+								}
 								return layout.Flex{Alignment: layout.Middle}.Layout(gtx,
-									layout.Rigid(func(gtx C) D { return drawGlyph(gtx, glyphs[i], fg, 16, 1.8) }),
-									hspace(8),
-									layout.Flexed(1, v.label(14, fg, name).Layout),
+									layout.Rigid(func(gtx C) D { return drawGlyph(gtx, glyphs[i], iconCol, 16, 1.8) }),
+									hspace(11),
+									layout.Flexed(1, lbl.Layout),
 								)
 							})
 						}),
@@ -537,7 +667,7 @@ func (v *view) navigation(gtx C) D {
 			})
 		}))
 	}
-	return layout.Flex{}.Layout(gtx, kids...)
+	return layout.Flex{Axis: layout.Vertical}.Layout(gtx, kids...)
 }
 
 func (v *view) stateLook() (color.NRGBA, string) {
@@ -569,7 +699,8 @@ func (v *view) mainTab(gtx C) D {
 	c, s := v.stateLook()
 	heading := "Маршрутизация Fortnite"
 	sub, subC := "Пакеты Fortnite идут по обычному маршруту.", colMuted
-	allIPv4 := v.ctl.settings().Connection.tunnelsAllIPv4()
+	conn := v.ctl.settings().Connection
+	allIPv4 := conn.tunnelsAllIPv4()
 	if allIPv4 {
 		heading = "Маршрутизация IPv4"
 		sub = "Интернет-трафик идёт по обычному маршруту."
@@ -582,7 +713,11 @@ func (v *view) mainTab(gtx C) D {
 	case stateOn:
 		sub = "Обработка игрового трафика включена. " + v.ctl.fakeLabel() + "."
 		if allIPv4 {
-			sub = "Публичные IPv4-соединения TCP и UDP направляются через выбранное подключение."
+			if conn.BypassGames {
+				sub = "Публичные IPv4-соединения идут через ВПН, выбранные игры — напрямую."
+			} else {
+				sub = "Публичные IPv4-соединения TCP и UDP направляются через выбранное подключение."
+			}
 		}
 	}
 	if errText != "" && st == stateOff {
@@ -603,21 +738,21 @@ func (v *view) mainColumn(gtx C, st state, titleC color.NRGBA, heading, s, sub s
 		layout.Rigid(func(gtx C) D {
 			return v.card(gtx, func(gtx C) D {
 				return layout.Flex{Alignment: layout.Middle}.Layout(gtx,
+					layout.Rigid(func(gtx C) D { return v.powerButton(gtx, st) }),
+					hspace(22),
 					layout.Flexed(1, func(gtx C) D {
 						return layout.Flex{Axis: layout.Vertical}.Layout(gtx,
-							layout.Rigid(v.label(14, colMuted, heading).Layout),
-							vspace(7),
-							layout.Rigid(bold(v.label(29, titleC, s)).Layout),
+							layout.Rigid(v.label(13, colMuted, heading).Layout),
 							vspace(6),
-							layout.Rigid(v.label(14, subC, sub).Layout),
+							layout.Rigid(bold(v.label(26, titleC, s)).Layout),
+							vspace(6),
+							layout.Rigid(v.label(13, subC, sub).Layout),
 						)
 					}),
-					hspace(20),
-					layout.Rigid(func(gtx C) D { return v.powerButton(gtx, st) }),
 				)
 			})
 		}),
-		vspace(16),
+		vspace(14),
 		layout.Rigid(v.beaconsCard),
 		vspace(14),
 		layout.Rigid(v.countersCard),
@@ -627,7 +762,7 @@ func (v *view) mainColumn(gtx C, st state, titleC color.NRGBA, heading, s, sub s
 			if st != stateOn || !s.Connection.Enabled {
 				return D{}
 			}
-			return layout.Inset{Top: 12}.Layout(gtx, v.connectionMainCard)
+			return layout.Inset{Top: 14}.Layout(gtx, v.connectionMainCard)
 		}))
 }
 
@@ -752,6 +887,17 @@ func (v *view) connectionMainCard(gtx C) D {
 					}
 					return layout.Flex{Alignment: layout.Middle}.Layout(gtx, row...)
 				}))
+				if pingDur >= 120*time.Millisecond {
+					warnCol := colYellow
+					if pingDur >= 160*time.Millisecond {
+						warnCol = colRed
+					}
+					warnMsg := "Высокий пинг ВПН: выберите сервер с меньшей задержкой во вкладке «Подключения»."
+					if cs.tunnelsAllIPv4() && !cs.BypassGames {
+						warnMsg = "Высокий пинг ВПН: в играх возможна задержка. Выберите сервер ближе или включите «Игры напрямую»."
+					}
+					kids = append(kids, vspace(6), layout.Rigid(v.label(12, warnCol, warnMsg).Layout))
+				}
 			}
 		} else if probing && cs.Protocol != "warp" {
 			kids = append(kids, vspace(8), layout.Rigid(v.label(12, colMuted, "Определяю страну, город и пинг до сервера…").Layout))
@@ -760,15 +906,76 @@ func (v *view) connectionMainCard(gtx C) D {
 	})
 }
 
+func formatUptime(d time.Duration) string {
+	if d < 0 {
+		d = 0
+	}
+	sec := int(d.Seconds())
+	h := sec / 3600
+	m := (sec % 3600) / 60
+	s := sec % 60
+	return fmt.Sprintf("%02d:%02d:%02d", h, m, s)
+}
+
 func (v *view) powerButton(gtx C, st state) D {
+	sz := gtx.Dp(132)
+	ringTarget, glyphTarget, fillTarget := colLine, colMuted, colField
+	caption := "ВКЛЮЧИТЬ"
+	timerText := ""
 	switch st {
 	case stateOn:
-		return v.button(gtx, &v.power, "Выключить", false, true)
+		ringTarget, glyphTarget, fillTarget = colGreen, colGreen, colGreenBg
+		if v.ctl.warn() {
+			ringTarget, glyphTarget = colYellow, colYellow
+		}
+		caption = "ПОДКЛЮЧЁН"
+		if since := v.ctl.startedAt(); !since.IsZero() {
+			timerText = formatUptime(time.Since(since))
+		}
 	case stateStarting, stateStopping:
-		return v.button(gtx, &v.power, "Подождите…", false, false)
+		ringTarget, glyphTarget, fillTarget = colYellow, colYellow, color.NRGBA{colYellow.R, colYellow.G, colYellow.B, 0x1e}
+		caption = "ПОДОЖДИТЕ…"
 	default:
-		return v.button(gtx, &v.power, "Включить", true, true)
+		if v.power.Hovered() {
+			ringTarget, glyphTarget, fillTarget = colRingHover, colText, colHover
+		}
 	}
+	ringC, m1 := v.ringAnim.at(gtx.Now, ringTarget)
+	glyphC, m2 := v.glyphAnim.at(gtx.Now, glyphTarget)
+	fillC, m3 := v.fillAnim.at(gtx.Now, fillTarget)
+	v.animating = v.animating || m1 || m2 || m3
+
+	enabled := st != stateStarting && st != stateStopping
+	if !enabled {
+		gtx = gtx.Disabled()
+	}
+	return v.power.Layout(gtx, func(gtx C) D {
+		gtx.Constraints = layout.Exact(image.Pt(sz, sz))
+		return layout.Stack{Alignment: layout.Center}.Layout(gtx,
+			layout.Expanded(func(gtx C) D {
+				halo := clip.Ellipse{Max: image.Pt(sz, sz)}
+				haloCol := color.NRGBA{ringC.R, ringC.G, ringC.B, 0x18}
+				paint.FillShape(gtx.Ops, haloCol, halo.Op(gtx.Ops))
+
+				pad := gtx.Dp(10)
+				inner := clip.Ellipse{Min: image.Pt(pad, pad), Max: image.Pt(sz-pad, sz-pad)}
+				paint.FillShape(gtx.Ops, fillC, inner.Op(gtx.Ops))
+				paint.FillShape(gtx.Ops, ringC, clip.Stroke{Path: inner.Path(gtx.Ops), Width: float32(max(2, gtx.Dp(2.2)))}.Op())
+				return D{Size: image.Pt(sz, sz)}
+			}),
+			layout.Stacked(func(gtx C) D {
+				kids := []layout.FlexChild{
+					layout.Rigid(func(gtx C) D { return drawGlyph(gtx, glyphPower, glyphC, 30, 2.2) }),
+					vspace(6),
+					layout.Rigid(bold(v.label(10, glyphC, caption)).Layout),
+				}
+				if timerText != "" {
+					kids = append(kids, vspace(2), layout.Rigid(mono(v.label(11, colMuted, timerText)).Layout))
+				}
+				return layout.Flex{Axis: layout.Vertical, Alignment: layout.Middle}.Layout(gtx, kids...)
+			}),
+		)
+	})
 }
 
 func pingColor(b beacon) (color.NRGBA, string) {
@@ -1086,6 +1293,13 @@ func warnLine(l string) bool {
 func (v *view) takeDraft() {
 	s := v.ctl.settings()
 	v.adapters = wnet.Interfaces()
+	v.foreignTunnel = ""
+	for _, i := range v.adapters {
+		if i.Tunnel && !wnet.IsAppAdapter(i.Alias) {
+			v.foreignTunnel = i.Alias
+			break
+		}
+	}
 	v.autoAdapter = "Автоматически"
 	if info, err := physical(""); err == nil {
 		v.autoAdapter = fmt.Sprintf("Автоматически (сейчас «%s»)", info.Alias)
@@ -1187,7 +1401,17 @@ func (v *view) settingsTab(gtx C) D {
 	}
 	running, lines, res, wait := v.check.state()
 	v.updateProfileCheck(gtx, running || v.checkDone != nil)
-	if v.runCheck.Clicked(gtx) && !running && wait <= 0 && v.checkDone == nil && !v.profileCheck.busy() {
+	v.updatePresetActions(gtx)
+	if v.quickSetup.Clicked(gtx) && !running && wait <= 0 && v.checkDone == nil && !v.profileCheck.busy() && !v.quickSetupRunning {
+		v.startQuickSetup()
+	}
+	if v.quickSetupRunning && !v.profileCheck.busy() && !running && v.checkDone == nil {
+		v.quickSetupRunning = false
+		v.quickSetupMsg = "Готово: проверьте результат ниже и нажмите кнопку включения MatchRoute."
+		v.quickSetupErr = false
+	}
+	if v.runCheck.Clicked(gtx) && !running && wait <= 0 && v.checkDone == nil && !v.profileCheck.busy() && !v.quickSetupRunning {
+		v.foreignTunnel = activeForeignTunnel()
 		v.check.start(v.ctl.settings())
 		v.reportMsg, v.checkMsg = "", ""
 	}
@@ -1213,11 +1437,13 @@ func (v *view) settingsTab(gtx C) D {
 	}
 	sections := []layout.Widget{
 		v.startupCard,
+		func(gtx C) D { return v.quickSetupCard(gtx, running || v.checkDone != nil, wait) },
 		func(gtx C) D { return v.checkCard(gtx, running, lines, res, wait) },
 		func(gtx C) D { return v.profileCheckCard(gtx, running || v.checkDone != nil) },
 		v.themeCard,
 		v.adapterCard,
 		v.fakeCard,
+		v.presetShareCard,
 		v.advancedCard,
 		v.aboutCard,
 	}
@@ -1338,12 +1564,182 @@ func checkNextStep(r *checkResult, st state) (string, string) {
 	return "Включить MatchRoute", "Проверка не предложила менять настройки. Включите MatchRoute и попробуйте найти матч."
 }
 
+func (v *view) startQuickSetup() {
+	v.quickSetupRunning = true
+	v.quickSetupErr = false
+	v.foreignTunnel = activeForeignTunnel()
+	v.reportMsg, v.checkMsg = "", ""
+	targets := v.profileCheck.targets()
+	if targets == (profileTargets{}) {
+		targets = profileTargets{fortnite: true, youtube: true, discord: true}
+	}
+	if len(profileCheckCandidatesWithContext(context.Background(), v.ctl.settings(), false)) == 0 {
+		v.quickSetupMsg = "Шаг 1 пропущен (нет сохранённых ВПН-профилей). Шаг 2: проверяю провайдера для игры…"
+		v.check.start(v.ctl.settings())
+		return
+	}
+	v.quickSetupMsg = "Шаг 1/2: подбираю самый быстрый ВПН-профиль для сервисов…"
+	v.startProfileCheck(targets)
+}
+
+func (v *view) onQuickProfileDone(result profileCheckResult) {
+	if result.profile != nil {
+		v.quickSetupMsg = "Шаг 1/2: применяю «" + result.profile.label + "» и перехожу к проверке провайдера…"
+		done := make(chan error, 1)
+		v.profileCheck.applied = done
+		go func() {
+			done <- v.ctl.update(result.apply)
+			changes.Add(1)
+		}()
+		return
+	}
+	v.quickSetupMsg = "Шаг 1/2: подходящий ВПН не найден. Шаг 2/2: проверяю провайдера для прямой игры…"
+	v.check.start(v.ctl.settings())
+}
+
+func (v *view) onQuickApplyDone(err error) {
+	if err != nil {
+		v.quickSetupMsg = "Не удалось применить ВПН-профиль (" + err.Error() + "). Запускаю проверку провайдера…"
+	} else {
+		v.quickSetupMsg = "Шаг 2/2: ВПН-профиль сохранён, проверяю провайдера и заморозку для игры…"
+	}
+	v.check.start(v.ctl.settings())
+}
+
+func (v *view) quickSetupCard(gtx C, checkBusy bool, wait time.Duration) D {
+	return v.card(gtx, func(gtx C) D {
+		kids := v.sectionTitle("Быстрая настройка", "В один клик подбирает самый быстрый рабочий ВПН для сервисов и сразу проверяет провайдера для игры.")
+		busy := v.quickSetupRunning || v.profileCheck.busy() || checkBusy
+		label := "Подобрать ВПН и проверить провайдера"
+		enabled := !busy && wait <= 0
+		if v.quickSetupRunning {
+			label = "Идёт быстрая настройка…"
+		} else if wait > 0 {
+			label = fmt.Sprintf("Повтор проверки через %d с", int(wait.Seconds())+1)
+		}
+		kids = append(kids, layout.Rigid(func(gtx C) D {
+			return v.button(gtx, &v.quickSetup, label, true, enabled)
+		}))
+		if v.foreignTunnel != "" {
+			kids = append(kids, vspace(8), layout.Rigid(v.label(12, colYellow,
+				fmt.Sprintf("Обнаружен активный сторонний ВПН («%s»): выключите его перед проверкой провайдера.", v.foreignTunnel)).Layout))
+		}
+		if v.quickSetupMsg != "" {
+			c := colMuted
+			if v.quickSetupErr {
+				c = colRed
+			}
+			kids = append(kids, vspace(8), layout.Rigid(v.label(13, c, v.quickSetupMsg).Layout))
+		}
+		return layout.Flex{Axis: layout.Vertical}.Layout(gtx, kids...)
+	})
+}
+
+type presetActionResult struct {
+	msg      string
+	err      bool
+	imported bool
+}
+
+func (v *view) updatePresetActions(gtx C) {
+	if v.presetDone != nil {
+		select {
+		case res := <-v.presetDone:
+			v.presetDone = nil
+			v.presetMsg, v.presetErr = res.msg, res.err
+			if res.imported {
+				v.draftFor = 0
+				v.connections.loaded = false
+			}
+		default:
+		}
+	}
+	busy := v.presetDone != nil
+	if v.presetExport.Clicked(gtx) && !busy && v.savePresetFile != nil {
+		v.presetMsg, v.presetErr = "Сохраняю пресет…", false
+		done := make(chan presetActionResult, 1)
+		v.presetDone = done
+		snap := v.ctl.settings()
+		save := v.savePresetFile
+		go func() {
+			path, err := save()
+			if err != nil {
+				done <- presetActionResult{msg: err.Error(), err: true}
+			} else if path == "" {
+				done <- presetActionResult{}
+			} else if data, err := marshalPortablePreset(snap); err != nil {
+				done <- presetActionResult{msg: err.Error(), err: true}
+			} else if err := os.WriteFile(path, data, 0o600); err != nil {
+				done <- presetActionResult{msg: "Не удалось записать файл: " + err.Error(), err: true}
+			} else {
+				done <- presetActionResult{msg: "Пресет сохранён (без ключей ВПН и паролей)."}
+			}
+			changes.Add(1)
+		}()
+	}
+	if v.presetImport.Clicked(gtx) && !busy && v.pickPresetFile != nil {
+		v.presetMsg, v.presetErr = "Открываю пресет…", false
+		done := make(chan presetActionResult, 1)
+		v.presetDone = done
+		pick := v.pickPresetFile
+		ctl := v.ctl
+		go func() {
+			path, err := pick()
+			if err != nil {
+				done <- presetActionResult{msg: err.Error(), err: true}
+			} else if path == "" {
+				done <- presetActionResult{}
+			} else if raw, err := os.ReadFile(path); err != nil {
+				done <- presetActionResult{msg: "Не удалось прочитать файл: " + err.Error(), err: true}
+			} else if err := ctl.update(func(cur *settings) error {
+				next, err := applyPortablePreset(*cur, raw)
+				if err != nil {
+					return err
+				}
+				*cur = next
+				return nil
+			}); err != nil {
+				done <- presetActionResult{msg: err.Error(), err: true}
+			} else {
+				done <- presetActionResult{msg: "Пресет применён. Ключи ВПН и адаптер сохранены.", imported: true}
+			}
+			changes.Add(1)
+		}()
+	}
+}
+
+func (v *view) presetShareCard(gtx C) D {
+	return v.card(gtx, func(gtx C) D {
+		kids := v.sectionTitle("Пресет настроек", "Экспорт и импорт правил маршрутизации (игры, домены, фейк и TTL) без ключей WARP и ссылок ВПН.")
+		busy := v.presetDone != nil
+		kids = append(kids, layout.Rigid(func(gtx C) D {
+			return layout.Flex{Alignment: layout.Middle}.Layout(gtx,
+				layout.Rigid(func(gtx C) D {
+					return v.button(gtx, &v.presetExport, "Экспорт пресета", false, !busy && v.savePresetFile != nil)
+				}),
+				hspace(10),
+				layout.Rigid(func(gtx C) D {
+					return v.button(gtx, &v.presetImport, "Импорт пресета", false, !busy && v.pickPresetFile != nil)
+				}),
+			)
+		}))
+		if v.presetMsg != "" {
+			c := colGreen
+			if v.presetErr {
+				c = colRed
+			}
+			kids = append(kids, vspace(8), layout.Rigid(v.label(13, c, v.presetMsg).Layout))
+		}
+		return layout.Flex{Axis: layout.Vertical}.Layout(gtx, kids...)
+	})
+}
+
 func (v *view) checkCard(gtx C, running bool, lines []string, res *checkResult, wait time.Duration) D {
 	return v.card(gtx, func(gtx C) D {
 		kids := v.sectionTitle("Проверка провайдера", "Сохраняет ли роутер порт, есть ли заморозка, какие фейк и TTL подходят. "+
 			"Около 1–3 минут, пробы с паузами, чтобы не насторожить провайдера.")
 		label := "Проверить"
-		enabled := !running && wait <= 0 && !v.profileCheck.busy()
+		enabled := !running && wait <= 0 && !v.profileCheck.busy() && !v.quickSetupRunning
 		if running {
 			label = "Идёт проверка…"
 		} else if wait > 0 {
@@ -1352,6 +1748,10 @@ func (v *view) checkCard(gtx C, running bool, lines []string, res *checkResult, 
 		kids = append(kids, layout.Rigid(func(gtx C) D {
 			return v.button(gtx, &v.runCheck, label, false, enabled && v.checkDone == nil)
 		}))
+		if v.foreignTunnel != "" {
+			kids = append(kids, vspace(8), layout.Rigid(v.label(12, colYellow,
+				fmt.Sprintf("Обнаружен сторонний ВПН («%s»): для точной проверки выключите его.", v.foreignTunnel)).Layout))
+		}
 		if res != nil && !running {
 			st, _ := v.ctl.state()
 			action, hint := checkNextStep(res, st)
@@ -1443,7 +1843,7 @@ func (v *view) adapterCard(gtx C) D {
 				s += " — " + a.Desc
 			}
 			if a.Tunnel {
-				s += " (похоже на VPN)"
+				s += " (похоже на ВПН)"
 			}
 			kids = append(kids, v.radio(a.Alias, s, &v.adapter))
 		}
@@ -1487,7 +1887,13 @@ func (v *view) aboutCard(gtx C) D {
 // field: an editor on a dark rounded background
 func (v *view) field(gtx C, e *widget.Editor, hint string, minLines int) D {
 	return layout.Background{}.Layout(gtx,
-		func(gtx C) D { return fill(gtx, colField, gtx.Dp(8)) },
+		func(gtx C) D {
+			r := gtx.Dp(12)
+			d := fill(gtx, colField, r)
+			rr := clip.UniformRRect(image.Rectangle{Max: d.Size}, r)
+			paint.FillShape(gtx.Ops, colLine, clip.Stroke{Path: rr.Path(gtx.Ops), Width: 1}.Op())
+			return d
+		},
 		func(gtx C) D {
 			return layout.UniformInset(unit.Dp(10)).Layout(gtx, func(gtx C) D {
 				ed := material.Editor(v.th, e, hint)

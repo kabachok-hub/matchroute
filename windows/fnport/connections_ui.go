@@ -30,7 +30,7 @@ var connectionModes = []struct {
 	{"off", "Выключено"},
 	{"warp", "WARP"},
 	{"amneziawg", "AmneziaWG"},
-	{"vpn", "VPN и подписки"},
+	{"vpn", "ВПН и подписки"},
 }
 
 var connectionUIProtocols = []struct{ id, label string }{
@@ -130,10 +130,13 @@ type connectionView struct {
 	protocol      string
 	epic          widget.Bool
 	epicRouting   widget.Enum // "auto" or "always"
-	discord       widget.Bool
-	youtube       widget.Bool
-	allIPv4       widget.Bool
-	showConfig    widget.Bool
+	discord          widget.Bool
+	youtube          widget.Bool
+	allIPv4          widget.Bool
+	bypassGames      widget.Bool
+	bypassGameChecks []widget.Bool
+	gameChecks       []widget.Bool
+	showConfig       widget.Bool
 	trace         widget.Bool
 	traceOpen     widget.Clickable
 	traceExpanded bool
@@ -221,6 +224,17 @@ func (cv *connectionView) load(s settings) {
 	cv.discord.Value = s.Connection.Discord
 	cv.youtube.Value = s.Connection.YouTube
 	cv.allIPv4.Value = s.Connection.AllIPv4
+	cv.bypassGames.Value = s.Connection.BypassGames
+	bypassIDs := s.Connection.BypassGameIDs
+	if len(bypassIDs) == 0 {
+		bypassIDs = []string{"fortnite"}
+	}
+	cv.bypassGameChecks = make([]widget.Bool, len(gamePresets))
+	cv.gameChecks = make([]widget.Bool, len(gamePresets))
+	for i, g := range gamePresets {
+		cv.bypassGameChecks[i].Value = hasGameID(bypassIDs, g.ID)
+		cv.gameChecks[i].Value = !g.BypassOnly && hasGameID(s.Connection.Games, g.ID)
+	}
 
 	proto := s.Connection.Protocol
 	if proto == "" {
@@ -403,20 +417,36 @@ func (cv *connectionView) draft() (connectionSettings, networkTraceSettings, err
 		}
 	}
 
+	var bypassGameIDs, selectedGames []string
+	for i, g := range gamePresets {
+		if i < len(cv.bypassGameChecks) && cv.bypassGameChecks[i].Value {
+			bypassGameIDs = append(bypassGameIDs, g.ID)
+		}
+		if !g.BypassOnly && i < len(cv.gameChecks) && cv.gameChecks[i].Value {
+			selectedGames = append(selectedGames, g.ID)
+		}
+	}
+	if cv.bypassGames.Value && len(bypassGameIDs) == 0 {
+		bypassGameIDs = []string{"fortnite"}
+	}
+
 	cs := connectionSettings{
-		Enabled:      cv.enabled.Value,
-		Protocol:     protocol,
-		Config:       raw,
-		SourceText:   sourceText,
-		Epic:         cv.epic.Value,
-		EpicAlways:   cv.epicRouting.Value == "always",
-		Discord:      cv.discord.Value,
-		YouTube:      cv.youtube.Value,
-		AllIPv4:      cv.allIPv4.Value,
-		Domains:      domains,
-		Processes:    connectionProcessLines(cv.processes.Text()),
-		Final:        final,
-		Subscription: subscription,
+		Enabled:       cv.enabled.Value,
+		Protocol:      protocol,
+		Config:        raw,
+		SourceText:    sourceText,
+		Epic:          cv.epic.Value,
+		EpicAlways:    cv.epicRouting.Value == "always",
+		Discord:       cv.discord.Value,
+		YouTube:       cv.youtube.Value,
+		AllIPv4:       cv.allIPv4.Value,
+		BypassGames:   cv.bypassGames.Value,
+		BypassGameIDs: bypassGameIDs,
+		Games:         selectedGames,
+		Domains:       domains,
+		Processes:     connectionProcessLines(cv.processes.Text()),
+		Final:         final,
+		Subscription:  subscription,
 	}
 	ts := networkTraceSettings{
 		Enabled:   cv.trace.Value,
@@ -523,7 +553,7 @@ func (v *view) smallButton(gtx C, c *widget.Clickable, s string, enabled bool) D
 	}
 	return c.Layout(gtx, func(gtx C) D {
 		return layout.Background{}.Layout(gtx,
-			func(gtx C) D { return fill(gtx, bg, gtx.Dp(7)) },
+			func(gtx C) D { return fill(gtx, bg, gtx.Dp(10)) },
 			func(gtx C) D {
 				return layout.Inset{Top: 6, Bottom: 6, Left: 12, Right: 12}.Layout(gtx, bold(v.label(12, fg, s)).Layout)
 			})
@@ -554,7 +584,7 @@ func (v *view) connectionModeSelector(gtx C) D {
 	innerW := max(0, totalW-pad*2)
 	segW := innerW / len(connectionModes)
 
-	paint.FillShape(gtx.Ops, colField, clip.UniformRRect(image.Rect(0, 0, totalW, totalH), gtx.Dp(10)).Op(gtx.Ops))
+	paint.FillShape(gtx.Ops, colField, clip.UniformRRect(image.Rect(0, 0, totalW, totalH), gtx.Dp(12)).Op(gtx.Ops))
 
 	fromIdx := modeIndex(cv.prevMode)
 	toIdx := modeIndex(cv.mode)
@@ -571,7 +601,7 @@ func (v *view) connectionModeSelector(gtx C) D {
 		pillW = totalW - pad - pillX
 	}
 	pillRect := image.Rect(pillX, pad, pillX+pillW, pad+itemH)
-	pillRRect := clip.UniformRRect(pillRect, gtx.Dp(8))
+	pillRRect := clip.UniformRRect(pillRect, gtx.Dp(10))
 	paint.FillShape(gtx.Ops, colCard, pillRRect.Op(gtx.Ops))
 	paint.FillShape(gtx.Ops, colLine, clip.Stroke{Path: pillRRect.Path(gtx.Ops), Width: 1}.Op())
 
@@ -1096,11 +1126,19 @@ func (v *view) vpnModePanel(gtx C) D {
 		if title == "" {
 			title = "Подписка"
 		}
+		sortLabel := "По пингу"
+		if cv.imports.sortPingActive {
+			sortLabel = "По порядку"
+		}
 		kids = append(kids,
 			vspace(12),
 			layout.Rigid(func(gtx C) D {
 				return layout.Flex{Alignment: layout.Middle}.Layout(gtx,
 					layout.Flexed(1, v.label(12, colMuted, fmt.Sprintf("%s · серверов: %d", title, len(sub.Nodes))).Layout),
+					layout.Rigid(func(gtx C) D {
+						return v.smallButton(gtx, &cv.imports.sortByPing, sortLabel, len(sub.Nodes) > 1)
+					}),
+					hspace(8),
 					layout.Rigid(func(gtx C) D {
 						return v.smallButton(gtx, &cv.imports.pingBtn, pingLabel, !cv.imports.pinging && !cv.importing())
 					}))
@@ -1124,7 +1162,7 @@ func (v *view) connectionsBody(gtx C) D {
 			if disabled {
 				gtx = gtx.Disabled()
 			}
-			kids := v.sectionTitle("Подключение", "Выберите WARP или свой VPN и укажите ниже, какой трафик направлять через него.")
+			kids := v.sectionTitle("Подключение", "Выберите WARP или свой ВПН и укажите ниже, какой трафик направлять через него.")
 			kids = append(kids, layout.Rigid(v.connectionModeSelector), vspace(14))
 			switch cv.mode {
 			case "off":
@@ -1149,9 +1187,16 @@ func (v *view) connectionsBody(gtx C) D {
 			}
 			kids := v.sectionTitle("Что направлять через подключение", "Чтобы оставить только игровую маршрутизацию Fortnite, выберите «Выключено» вверху и нажмите «Применить».")
 			kids = append(kids, layout.Rigid(func(gtx C) D {
-				return v.switchRow(gtx, &cv.allIPv4, "Весь интернет-трафик IPv4", "TCP и UDP идут через выбранный VPN. IPv6 и локальная сеть идут напрямую.")
+				return v.switchRow(gtx, &cv.allIPv4, "Весь интернет-трафик IPv4", "TCP и UDP идут через выбранный ВПН. IPv6 и локальная сеть идут напрямую.")
 			}))
 			if cv.allIPv4.Value {
+				kids = append(kids, vspace(8), layout.Rigid(func(gtx C) D {
+					return v.switchRow(gtx, &cv.bypassGames, "Игры напрямую (минуя ВПН)", "Оставьте выключенным, если игра работает только с ВПН. Включите, чтобы снизить пинг в выбранных играх.")
+				}))
+				if cv.bypassGames.Value {
+					kids = append(kids, vspace(6), layout.Rigid(v.label(12, colMuted, "Какие игры оставлять напрямую (игровой UDP):").Layout), vspace(4))
+					kids = append(kids, v.gamePresetGrid(cv.bypassGameChecks, true)...)
+				}
 				return layout.Flex{Axis: layout.Vertical}.Layout(gtx, kids...)
 			}
 			kids = append(kids, vspace(10), layout.Rigid(func(gtx C) D {
@@ -1175,7 +1220,15 @@ func (v *view) connectionsBody(gtx C) D {
 				vspace(10),
 				layout.Rigid(func(gtx C) D {
 					return v.switchRow(gtx, &cv.discord, "Discord", "Сообщения, медиафайлы, стримы и голосовые каналы")
-				}))
+				}),
+				vspace(10),
+				layout.Rigid(v.divider),
+				vspace(10),
+				layout.Rigid(v.label(13, colText, "Игры через ВПН").Layout),
+				vspace(2),
+				layout.Rigid(v.label(12, colMuted, "Если какая-то игра не подключается к серверам без ВПН — отметьте её здесь.").Layout),
+				vspace(6))
+			kids = append(kids, v.gamePresetGrid(cv.gameChecks, false)...)
 			return layout.Flex{Axis: layout.Vertical}.Layout(gtx, kids...)
 		})
 	}
@@ -1234,6 +1287,39 @@ func (v *view) connectionsBody(gtx C) D {
 	}
 
 	return layout.Flex{Axis: layout.Vertical}.Layout(gtx, children...)
+}
+
+func (v *view) gamePresetGrid(checks []widget.Bool, includeBypassOnly bool) []layout.FlexChild {
+	var indices []int
+	for i, g := range gamePresets {
+		if (!includeBypassOnly && g.BypassOnly) || i >= len(checks) {
+			continue
+		}
+		indices = append(indices, i)
+	}
+	var rows []layout.FlexChild
+	for i := 0; i < len(indices); i += 2 {
+		left := indices[i]
+		right := -1
+		if i+1 < len(indices) {
+			right = indices[i+1]
+		}
+		rows = append(rows, layout.Rigid(func(gtx C) D {
+			cell := func(idx int) layout.FlexChild {
+				if idx < 0 {
+					return layout.Flexed(1, func(gtx C) D { return D{} })
+				}
+				g := gamePresets[idx]
+				return layout.Flexed(1, func(gtx C) D {
+					return layout.Inset{Right: 8, Bottom: 4}.Layout(gtx, func(gtx C) D {
+						return v.connectionCheck(gtx, &checks[idx], g.Label)
+					})
+				})
+			}
+			return layout.Flex{Alignment: layout.Middle}.Layout(gtx, cell(left), cell(right))
+		}))
+	}
+	return rows
 }
 
 func (v *view) warpTab(gtx C) D {

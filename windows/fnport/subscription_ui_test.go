@@ -200,3 +200,27 @@ func TestSubscriptionPingRunsOnceOnLoadAndByButton(t *testing.T) {
 		t.Fatalf("button ping calls = %d, want %d", got, wantFirst*2)
 	}
 }
+
+func TestSubscriptionServerSearchAndPingSort(t *testing.T) {
+	sub := &connectionSubscription{
+		URL: "https://sub.example/list",
+		Nodes: []subscriptionNode{
+			{ID: "de", Name: "Germany Frankfurt", Protocol: "vless"},
+			{ID: "fi", Name: "Finland Helsinki", Protocol: "hysteria2"},
+			{ID: "us", Name: "USA New York", Protocol: "vless"},
+		},
+	}
+	pings := map[string]profilePingState{
+		"de": {Checked: true, OK: true, RTT: 55 * time.Millisecond},
+		"fi": {Checked: true, OK: true, RTT: 25 * time.Millisecond},
+		"us": {Checked: true, OK: false},
+	}
+	sorted := subscriptionServerIndices(sub, "", pings, true)
+	if len(sorted) != 3 || sub.Nodes[sorted[0]].ID != "fi" || sub.Nodes[sorted[1]].ID != "de" || sub.Nodes[sorted[2]].ID != "us" {
+		t.Fatalf("unexpected ping-sorted order: %v", sorted)
+	}
+	filtered := subscriptionServerIndices(sub, "hysteria", pings, true)
+	if len(filtered) != 1 || sub.Nodes[filtered[0]].ID != "fi" {
+		t.Fatalf("unexpected search filter result: %v", filtered)
+	}
+}

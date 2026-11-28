@@ -25,11 +25,18 @@ var discordDomains = vpn.DiscordDomains
 var youtubeDomains = []string{"youtube.com", "googlevideo.com", "ytimg.com", "youtu.be", "youtube-nocookie.com", "youtubei.googleapis.com"}
 
 func (s connectionSettings) matchesExtraDomain(domain string) bool {
-	return vpn.MatchDomain(domain, s.Domains) || (s.YouTube && vpn.MatchDomain(domain, youtubeDomains))
+	if vpn.MatchDomain(domain, s.Domains) || (s.YouTube && vpn.MatchDomain(domain, youtubeDomains)) {
+		return true
+	}
+	return !s.AllIPv4 && gameMatchesDomain(s.Games, domain)
 }
 
 func (s connectionSettings) tunnelsAllIPv4() bool {
 	return s.Enabled && s.AllIPv4
+}
+
+func (s connectionSettings) capturesProcesses() bool {
+	return len(s.Processes) > 0 || (!s.AllIPv4 && len(normalizeGameIDs(s.Games, false)) > 0)
 }
 
 func selectedProcess(name string, names []string) bool {
@@ -56,6 +63,9 @@ func (s connectionSettings) selects(owner wnet.ProcessOwner, domain string) bool
 		return true
 	}
 	if s.matchesExtraDomain(domain) {
+		return true
+	}
+	if !s.AllIPv4 && gameMatchesProcess(s.Games, owner.Name) {
 		return true
 	}
 	return selectedProcess(owner.Name, s.Processes)
@@ -282,11 +292,27 @@ func (r *connectionRouter) selectedUDP(src, dst netip.AddrPort, game bool) bool 
 	if r == nil || !r.settings.Enabled {
 		return false
 	}
-	if r.settings.tunnelsAllIPv4() {
-		return vpn.IsRoutableIPv4(dst.Addr())
-	}
 	matchPort := (dst.Port() >= 9000 && dst.Port() <= 9999) || (dst.Port() >= 15000 && dst.Port() <= 15999)
-	if (game || matchPort) && len(r.settings.Processes) == 0 && r.ownerLookup == nil {
+	if r.settings.tunnelsAllIPv4() {
+		if !vpn.IsRoutableIPv4(dst.Addr()) {
+			return false
+		}
+		if r.settings.BypassGames {
+			bypassIDs := effectiveBypassGameIDs(r.settings)
+			var o wnet.ProcessOwner
+			if r.ownerLookup != nil || len(bypassIDs) > 0 {
+				o = r.owner(17, src, dst)
+			}
+			if hasGameID(bypassIDs, "fortnite") && isFortniteGameUDP(o.Name, game, matchPort, dst.Port()) {
+				return false
+			}
+			if gameMatchesProcess(bypassIDs, o.Name) {
+				return false
+			}
+		}
+		return true
+	}
+	if (game || matchPort) && !r.settings.capturesProcesses() && r.ownerLookup == nil {
 		return false
 	}
 	if !game && !matchPort {
@@ -298,7 +324,7 @@ func (r *connectionRouter) selectedUDP(src, dst netip.AddrPort, game bool) bool 
 			return true
 		}
 	}
-	if len(r.settings.Processes) == 0 && r.ownerLookup == nil && !r.settings.Discord {
+	if !r.settings.capturesProcesses() && r.ownerLookup == nil && !r.settings.Discord {
 		return false
 	}
 	o := r.owner(17, src, dst)

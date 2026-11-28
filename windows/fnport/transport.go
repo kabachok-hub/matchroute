@@ -30,9 +30,12 @@ type connectionSettings struct {
 	SourceText   string                  `json:"source_text,omitempty"`
 	Processes    []string                `json:"processes,omitempty"`
 	Domains      []string                `json:"domains,omitempty"`
-	YouTube      bool                    `json:"youtube,omitempty"`
-	AllIPv4      bool                    `json:"all_ipv4,omitempty"`
-	Epic         bool                    `json:"epic"`
+	YouTube       bool                    `json:"youtube,omitempty"`
+	AllIPv4       bool                    `json:"all_ipv4,omitempty"`
+	BypassGames   bool                    `json:"bypass_games,omitempty"`
+	BypassGameIDs []string                `json:"bypass_game_ids,omitempty"`
+	Games         []string                `json:"games,omitempty"`
+	Epic          bool                    `json:"epic"`
 	EpicAlways   bool                    `json:"epic_always,omitempty"`
 	Discord      bool                    `json:"discord"`
 	Final        string                  `json:"final,omitempty"`

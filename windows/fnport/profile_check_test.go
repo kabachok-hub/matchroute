@@ -2,10 +2,12 @@ package main
 
 import (
 	"context"
+	"encoding/json"
 	"net/http"
 	"net/http/httptest"
 	"reflect"
 	"testing"
+	"time"
 )
 
 func TestProfileCheckTargets(t *testing.T) {
@@ -14,6 +16,44 @@ func TestProfileCheckTargets(t *testing.T) {
 	}
 	if got := (profileTargets{allIPv4: true}).probes(); len(got) != 4 {
 		t.Fatalf("all IPv4 should test each service: %v", got)
+	}
+}
+
+func TestProfileCheckCandidatesSortedByLowestPing(t *testing.T) {
+	orig := measureProfilePingFunc
+	defer func() { measureProfilePingFunc = orig }()
+	measureProfilePingFunc = func(_ context.Context, _ string, raw json.RawMessage, _ string) (time.Duration, error) {
+		switch string(raw) {
+		case `{"type":"socks","server":"slow.example","server_port":1080}`:
+			return 180 * time.Millisecond, nil
+		case `{"type":"socks","server":"fast.example","server_port":1080}`:
+			return 25 * time.Millisecond, nil
+		case `{"type":"socks","server":"mid.example","server_port":1080}`:
+			return 60 * time.Millisecond, nil
+		default:
+			return 0, context.DeadlineExceeded
+		}
+	}
+	s := settings{
+		Connection: connectionSettings{
+			Protocol: "off",
+			Subscription: &connectionSubscription{
+				URL: "https://example.org/sub",
+				Nodes: []subscriptionNode{
+					{ID: "1", Name: "Slow", Protocol: "socks", Config: json.RawMessage(`{"type":"socks","server":"slow.example","server_port":1080}`)},
+					{ID: "2", Name: "Dead", Protocol: "socks", Config: json.RawMessage(`{"type":"socks","server":"dead.example","server_port":1080}`)},
+					{ID: "3", Name: "Fast", Protocol: "socks", Config: json.RawMessage(`{"type":"socks","server":"fast.example","server_port":1080}`)},
+					{ID: "4", Name: "Mid", Protocol: "socks", Config: json.RawMessage(`{"type":"socks","server":"mid.example","server_port":1080}`)},
+				},
+			},
+		},
+	}
+	got := profileCheckCandidatesWithContext(context.Background(), s, true)
+	if len(got) != 4 {
+		t.Fatalf("got %d candidates, want 4", len(got))
+	}
+	if got[0].label != "Fast" || got[1].label != "Mid" || got[2].label != "Slow" || got[3].label != "Dead" {
+		t.Fatalf("unexpected candidate order: %+v", got)
 	}
 }
 
@@ -36,6 +76,19 @@ func TestProfileCheckApplyPreservesOtherSettings(t *testing.T) {
 	after.Adapter = "Other Ethernet"
 	if err := result.apply(&after); err == nil {
 		t.Fatal("stale recommendation accepted after an adapter change")
+	}
+
+	bypassRes := profileCheckResult{
+		before:  before,
+		targets: profileTargets{allIPv4: true, bypassGames: true},
+		profile: &profileCheckCandidate{conn: connectionSettings{Protocol: "warp"}},
+	}
+	after = before
+	if err := bypassRes.apply(&after); err != nil {
+		t.Fatal(err)
+	}
+	if !after.Connection.AllIPv4 || !after.Connection.BypassGames || !hasGameID(after.Connection.BypassGameIDs, "fortnite") {
+		t.Fatalf("bypassGames not applied: %+v", after.Connection)
 	}
 }
 

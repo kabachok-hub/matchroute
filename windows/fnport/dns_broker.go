@@ -107,11 +107,12 @@ func (b *winDNSBroker) installIPs(service string, ips []netip.Addr) int {
 // Match the DNS socket itself. A shared Windows DNS Client socket cannot identify
 // the original caller and keeps the existing domain-based policy.
 func (b *winDNSBroker) selectedDNSProcess(proto uint8, src, dst netip.AddrPort) bool {
-	processes := b.router.settings.Processes
-	if len(processes) == 0 {
+	s := b.router.settings
+	if !s.capturesProcesses() {
 		return false
 	}
-	return selectedProcess(b.router.owner(proto, src, dst).Name, processes)
+	owner := b.router.owner(proto, src, dst).Name
+	return selectedProcess(owner, s.Processes) || (!s.AllIPv4 && gameMatchesProcess(s.Games, owner))
 }
 
 func (b *winDNSBroker) answer(parent context.Context, wire []byte, selectedProcess bool) []byte {
@@ -247,6 +248,11 @@ func (b *winDNSBroker) refreshServiceRoutes(ctx context.Context, tunnelReady boo
 	}
 	if s.YouTube {
 		resolveGroup("extra", youtubeDomains, true)
+	}
+	if !s.AllIPv4 && len(s.Games) > 0 {
+		if gd := gameDomains(s.Games); len(gd) > 0 {
+			resolveGroup("extra", gd, true)
+		}
 	}
 }
 

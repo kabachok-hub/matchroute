@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"image"
 	"image/color"
+	"sort"
 	"strings"
 	"sync"
 	"time"
@@ -41,7 +42,10 @@ type connectionImportView struct {
 	subscription       *connectionSubscription
 	fetch              widget.Clickable
 	pingBtn            widget.Clickable
+	sortByPing         widget.Clickable
+	sortPingActive     bool
 	importFile         widget.Clickable
+	serverSearch       widget.Editor
 	serverList         widget.List
 	serverChoices      []widget.Clickable
 	fetchDone          chan subscriptionResult
@@ -66,7 +70,10 @@ func (cv *connectionView) cancelImport() {
 
 func (cv *connectionView) loadSubscriptionView(s *connectionSubscription) {
 	cv.imports.subscription = cloneSubscription(s)
+	cv.imports.serverSearch.SingleLine = true
+	cv.imports.serverSearch.SetText("")
 	cv.imports.serverList.Axis = layout.Vertical
+	cv.imports.serverList.Position = layout.Position{}
 	cv.imports.serverChoices = nil
 	if s != nil {
 		cv.imports.serverChoices = make([]widget.Clickable, len(s.Nodes))
@@ -258,6 +265,10 @@ func (v *view) updateConnectionImports(gtx C) {
 	if i.pingBtn.Clicked(gtx) && !i.pinging && !cv.importing() {
 		cv.startProfilePings()
 	}
+	if i.sortByPing.Clicked(gtx) {
+		i.sortPingActive = !i.sortPingActive
+		i.serverList.Position = layout.Position{}
+	}
 
 	if i.fetch.Clicked(gtx) && !cv.importing() && cv.applyDone == nil {
 		source := strings.TrimSpace(cv.config.Text())
@@ -307,6 +318,40 @@ func (v *view) updateConnectionImports(gtx C) {
 	}
 }
 
+func subscriptionServerIndices(s *connectionSubscription, query string, pings map[string]profilePingState, sortByPing bool) []int {
+	if s == nil || len(s.Nodes) == 0 {
+		return nil
+	}
+	q := strings.ToLower(strings.TrimSpace(query))
+	out := make([]int, 0, len(s.Nodes))
+	for idx, node := range s.Nodes {
+		if q != "" {
+			cleanTitle, country := vpn.DisplayNodeName(node.Name)
+			hay := strings.ToLower(cleanTitle + " " + node.Name + " " + country + " " + vpn.ProtocolLabel(node.Protocol))
+			if !strings.Contains(hay, q) {
+				continue
+			}
+		}
+		out = append(out, idx)
+	}
+	if sortByPing {
+		sort.SliceStable(out, func(a, b int) bool {
+			pa := pings[s.Nodes[out[a]].ID]
+			pb := pings[s.Nodes[out[b]].ID]
+			oka := pa.Checked && pa.OK && pa.RTT > 0
+			okb := pb.Checked && pb.OK && pb.RTT > 0
+			if oka != okb {
+				return oka
+			}
+			if oka && okb {
+				return pa.RTT < pb.RTT
+			}
+			return false
+		})
+	}
+	return out
+}
+
 // subscriptionServerList renders an inline Opus-styled server list inside a rounded container
 // with country flags, server ping, and protocol badges (zero floating popup overlap).
 func (v *view) subscriptionServerList(gtx C) D {
@@ -316,88 +361,102 @@ func (v *view) subscriptionServerList(gtx C) D {
 	if s == nil || s.URL != strings.TrimSpace(cv.config.Text()) || len(s.Nodes) == 0 {
 		return D{}
 	}
+	i.serverSearch.SingleLine = true
+	indices := subscriptionServerIndices(s, i.serverSearch.Text(), i.nodePings, i.sortPingActive)
 
-	return layout.Background{}.Layout(gtx,
-		func(gtx C) D { return fill(gtx, colField, gtx.Dp(8)) },
-		func(gtx C) D {
-			return layout.UniformInset(unit.Dp(6)).Layout(gtx, func(gtx C) D {
-				gtx.Constraints.Min.Y = 0
-				gtx.Constraints.Max.Y = min(gtx.Constraints.Max.Y, gtx.Dp(204))
-				return v.list(gtx, &i.serverList, len(s.Nodes), func(gtx C, idx int) D {
-					node := s.Nodes[idx]
-					active := node.ID == s.Selected
-					cleanTitle, country := vpn.DisplayNodeName(node.Name)
-					badge := vpn.ProtocolShortBadge(node.Protocol)
-					pCol, pTxt := profilePingLook(i.nodePings[node.ID], i.pinging)
+	return layout.Flex{Axis: layout.Vertical}.Layout(gtx,
+		layout.Rigid(func(gtx C) D {
+			return v.field(gtx, &i.serverSearch, "Поиск сервера (страна, город, протокол)…", 1)
+		}),
+		vspace(6),
+		layout.Rigid(func(gtx C) D {
+			return layout.Background{}.Layout(gtx,
+				func(gtx C) D { return fill(gtx, colField, gtx.Dp(12)) },
+				func(gtx C) D {
+					return layout.UniformInset(unit.Dp(6)).Layout(gtx, func(gtx C) D {
+						gtx.Constraints.Min.Y = 0
+						gtx.Constraints.Max.Y = min(gtx.Constraints.Max.Y, gtx.Dp(204))
+						if len(indices) == 0 {
+							return layout.UniformInset(unit.Dp(10)).Layout(gtx, v.label(12, colMuted, "Ничего не найдено по запросу.").Layout)
+						}
+						return v.list(gtx, &i.serverList, len(indices), func(gtx C, pos int) D {
+							idx := indices[pos]
+							node := s.Nodes[idx]
+							active := node.ID == s.Selected
+							cleanTitle, country := vpn.DisplayNodeName(node.Name)
+							badge := vpn.ProtocolShortBadge(node.Protocol)
+							pCol, pTxt := profilePingLook(i.nodePings[node.ID], i.pinging)
 
-					return layout.Inset{Bottom: 2}.Layout(gtx, func(gtx C) D {
-						return i.serverChoices[idx].Layout(gtx, func(gtx C) D {
-							rowBg := colField
-							if active {
-								rowBg = colCard
-							} else if i.serverChoices[idx].Hovered() {
-								rowBg = colHover
-							}
-							return layout.Background{}.Layout(gtx,
-								func(gtx C) D {
-									d := fill(gtx, rowBg, gtx.Dp(6))
+							return layout.Inset{Bottom: 2}.Layout(gtx, func(gtx C) D {
+								return i.serverChoices[idx].Layout(gtx, func(gtx C) D {
+									rowBg := colField
 									if active {
-										rr := clip.UniformRRect(image.Rectangle{Max: d.Size}, gtx.Dp(6))
-										paint.FillShape(gtx.Ops, colLine, clip.Stroke{Path: rr.Path(gtx.Ops), Width: 1}.Op())
+										rowBg = colCard
+									} else if i.serverChoices[idx].Hovered() {
+										rowBg = colHover
 									}
-									return d
-								},
-								func(gtx C) D {
-									gtx.Constraints.Min.X = gtx.Constraints.Max.X
-									return layout.Inset{Top: 8, Bottom: 8, Left: 10, Right: 10}.Layout(gtx, func(gtx C) D {
-										return layout.Flex{Alignment: layout.Middle}.Layout(gtx,
-											layout.Rigid(func(gtx C) D {
-												return drawRadioIndicator(gtx, active)
-											}),
-											hspace(10),
-											layout.Rigid(func(gtx C) D {
-												if country == "" {
-													return D{}
-												}
-												return layout.Inset{Right: 8}.Layout(gtx, func(gtx C) D {
-													return drawFlag(gtx, country, 12)
-												})
-											}),
-											layout.Flexed(1, func(gtx C) D {
-												lbl := v.label(13, colText, cleanTitle)
-												if active {
-													lbl = bold(lbl)
-												}
-												lbl.MaxLines = 1
-												return lbl.Layout(gtx)
-											}),
-											layout.Rigid(func(gtx C) D {
-												if pTxt == "" {
-													return D{}
-												}
-												return layout.Inset{Left: 8}.Layout(gtx, bold(v.label(12, pCol, pTxt)).Layout)
-											}),
-											hspace(8),
-											layout.Rigid(func(gtx C) D {
-												badgeFg := colMuted
-												if active {
-													badgeFg = colGreen
-												}
-												return layout.Background{}.Layout(gtx,
-													func(gtx C) D { return fill(gtx, colBg, gtx.Dp(4)) },
-													func(gtx C) D {
-														return layout.Inset{Top: 2, Bottom: 2, Left: 6, Right: 6}.Layout(gtx,
-															mono(v.label(10, badgeFg, badge)).Layout)
-													})
-											}),
-										)
-									})
+									return layout.Background{}.Layout(gtx,
+										func(gtx C) D {
+											d := fill(gtx, rowBg, gtx.Dp(10))
+											if active {
+												rr := clip.UniformRRect(image.Rectangle{Max: d.Size}, gtx.Dp(10))
+												paint.FillShape(gtx.Ops, colLine, clip.Stroke{Path: rr.Path(gtx.Ops), Width: 1}.Op())
+											}
+											return d
+										},
+										func(gtx C) D {
+											gtx.Constraints.Min.X = gtx.Constraints.Max.X
+											return layout.Inset{Top: 8, Bottom: 8, Left: 10, Right: 10}.Layout(gtx, func(gtx C) D {
+												return layout.Flex{Alignment: layout.Middle}.Layout(gtx,
+													layout.Rigid(func(gtx C) D {
+														return drawRadioIndicator(gtx, active)
+													}),
+													hspace(10),
+													layout.Rigid(func(gtx C) D {
+														if country == "" {
+															return D{}
+														}
+														return layout.Inset{Right: 8}.Layout(gtx, func(gtx C) D {
+															return drawFlag(gtx, country, 12)
+														})
+													}),
+													layout.Flexed(1, func(gtx C) D {
+														lbl := v.label(13, colText, cleanTitle)
+														if active {
+															lbl = bold(lbl)
+														}
+														lbl.MaxLines = 1
+														return lbl.Layout(gtx)
+													}),
+													layout.Rigid(func(gtx C) D {
+														if pTxt == "" {
+															return D{}
+														}
+														return layout.Inset{Left: 8}.Layout(gtx, bold(v.label(12, pCol, pTxt)).Layout)
+													}),
+													hspace(8),
+													layout.Rigid(func(gtx C) D {
+														badgeFg := colMuted
+														if active {
+															badgeFg = colGreen
+														}
+														return layout.Background{}.Layout(gtx,
+															func(gtx C) D { return fill(gtx, colBg, gtx.Dp(6)) },
+															func(gtx C) D {
+																return layout.Inset{Top: 2, Bottom: 2, Left: 6, Right: 6}.Layout(gtx,
+																	mono(v.label(10, badgeFg, badge)).Layout)
+															})
+													}),
+												)
+											})
+										})
 								})
+							})
 						})
 					})
 				})
-			})
-		})
+		}),
+	)
 }
 
 func drawRadioIndicator(gtx C, selected bool) D {

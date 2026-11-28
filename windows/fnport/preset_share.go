@@ -1,0 +1,109 @@
+package main
+
+import (
+	"encoding/json"
+	"errors"
+	"strings"
+)
+
+const presetShareVersion = 1
+
+// portablePreset captures routing and game-bypass settings without private keys,
+// subscription URLs, or local adapter choices so presets can be shared safely.
+type portablePreset struct {
+	Version       int      `json:"version"`
+	Fake          string   `json:"fake,omitempty"`
+	FakeTTL       int      `json:"fake_ttl,omitempty"`
+	Routes        []string `json:"routes,omitempty"`
+	GamePorts     []string `json:"game_ports,omitempty"`
+	PairFrom      string   `json:"pair_from,omitempty"`
+	PairOffset    int      `json:"pair_offset,omitempty"`
+	YouTube       bool     `json:"youtube,omitempty"`
+	Epic          bool     `json:"epic"`
+	EpicAlways    bool     `json:"epic_always,omitempty"`
+	Discord       bool     `json:"discord"`
+	AllIPv4       bool     `json:"all_ipv4,omitempty"`
+	BypassGames   bool     `json:"bypass_games,omitempty"`
+	BypassGameIDs []string `json:"bypass_game_ids,omitempty"`
+	Games         []string `json:"games,omitempty"`
+	Domains       []string `json:"domains,omitempty"`
+	Processes     []string `json:"processes,omitempty"`
+}
+
+func buildPortablePreset(s settings) portablePreset {
+	return portablePreset{
+		Version:       presetShareVersion,
+		Fake:          s.Fake,
+		FakeTTL:       s.FakeTTL,
+		Routes:        append([]string(nil), s.Routes...),
+		GamePorts:     append([]string(nil), s.GamePorts...),
+		PairFrom:      s.PairFrom,
+		PairOffset:    s.PairOffset,
+		YouTube:       s.Connection.YouTube,
+		Epic:          s.Connection.Epic,
+		EpicAlways:    s.Connection.EpicAlways,
+		Discord:       s.Connection.Discord,
+		AllIPv4:       s.Connection.AllIPv4,
+		BypassGames:   s.Connection.BypassGames,
+		BypassGameIDs: normalizeGameIDs(s.Connection.BypassGameIDs, true),
+		Games:         normalizeGameIDs(s.Connection.Games, false),
+		Domains:       append([]string(nil), s.Connection.Domains...),
+		Processes:     append([]string(nil), s.Connection.Processes...),
+	}
+}
+
+func marshalPortablePreset(s settings) ([]byte, error) {
+	b, err := json.MarshalIndent(buildPortablePreset(s), "", "  ")
+	if err != nil {
+		return nil, err
+	}
+	return append(b, '\n'), nil
+}
+
+func applyPortablePreset(cur settings, raw []byte) (settings, error) {
+	if len(raw) > 256<<10 {
+		return settings{}, errors.New("файл пресета слишком большой")
+	}
+	var p portablePreset
+	if err := json.Unmarshal(raw, &p); err != nil {
+		return settings{}, errors.New("не удалось прочитать JSON пресета")
+	}
+	if p.Version != 0 && p.Version != presetShareVersion {
+		return settings{}, errors.New("неподдерживаемая версия пресета")
+	}
+	next := cur
+	if strings.TrimSpace(p.Fake) != "" {
+		next.Fake = strings.TrimSpace(p.Fake)
+	}
+	if p.FakeTTL > 0 {
+		next.FakeTTL = p.FakeTTL
+	}
+	if len(p.Routes) > 0 {
+		next.Routes = append([]string(nil), p.Routes...)
+	}
+	if len(p.GamePorts) > 0 {
+		next.GamePorts = append([]string(nil), p.GamePorts...)
+	}
+	if strings.TrimSpace(p.PairFrom) != "" {
+		next.PairFrom = strings.TrimSpace(p.PairFrom)
+		next.PairOffset = p.PairOffset
+	}
+	next.Connection.YouTube = p.YouTube
+	next.Connection.Epic = p.Epic
+	next.Connection.EpicAlways = p.EpicAlways
+	next.Connection.Discord = p.Discord
+	next.Connection.AllIPv4 = p.AllIPv4
+	next.Connection.BypassGames = p.BypassGames
+	next.Connection.BypassGameIDs = normalizeGameIDs(p.BypassGameIDs, true)
+	if next.Connection.BypassGames && len(next.Connection.BypassGameIDs) == 0 {
+		next.Connection.BypassGameIDs = []string{"fortnite"}
+	}
+	next.Connection.Games = normalizeGameIDs(p.Games, false)
+	next.Connection.Domains = append([]string(nil), p.Domains...)
+	next.Connection.Processes = append([]string(nil), p.Processes...)
+
+	if _, err := next.config(); err != nil {
+		return settings{}, err
+	}
+	return next, nil
+}

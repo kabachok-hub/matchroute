@@ -220,6 +220,12 @@ func (c *controller) state() (state, string) {
 	return c.st, c.err
 }
 
+func (c *controller) startedAt() time.Time {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.since
+}
+
 // startFromCheck applies only the recommendation's fake fields: the rest of the settings may
 // have changed since the check. start is a no-op when already on, so this never toggles it off.
 func (c *controller) startFromCheck(rec *settings) error {
@@ -280,7 +286,7 @@ func (c *controller) startLocked() {
 	wnet.PhysIndex, wnet.PhysAddr = info.Index, info.Addr
 	logf("интернет идёт через «%s» (%s)", info.Alias, info.Desc)
 	if info.Tunnel {
-		logf("ВНИМАНИЕ: похоже, это VPN. Игра пойдёт через него, а не напрямую: выключите VPN/WARP.")
+		logf("ВНИМАНИЕ: похоже, это ВПН. Игра пойдёт через него, а не напрямую: выключите ВПН/WARP.")
 	}
 	if set.Connection.Enabled && set.Connection.Protocol == "warp" && !set.Warp.ready() {
 		fail(errorf("для выбранного подключения сначала получите ключ WARP"))
@@ -316,7 +322,7 @@ func (c *controller) startLocked() {
 	// Full IPv4 and full-process rules need 0.0.0.0/1 + 128.0.0.0/1. Service and domain rules
 	// use interface DNS + dynamic /32 routes (+ Discord voice UDP prefixes when Discord is on),
 	// keeping the rest of the PC's traffic on the native Windows network stack.
-	cfg.captureAll = set.Connection.tunnelsAllIPv4() || (set.Connection.Enabled && len(set.Connection.Processes) > 0)
+	cfg.captureAll = set.Connection.tunnelsAllIPv4() || (set.Connection.Enabled && set.Connection.capturesProcesses())
 	routed := append([]netip.Prefix(nil), cfg.routes...)
 	if cfg.captureAll {
 		routed = append(routed, netip.MustParsePrefix("0.0.0.0/1"), netip.MustParsePrefix("128.0.0.0/1"))
@@ -380,9 +386,13 @@ func (c *controller) startLocked() {
 		router.trace = trace
 	}
 	if set.Connection.tunnelsAllIPv4() {
-		logf("Подключения: интернет-трафик TCP и UDP по IPv4 направляется через подключение")
+		if set.Connection.BypassGames {
+			logf("Подключения: интернет-трафик TCP и UDP по IPv4 направляется через подключение (выбранные игры напрямую)")
+		} else {
+			logf("Подключения: интернет-трафик TCP и UDP по IPv4 направляется через подключение")
+		}
 	} else if cfg.captureAll {
-		logf("Подключения: перехват IPv4 включён для выбранных приложений (%d), остальные процессы идут напрямую", len(set.Connection.Processes))
+		logf("Подключения: перехват IPv4 включён для выбранных приложений и игр, остальные процессы идут напрямую")
 	} else if !set.Connection.Enabled {
 		logf("Дополнительное подключение выключено: сервисы Epic и Discord идут напрямую")
 	}

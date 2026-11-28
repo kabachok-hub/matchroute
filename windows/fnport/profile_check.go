@@ -10,6 +10,8 @@ import (
 	"net/http"
 	"net/netip"
 	"reflect"
+	"sort"
+	"sync"
 	"time"
 
 	"github.com/YUNGSLXRD/fnport/windows/internal/vpn"
@@ -17,12 +19,13 @@ import (
 )
 
 type profileTargets struct {
-	fortnite, youtube, discord, allIPv4 bool
+	fortnite, youtube, discord, allIPv4, bypassGames bool
 }
 
 type profileCheckCandidate struct {
 	label string
 	conn  connectionSettings
+	ping  time.Duration
 }
 
 type profileCheckResult struct {
@@ -32,19 +35,42 @@ type profileCheckResult struct {
 	targets profileTargets
 }
 
-// Prefer the current server, then the saved WARP profile and servers already imported by the user.
+func pingCandidateRTT(ctx context.Context, conn connectionSettings) time.Duration {
+	if conn.Protocol == "off" || conn.Protocol == "warp" || len(conn.Config) == 0 {
+		return 0
+	}
+	cctx, cancel := context.WithTimeout(ctx, 2500*time.Millisecond)
+	defer cancel()
+	d, err := measureProfilePingFunc(cctx, conn.Protocol, conn.Config, conn.Final)
+	if err != nil || d <= 0 {
+		return 0
+	}
+	return d
+}
+
+// Prefer reachable candidates with the lowest measured ping, keeping WARP and current config in the pool.
 func profileCheckCandidates(s settings) []profileCheckCandidate {
+	return profileCheckCandidatesWithContext(context.Background(), s, true)
+}
+
+func profileCheckCandidatesWithContext(ctx context.Context, s settings, probePings bool) []profileCheckCandidate {
 	const limit = 6
-	var out []profileCheckCandidate
-	add := func(label string, conn connectionSettings) {
-		for _, c := range out {
+	var rawList []profileCheckCandidate
+	seen := func(conn connectionSettings) bool {
+		for _, c := range rawList {
 			if c.conn.Protocol == conn.Protocol && c.conn.Final == conn.Final && bytes.Equal(c.conn.Config, conn.Config) {
-				return
+				return true
 			}
 		}
+		return false
+	}
+	add := func(label string, conn connectionSettings) {
+		if seen(conn) {
+			return
+		}
 		conn.Enabled = true
-		if len(out) < limit && conn.validate() == nil {
-			out = append(out, profileCheckCandidate{label, conn})
+		if conn.validate() == nil {
+			rawList = append(rawList, profileCheckCandidate{label: label, conn: conn})
 		}
 	}
 	if s.Connection.Protocol != "off" && s.Connection.Protocol != "warp" && len(s.Connection.Config) > 0 {
@@ -55,19 +81,67 @@ func profileCheckCandidates(s settings) []profileCheckCandidate {
 	}
 	if sub := s.Connection.Subscription; sub != nil {
 		for i, node := range sub.Nodes {
-			if len(out) == limit {
-				break
-			}
 			// Keep the stored list read-only. The selected ID is changed on a shallow copy;
 			// the controller takes its own copy when applying a match.
 			choice := *sub
 			choice.Selected = node.ID
-			add(fmt.Sprintf("Сервер подписки №%d", i+1), connectionSettings{
+			label := fmt.Sprintf("Сервер подписки №%d", i+1)
+			if clean, _ := vpn.DisplayNodeName(node.Name); clean != "" {
+				label = clean
+			}
+			add(label, connectionSettings{
 				Protocol: node.Protocol, Config: node.Config, SourceText: sub.URL, Subscription: &choice,
 			})
 		}
 	}
-	return out
+	if len(rawList) == 0 {
+		return nil
+	}
+	if probePings {
+		var wg sync.WaitGroup
+		sem := make(chan struct{}, 6)
+		for i := range rawList {
+			if rawList[i].conn.Protocol == "warp" {
+				continue
+			}
+			wg.Add(1)
+			go func(idx int) {
+				defer wg.Done()
+				sem <- struct{}{}
+				defer func() { <-sem }()
+				rawList[idx].ping = pingCandidateRTT(ctx, rawList[idx].conn)
+			}(i)
+		}
+		wg.Wait()
+	}
+
+	sort.SliceStable(rawList, func(i, j int) bool {
+		pi, pj := rawList[i].ping, rawList[j].ping
+		// Keep WARP near the front when compared against slow (>120ms) or unreachable nodes,
+		// while letting fast low-ping servers run first.
+		ri := pi
+		if rawList[i].conn.Protocol == "warp" {
+			ri = 80 * time.Millisecond
+		}
+		rj := pj
+		if rawList[j].conn.Protocol == "warp" {
+			rj = 80 * time.Millisecond
+		}
+		switch {
+		case ri > 0 && rj > 0:
+			return ri < rj
+		case ri > 0:
+			return true
+		case rj > 0:
+			return false
+		default:
+			return false
+		}
+	})
+	if len(rawList) > limit {
+		rawList = rawList[:limit]
+	}
+	return rawList
 }
 
 type profileProbe struct {
@@ -97,7 +171,7 @@ func checkProfileCandidates(ctx context.Context, s settings, targets profileTarg
 		result.message = "Выберите сервисы для проверки."
 		return result
 	}
-	candidates := profileCheckCandidates(s)
+	candidates := profileCheckCandidatesWithContext(ctx, s, true)
 	if len(candidates) == 0 {
 		result.message = "Сначала получите ключ WARP или сохраните профиль либо подписку во вкладке «Подключения»."
 		return result
@@ -111,13 +185,20 @@ func checkProfileCandidates(ctx context.Context, s settings, targets profileTarg
 		if ctx.Err() != nil {
 			break
 		}
-		if failure := checkProfile(ctx, s, iface.Alias, candidate.conn, probes, targets.allIPv4); failure == "" {
+		failure, measuredPing := checkProfile(ctx, s, iface.Alias, candidate.conn, probes, targets.allIPv4)
+		if failure == "" {
+			if measuredPing > 0 {
+				candidate.ping = measuredPing
+			}
 			result.profile = &candidate
-			result.message = candidate.label + " прошёл все выбранные пробы."
+			if candidate.ping > 0 {
+				result.message = fmt.Sprintf("%s (%d мс) прошёл все выбранные пробы.", candidate.label, max(int64(1), candidate.ping.Milliseconds()))
+			} else {
+				result.message = candidate.label + " прошёл все выбранные пробы."
+			}
 			return result
-		} else {
-			result.message += fmt.Sprintf("%s — %s.\n", candidate.label, failure)
 		}
+		result.message += fmt.Sprintf("%s — %s.\n", candidate.label, failure)
 	}
 	result.message += "Подходящий профиль среди проверенных не найден."
 	if ctx.Err() != nil {
@@ -126,7 +207,7 @@ func checkProfileCandidates(ctx context.Context, s settings, targets profileTarg
 	return result
 }
 
-func checkProfile(parent context.Context, s settings, iface string, candidate connectionSettings, probes []profileProbe, checkUDP bool) string {
+func checkProfile(parent context.Context, s settings, iface string, candidate connectionSettings, probes []profileProbe, checkUDP bool) (string, time.Duration) {
 	ctx, cancel := context.WithTimeout(parent, 35*time.Second)
 	defer cancel()
 	router := &connectionRouter{settings: candidate, tcp: &tcpRelay{ctx: ctx}}
@@ -142,9 +223,11 @@ func checkProfile(parent context.Context, s settings, iface string, candidate co
 		router.transport, err = startConnection(ctx, candidate, iface)
 	}
 	if err != nil {
-		return "профиль не подключился"
+		return "профиль не подключился", 0
 	}
+	var measuredPing time.Duration
 	if router.native != nil {
+		measuredPing = time.Duration(router.native.lastRTT.Load())
 		defer router.native.close()
 	}
 	if router.transport != nil {
@@ -177,13 +260,13 @@ func checkProfile(parent context.Context, s settings, iface string, candidate co
 	}}
 	for _, probe := range probes {
 		if !probe.check(ctx, client) {
-			return probe.service + " не прошёл проверку HTTPS"
+			return probe.service + " не прошёл проверку HTTPS", measuredPing
 		}
 	}
 	if checkUDP && !checkProfileUDP(ctx, router) {
-		return "не прошла проверка UDP"
+		return "не прошла проверка UDP", measuredPing
 	}
-	return ""
+	return "", measuredPing
 }
 
 func (p profileProbe) check(ctx context.Context, client *http.Client) bool {
@@ -252,6 +335,10 @@ func (r profileCheckResult) apply(s *settings) error {
 	cur.YouTube = r.targets.youtube || r.targets.allIPv4
 	cur.Discord = r.targets.discord || r.targets.allIPv4
 	cur.AllIPv4 = r.targets.allIPv4
+	cur.BypassGames = r.targets.allIPv4 && r.targets.bypassGames
+	if cur.BypassGames && len(cur.BypassGameIDs) == 0 {
+		cur.BypassGameIDs = []string{"fortnite"}
+	}
 	s.Connection = cur
 	return nil
 }
