@@ -6,11 +6,9 @@ MatchRoute помогает проверить и обработать игро�
 
 Это самостоятельная Windows-версия на основе [fnport](https://github.com/YUNGSLXRD/fnport) от YUNGSLXRD, базовый коммит [5fa4656](https://github.com/YUNGSLXRD/fnport/commit/5fa4656b9d8e8c86dc06bdde83be6fedf8356337). Проект не связан с Epic Games.
 
-## Скриншоты
+## Скриншот
 
-![Главная вкладка «Обзор» с состоянием маршрутизации и пингом до серверов Epic](docs/img/matchroute-overview.jpg)
-
-![Вкладка «Подключения» с выбором профиля и правилами для сервисов Epic](docs/img/matchroute-connections.jpg)
+![Главная вкладка «Обзор» в MatchRoute 0.1.5](docs/img/matchroute-overview.png)
 
 ## Запуск
 
