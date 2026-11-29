@@ -8,7 +8,7 @@ MatchRoute помогает проверить и обработать игро�
 
 ## Скриншот
 
-![Главная вкладка «Обзор» в MatchRoute 0.1.5](docs/img/matchroute-overview.png)
+![Главная вкладка «Обзор» в MatchRoute](docs/img/matchroute-overview.png)
 
 ## Запуск
 
