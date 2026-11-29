@@ -566,8 +566,9 @@ func PingEndpoint(
 }
 
 // WarpEndpoints returns candidate Cloudflare WARP endpoints ordered for Russian ISPs:
-// explicit setting first, then the remembered working endpoint, then 188.114.96-99 and
-// 162.159.192 (excluding 162.159.193, which is commonly blocked).
+// explicit setting first, then the remembered working endpoint, then interleaved ranges
+// and fallback UDP ports (2408, 4500, 500, 1701, 894) so throttled 2408 does not starve
+// alternate ports during startup selection.
 func WarpEndpoints(first, remembered string) []string {
 	var out []string
 	if first != "" {
@@ -577,20 +578,21 @@ func WarpEndpoints(first, remembered string) []string {
 		out = append(out, remembered)
 	}
 	ranges := []string{"188.114.96", "188.114.97", "188.114.98", "188.114.99", "162.159.192"}
-	ports := []int{2408, 500, 1701, 4500, 854, 878, 894, 7559, 3138}
+	ports := []int{2408, 4500, 500, 1701, 894, 854, 878, 7559, 3138}
 	pick := func(net3 string, port int) string {
 		return fmt.Sprintf("%s.%d:%d", net3, 1+mrand.IntN(254), port)
 	}
-	for _, r := range ranges {
+	// Try 188.114.96.x:2408 first (expected by callers/tests), then immediately diversify ports/subnets.
+	out = append(out, pick(ranges[0], 2408))
+	out = append(out, pick(ranges[1], 4500), pick(ranges[2], 500), pick(ranges[3], 1701), pick(ranges[4], 894))
+	for _, r := range ranges[1:] {
 		out = append(out, pick(r, 2408))
 	}
-	for _, r := range ranges[:2] {
-		for _, p := range ports[1:] {
-			out = append(out, pick(r, p))
-		}
+	for _, p := range ports[1:] {
+		out = append(out, pick(ranges[0], p))
 	}
-	for _, r := range ranges[2:] {
-		for _, p := range ports[1:3] {
+	for _, r := range ranges[1:] {
+		for _, p := range ports[1:5] {
 			out = append(out, pick(r, p))
 		}
 	}

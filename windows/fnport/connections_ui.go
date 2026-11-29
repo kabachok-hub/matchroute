@@ -119,6 +119,7 @@ type connectionView struct {
 	warpConfOpen  bool
 	warpConfBtn   widget.Clickable
 	warpLowMTUBtn widget.Clickable
+	warpSwitchBtn widget.Clickable
 	warpApplyConf widget.Clickable
 	warpImportBtn widget.Clickable
 	warpConf      widget.Editor
@@ -450,13 +451,13 @@ func (cv *connectionView) draft() (connectionSettings, networkTraceSettings, err
 		BlockQUIC:      cv.blockQUIC.Value,
 		DirectSplitTLS: cv.directSplitTLS.Value,
 		AllIPv4:        cv.allIPv4.Value,
-		BypassGames:   cv.bypassGames.Value,
-		BypassGameIDs: bypassGameIDs,
-		Games:         selectedGames,
-		Domains:       domains,
-		Processes:     connectionProcessLines(cv.processes.Text()),
-		Final:         final,
-		Subscription:  subscription,
+		BypassGames:    cv.bypassGames.Value,
+		BypassGameIDs:  bypassGameIDs,
+		Games:          selectedGames,
+		Domains:        domains,
+		Processes:      connectionProcessLines(cv.processes.Text()),
+		Final:          final,
+		Subscription:   subscription,
 	}
 	ts := networkTraceSettings{
 		Enabled:   cv.trace.Value,
@@ -889,6 +890,29 @@ func (v *view) updateConnections(gtx C) {
 		}()
 	}
 
+	if cv.warpSwitchBtn.Clicked(gtx) && !busy {
+		cv.failed = false
+		cur := v.ctl.settings()
+		if cur.Warp.Endpoint != "" {
+			cv.statusNote = "Сброшен сохранённый узел WARP: подключаюсь к другому."
+			cv.message = "Переключаю узел WARP…"
+			cv.applyDone = make(chan error, 1)
+			done, ctl := cv.applyDone, v.ctl
+			go func() {
+				clearRememberedEndpoint()
+				done <- ctl.update(func(s *settings) error {
+					s.Warp.Endpoint = ""
+					return nil
+				})
+				changes.Add(1)
+			}()
+		} else if v.ctl.switchWarpNode() {
+			cv.message = "Подбираю другой узел WARP (порты 4500/500/1701/2408)…"
+		} else {
+			cv.message = "Кэш узла WARP сброшен: при включении подберётся новый сервер."
+		}
+	}
+
 	if cv.warpLowMTUBtn.Clicked(gtx) && !busy {
 		cv.failed = false
 		cur := v.ctl.settings()
@@ -1060,11 +1084,18 @@ func (v *view) warpModePanel(gtx C) D {
 				}),
 				hspace(8),
 				layout.Rigid(func(gtx C) D {
+					return v.compactButton(gtx, &cv.warpConfBtn, confBtnLabel, false, true)
+				}))
+		}),
+		vspace(8),
+		layout.Rigid(func(gtx C) D {
+			return layout.Flex{Alignment: layout.Middle}.Layout(gtx,
+				layout.Rigid(func(gtx C) D {
 					return v.compactButton(gtx, &cv.warpLowMTUBtn, mtuBtnLabel, false, cv.applyDone == nil && !cv.speedRunning && cv.flushDone == nil)
 				}),
 				hspace(8),
 				layout.Rigid(func(gtx C) D {
-					return v.compactButton(gtx, &cv.warpConfBtn, confBtnLabel, false, true)
+					return v.compactButton(gtx, &cv.warpSwitchBtn, "Сменить узел", false, s.Warp.ready() && cv.applyDone == nil && !cv.speedRunning && cv.flushDone == nil)
 				}))
 		}),
 	}

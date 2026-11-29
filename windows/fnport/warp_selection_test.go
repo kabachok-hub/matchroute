@@ -8,6 +8,7 @@ import (
 	"net/http/httptest"
 	"net/netip"
 	"os"
+	"strings"
 	"testing"
 	"time"
 
@@ -174,5 +175,34 @@ func TestSettingsValidatesWarpMTU(t *testing.T) {
 		if _, err := s.config(); err == nil {
 			t.Fatalf("invalid WARP MTU %d accepted", bad)
 		}
+	}
+}
+
+func TestBetterWarpExitMeasuredPrefersUnthrottledEndpoint(t *testing.T) {
+	// Fast unthrottled endpoint within +30ms beats a severely throttled (<5 Mbps) one in the same tier.
+	if !betterWarpExitMeasured("HEL", 68*time.Millisecond, 18.0, "RIX", 55*time.Millisecond, 2.3) {
+		t.Fatal("expected 18 Mbps endpoint within +13ms to beat 2.3 Mbps throttled endpoint")
+	}
+	// If the fast endpoint is much further (>+30ms) or in a worse tier, keep lower RTT / better tier.
+	if betterWarpExitMeasured("FRA", 30*time.Millisecond, 25.0, "RIX", 55*time.Millisecond, 2.3) {
+		t.Fatal("tier 1 Germany should not displace tier 0 priority country")
+	}
+	if betterWarpExitMeasured("HEL", 110*time.Millisecond, 18.0, "RIX", 55*time.Millisecond, 2.3) {
+		t.Fatal("distant +55ms endpoint should not displace local endpoint")
+	}
+}
+
+func TestWarpEndpointsDiversifiesPortsEarly(t *testing.T) {
+	eps := warpEndpoints("")
+	if len(eps) < 6 {
+		t.Fatalf("too few WARP endpoints: %d", len(eps))
+	}
+	seenPorts := map[string]bool{}
+	for _, ep := range eps[:5] {
+		_, port, _ := strings.Cut(ep, ":")
+		seenPorts[port] = true
+	}
+	if len(seenPorts) < 4 {
+		t.Fatalf("first 5 WARP endpoints did not diversify UDP ports: %v", eps[:5])
 	}
 }

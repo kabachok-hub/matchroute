@@ -621,6 +621,10 @@ func warpExitTier(colo string) int {
 	}
 }
 func betterWarpExit(colo string, rtt time.Duration, bestColo string, bestRTT time.Duration) bool {
+	return betterWarpExitMeasured(colo, rtt, 0, bestColo, bestRTT, 0)
+}
+
+func betterWarpExitMeasured(colo string, rtt time.Duration, mbps float64, bestColo string, bestRTT time.Duration, bestMbps float64) bool {
 	tier := warpExitTier(colo)
 	if tier < 0 || rtt <= 0 {
 		return false
@@ -629,10 +633,21 @@ func betterWarpExit(colo string, rtt time.Duration, bestColo string, bestRTT tim
 		return true
 	}
 	bestTier := warpExitTier(bestColo)
-	return bestTier < 0 || tier < bestTier || tier == bestTier && rtt < bestRTT
+	if bestTier < 0 || tier != bestTier {
+		return bestTier < 0 || tier < bestTier
+	}
+	// Within the same tier, prefer an unthrottled endpoint over a severely shaped (<5 Mbps) one
+	// if latency stays within +30 ms.
+	if bestMbps > 0 && bestMbps < 5.0 && mbps >= 8.0 && rtt <= bestRTT+30*time.Millisecond {
+		return true
+	}
+	if mbps > 0 && mbps < 5.0 && bestMbps >= 8.0 && bestRTT <= rtt+30*time.Millisecond {
+		return false
+	}
+	return rtt < bestRTT
 }
 
-const warpCompareWindow = 4 * time.Second
+const warpCompareWindow = 5 * time.Second
 
 func startWarpWith(ws warpSettings) (*warpTunnel, error) {
 	ctx := ws.ctx
@@ -650,11 +665,12 @@ func selectWarpExit(ctx context.Context, endpoints []string, window time.Duratio
 	probeCtx := ctx
 	var best *warpTunnel
 	var bestRTT time.Duration
+	var bestMbps float64
 	bestColo := ""
 	preferred, excluded := 0, 0
 	eligibleSeen := false
 	for i, ep := range endpoints {
-		if probeCtx.Err() != nil || preferred >= 3 || i >= 16 {
+		if probeCtx.Err() != nil || preferred >= 4 || i >= 16 {
 			break
 		}
 		w, rtt, colo := probe(probeCtx, ep)
@@ -686,12 +702,13 @@ func selectWarpExit(ctx context.Context, endpoints []string, window time.Duratio
 		if where == "" {
 			where = colo
 		}
-		logf("WARP: %s ведёт в %s (%s), %d мс; проверка загрузки %.1f Мбит/с (%d КБ)", ep, where, colo, rtt.Milliseconds(), w.download.mbps(), w.download.Bytes>>10)
-		if betterWarpExit(colo, rtt, bestColo, bestRTT) {
+		mbps := w.download.mbps()
+		logf("WARP: %s ведёт в %s (%s), %d мс; проверка загрузки %.1f Мбит/с (%d КБ)", ep, where, colo, rtt.Milliseconds(), mbps, w.download.Bytes>>10)
+		if betterWarpExitMeasured(colo, rtt, mbps, bestColo, bestRTT, bestMbps) {
 			if best != nil {
 				best.close()
 			}
-			best, bestRTT, bestColo = w, rtt, colo
+			best, bestRTT, bestMbps, bestColo = w, rtt, mbps, colo
 		} else {
 			w.close()
 		}
@@ -1312,11 +1329,14 @@ func lastEndpoint() string {
 	return m[k]
 }
 
-// rememberEndpoint: w's endpoint, when its exit is abroad (one in Russia is taken only for want
-// of another, and is not worth trying first)
+// rememberEndpoint: w's endpoint, when its exit is abroad and not severely throttled
+// (a Russian exit or <4 Mbps shaped endpoint is not worth trying first on the next start)
 func rememberEndpoint(w *warpTunnel) {
 	k, ep := networkKey(), w.where()
 	if colo, _, _ := w.exitParts(); k == "" || ep == "" || coloCountry[colo] == "RU" {
+		return
+	}
+	if mbps := w.download.mbps(); mbps > 0 && mbps < 4.0 {
 		return
 	}
 	m := map[string]string{}
@@ -1330,6 +1350,43 @@ func rememberEndpoint(w *warpTunnel) {
 	if b, err := json.Marshal(m); err == nil {
 		os.WriteFile(warpEndpointPath(), b, 0o644)
 	}
+}
+
+func clearRememberedEndpoint() {
+	k := networkKey()
+	if k == "" {
+		return
+	}
+	m := map[string]string{}
+	if b, err := os.ReadFile(warpEndpointPath()); err == nil {
+		json.Unmarshal(b, &m)
+	}
+	if _, ok := m[k]; !ok {
+		return
+	}
+	delete(m, k)
+	if b, err := json.Marshal(m); err == nil {
+		_ = os.WriteFile(warpEndpointPath(), b, 0o644)
+	}
+}
+
+func (c *controller) switchWarpNode() bool {
+	clearRememberedEndpoint()
+	c.mu.Lock()
+	t := c.tcp
+	st := c.st
+	c.mu.Unlock()
+	if st == stateOn && t != nil && t.connection != nil && t.connection.settings.Protocol == "warp" {
+		if w := t.warp.Load(); w != nil {
+			w.close()
+			select {
+			case t.warpStall <- struct{}{}:
+			default:
+			}
+			return true
+		}
+	}
+	return false
 }
 
 func inPrefixes(a netip.Addr, ps []netip.Prefix) bool {

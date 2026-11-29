@@ -43,7 +43,7 @@ MatchRoute помогает проверить и обработать игро�
 Для сборки из исходников на Windows x64 нужны PowerShell 7, Go 1.26.10 и NSIS 3.13. Команды `go` и `makensis` должны быть доступны в `PATH`.
 
 ```powershell
-pwsh -File windows/build-matchroute.ps1 -Version v0.1.9
+pwsh -File windows/build-matchroute.ps1 -Version v0.1.10
 ```
 
 Скрипт проверяет хеши сторонних архивов, собирает sing-box из зафиксированной ревизии, запускает проверки Go и создаёт установщик и файл контрольной суммы в **windows/dist**.

@@ -334,7 +334,9 @@ func (r *connectionRouter) selectedUDP(src, dst netip.AddrPort, game bool) bool 
 			if hasGameID(bypassIDs, "fortnite") && isFortniteGameUDP(o.Name, game, matchPort, dst.Port()) {
 				return false
 			}
-			if gameMatchesProcess(bypassIDs, o.Name) {
+			// Do not bypass arbitrary non-match Fortnite UDP (STUN/EOS/control) when Fortnite
+			// is checked: on Symmetric NAT / restricted ISPs only heavy match ports stay direct.
+			if gameMatchesNonFortniteProcess(bypassIDs, o.Name) {
 				return false
 			}
 		}

@@ -115,7 +115,7 @@ func TestConnectionPolicySelectsProcessAndDropsQUIC(t *testing.T) {
 	}
 
 	bypassRouter := &connectionRouter{
-		settings: connectionSettings{Enabled: true, AllIPv4: true, BypassGames: true, BypassGameIDs: []string{"roblox"}, BlockQUIC: true},
+		settings: connectionSettings{Enabled: true, AllIPv4: true, BypassGames: true, BypassGameIDs: []string{"fortnite", "roblox"}, BlockQUIC: true},
 		ownerLookup: func(_ uint8, _, _ netip.AddrPort) (wnet.ProcessOwner, error) {
 			return wnet.ProcessOwner{Name: "RobloxPlayerBeta.exe"}, nil
 		},
@@ -128,6 +128,27 @@ func TestConnectionPolicySelectsProcessAndDropsQUIC(t *testing.T) {
 	}
 	if !bypassRouter.dropsQUIC(src, quicDst, false) {
 		t.Fatal("expected browser UDP:443 to be dropped in AllIPv4 + BlockQUIC")
+	}
+
+	// Fortnite in BypassGames must bypass match/beacon ports (9000-9999, 15000-15999, 22222)
+	// while keeping non-match control/STUN UDP in the tunnel for Symmetric NAT resilience.
+	bypassRouter.ownerLookup = func(_ uint8, _, _ netip.AddrPort) (wnet.ProcessOwner, error) {
+		return wnet.ProcessOwner{Name: "FortniteClient-Win64-Shipping.exe"}, nil
+	}
+	for _, directPort := range []uint16{9000, 15000, 22222} {
+		dst := netip.AddrPortFrom(netip.MustParseAddr("18.1.2.3"), directPort)
+		if bypassRouter.selectedUDP(src, dst, directPort != 22222) {
+			t.Fatalf("Fortnite port %d should bypass VPN in BypassGames", directPort)
+		}
+	}
+	for _, tunnelPort := range []uint16{3478, 5795, 443} {
+		dst := netip.AddrPortFrom(netip.MustParseAddr("54.1.2.3"), tunnelPort)
+		if !bypassRouter.selectedUDP(src, dst, false) {
+			t.Fatalf("Fortnite non-match UDP port %d should stay in VPN tunnel", tunnelPort)
+		}
+	}
+	if !isFortniteGameUDP("", false, false, 22222) {
+		t.Fatal("Epic QoS beacon port 22222 should bypass even when owner lookup is empty")
 	}
 }
 

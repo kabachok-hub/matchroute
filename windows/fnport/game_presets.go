@@ -164,6 +164,14 @@ func effectiveBypassGameIDs(s connectionSettings) []string {
 }
 
 func gameMatchesProcess(ids []string, proc string) bool {
+	return gameMatchesProcessFiltered(ids, proc, true)
+}
+
+func gameMatchesNonFortniteProcess(ids []string, proc string) bool {
+	return gameMatchesProcessFiltered(ids, proc, false)
+}
+
+func gameMatchesProcessFiltered(ids []string, proc string, allowFortnite bool) bool {
 	if len(ids) == 0 {
 		return false
 	}
@@ -173,7 +181,7 @@ func gameMatchesProcess(ids []string, proc string) bool {
 	}
 	for _, id := range ids {
 		g, ok := gamePresetByID(id)
-		if !ok {
+		if !ok || (!allowFortnite && g.ID == "fortnite") {
 			continue
 		}
 		if selectedProcess(proc, g.Processes) {
@@ -218,9 +226,13 @@ func gameDomains(ids []string) []string {
 }
 
 func isFortniteGameUDP(proc string, game, matchPort bool, dstPort uint16) bool {
-	lower := strings.ToLower(filepath.Base(strings.ReplaceAll(strings.TrimSpace(proc), `\`, "/")))
-	if (game || matchPort || dstPort == qos.EchoPort) && strings.HasPrefix(lower, "fortnite") {
+	if !(game || matchPort || dstPort == qos.EchoPort) {
+		return false
+	}
+	trimmed := strings.TrimSpace(proc)
+	if trimmed == "" {
 		return true
 	}
-	return (game || matchPort) && lower == ""
+	lower := strings.ToLower(filepath.Base(strings.ReplaceAll(trimmed, `\`, "/")))
+	return lower == "" || lower == "." || strings.HasPrefix(lower, "fortnite")
 }

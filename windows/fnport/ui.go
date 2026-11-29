@@ -580,7 +580,7 @@ func (v *view) windowBar(gtx C) D {
 }
 
 func (v *view) sidebar(gtx C) D {
-	w := gtx.Dp(176)
+	w := gtx.Dp(194)
 	gtx.Constraints.Min.X = w
 	gtx.Constraints.Max.X = w
 	gtx.Constraints.Min.Y = gtx.Constraints.Max.Y
