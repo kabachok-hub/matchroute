@@ -2,6 +2,7 @@ package main
 
 import (
 	"encoding/json"
+	"strings"
 	"testing"
 )
 
@@ -32,5 +33,11 @@ func TestNewestInstaller(t *testing.T) {
 	}
 	if got := newestInstaller(releases, "0.1.4"); got != nil {
 		t.Fatalf("same version, prereleases, drafts and incomplete releases must be ignored: %+v", got)
+	}
+	if got := newestInstaller(releases, "0.1.8"); got != nil {
+		t.Fatalf("current or newer version must not report an update: %+v", got)
+	}
+	if _, ok := semverParts(strings.TrimPrefix("v0.1.8", "v")); !ok {
+		t.Fatal("v-prefixed semver tag must parse cleanly")
 	}
 }

@@ -607,6 +607,9 @@ func (v *view) sidebar(gtx C) D {
 						}
 						return layout.Flex{Axis: layout.Vertical}.Layout(gtx,
 							layout.Rigid(func(gtx C) D {
+								return layout.Inset{Left: 2, Bottom: 6}.Layout(gtx, mono(v.label(11, colGray, "Сейчас: "+version)).Layout)
+							}),
+							layout.Rigid(func(gtx C) D {
 								return v.smallButton(gtx, &v.openUpdate, "Обновить до v"+up.version, true)
 							}),
 							vspace(6),

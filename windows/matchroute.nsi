@@ -56,9 +56,7 @@ Function un.onInit
 FunctionEnd
 
 Section "MatchRoute"
-    ${If} ${FileExists} "$INSTDIR\Uninstall.exe"
-        !insertmacro RequireClosedApp
-    ${EndIf}
+    !insertmacro RequireClosedApp
     SetShellVarContext all
     SetOutPath "$INSTDIR"
     File "${PAYLOAD}\MatchRoute.exe"
@@ -73,6 +71,7 @@ Section "MatchRoute"
     WriteUninstaller "$INSTDIR\Uninstall.exe"
 
     CreateShortCut "$SMPROGRAMS\MatchRoute.lnk" "$INSTDIR\MatchRoute.exe"
+    CreateShortCut "$DESKTOP\MatchRoute.lnk" "$INSTDIR\MatchRoute.exe"
     WriteRegStr HKLM "${UNINSTALL_KEY}" "DisplayName" "MatchRoute"
     WriteRegStr HKLM "${UNINSTALL_KEY}" "DisplayVersion" "${APP_VERSION}"
     WriteRegStr HKLM "${UNINSTALL_KEY}" "Publisher" "kabachok-hub"
@@ -97,6 +96,7 @@ Section "Uninstall"
     ${EndIf}
     SetShellVarContext all
     Delete "$SMPROGRAMS\MatchRoute.lnk"
+    Delete "$DESKTOP\MatchRoute.lnk"
     Delete "$INSTDIR\MatchRoute.exe"
     Delete "$INSTDIR\sing-box.exe"
     Delete "$INSTDIR\wintun.dll"
