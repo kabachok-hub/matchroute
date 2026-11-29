@@ -24,6 +24,7 @@ type winDNSBroker struct {
 	addRoute    func(netip.Prefix) error
 	dohPrimary  *vpn.DoHClient
 	dohFallback *vpn.DoHClient
+	physicalDNS func(context.Context, []byte) ([]byte, error)
 	sem         chan struct{}
 
 	routeMu     sync.Mutex
@@ -129,7 +130,8 @@ func (b *winDNSBroker) answer(parent context.Context, wire []byte, selectedProce
 	allIPv4 := b.router.settings.tunnelsAllIPv4()
 	host := strings.TrimSuffix(strings.ToLower(q[0].Name.String()), ".")
 	localName := !strings.Contains(host, ".") || vpn.MatchDomain(host, []string{"local", "home.arpa"})
-	tunnelDNS := svc != "" || selectedProcess || (allIPv4 && !localName)
+	bypassRU := allIPv4 && b.router.settings.BypassRU && svc == "" && !selectedProcess && isRussianDomain(host)
+	tunnelDNS := svc != "" || selectedProcess || (allIPv4 && !localName && !bypassRU)
 	if tunnelDNS && (q[0].Type == dnsmessage.TypeAAAA || q[0].Type == dnsTypeHTTPS) {
 		return vpn.DNSFailure(wire, dnsmessage.RCodeSuccess)
 	}
@@ -137,6 +139,10 @@ func (b *winDNSBroker) answer(parent context.Context, wire []byte, selectedProce
 	ctx, cancel := context.WithTimeout(parent, 6*time.Second)
 	defer cancel()
 
+	physForward := b.physicalDNS
+	if physForward == nil {
+		physForward = forwardPhysicalDNS
+	}
 	var reply []byte
 	if tunnelDNS {
 		reply, err = b.dohPrimary.Exchange(ctx, wire)
@@ -146,10 +152,10 @@ func (b *winDNSBroker) answer(parent context.Context, wire []byte, selectedProce
 		// While Epic is in direct-first mode and the tunnel is still starting up,
 		// fall back to physical DNS and route the learned Epic IP into fnport.
 		if err != nil && !allIPv4 && !selectedProcess && svc == "epic" && !b.router.always.Load() && ctx.Err() == nil {
-			reply, err = forwardPhysicalDNS(ctx, wire)
+			reply, err = physForward(ctx, wire)
 		}
 	} else {
-		reply, err = forwardPhysicalDNS(ctx, wire)
+		reply, err = physForward(ctx, wire)
 	}
 	if err != nil {
 		return vpn.DNSFailure(wire, dnsmessage.RCodeServerFailure)
@@ -167,6 +173,8 @@ func (b *winDNSBroker) answer(parent context.Context, wire []byte, selectedProce
 	if svc != "" {
 		added := b.leases.Learn(svc, reply, time.Now())
 		b.installIPs(svc, added)
+	} else if bypassRU && b.leases != nil {
+		b.leases.Learn("direct_ru", reply, time.Now())
 	}
 	return reply
 }

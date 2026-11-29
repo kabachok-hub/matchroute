@@ -59,11 +59,11 @@ type checkResult struct {
 	PortKept   string // "yes", "no", "unknown"
 	ForeignVPN string
 	Freeze     string // "yes", "no", "no_reply", "unclear"
-	Fake      string // "works", "partial", "kills", "fails", "harmless", "unclear", "lower", ""
-	TTL       int    // recommended
-	FakeFile  string // recommended fake
-	Summary   []string
-	Recommend *settings // what "Apply" sets; nil = nothing to change
+	Fake       string // "works", "partial", "kills", "fails", "harmless", "unclear", "lower", ""
+	TTL        int    // recommended
+	FakeFile   string // recommended fake
+	Summary    []string
+	Recommend  *settings // what "Apply" sets; nil = nothing to change
 }
 
 type checker struct {
@@ -223,11 +223,29 @@ func activeBypassConflict() string {
 	return detectConflictingBypassProcess(procs)
 }
 
+func formatSystemProxyConflict(enabled uint64, server string) string {
+	if enabled == 0 {
+		return ""
+	}
+	s := strings.TrimSpace(server)
+	if s == "" {
+		return ""
+	}
+	if len([]rune(s)) > 48 {
+		r := []rune(s)
+		s = string(r[:45]) + "…"
+	}
+	return fmt.Sprintf("системный прокси Windows (%s)", s)
+}
+
 func activeNetworkConflict() string {
 	if tunnel := activeForeignTunnel(); tunnel != "" {
 		return "ВПН «" + tunnel + "»"
 	}
-	return activeBypassConflict()
+	if bypass := activeBypassConflict(); bypass != "" {
+		return bypass
+	}
+	return activeSystemProxyConflict()
 }
 
 func (k *checker) run(cur settings) *checkResult {

@@ -33,18 +33,20 @@ import (
 // them. The key is the user's own, registered with Cloudflare from this PC by one button.
 
 type warpSettings struct {
-	Enabled    bool     `json:"enabled"`
-	PrivateKey string   `json:"private_key,omitempty"` // base64; made on this PC, never sent
-	Address    string   `json:"address,omitempty"`     // the tunnel's IPv4 address from Cloudflare
-	PeerKey    string   `json:"peer_key,omitempty"`
-	Endpoint   string   `json:"endpoint,omitempty"` // ip:port tried first; then the known ones
-	MTU        int      `json:"mtu,omitempty"`
-	Jc         int      `json:"jc"`
-	Jmin       int      `json:"jmin"`
-	Jmax       int      `json:"jmax"`
-	I1         string   `json:"i1,omitempty"`      // AWG 1.5 signature packet, written as AmneziaWG does
-	Domains    []string `json:"domains,omitempty"` // what goes through WARP; empty = Epic's (warpDomains)
-	Always     bool     `json:"always"`            // through WARP at once, not trying directly first
+	Enabled           bool     `json:"enabled"`
+	PrivateKey        string   `json:"private_key,omitempty"` // base64; made on this PC, never sent
+	Address           string   `json:"address,omitempty"`     // the tunnel's IPv4 address from Cloudflare
+	PeerKey           string   `json:"peer_key,omitempty"`
+	Endpoint          string   `json:"endpoint,omitempty"` // ip:port tried first; then the known ones
+	MTU               int      `json:"mtu,omitempty"`
+	Jc                int      `json:"jc"`
+	Jmin              int      `json:"jmin"`
+	Jmax              int      `json:"jmax"`
+	StrongObfuscation bool     `json:"strong_obfuscation,omitempty"`
+	AllowNL           bool     `json:"allow_nl,omitempty"`
+	I1                string   `json:"i1,omitempty"`      // AWG 1.5 signature packet, written as AmneziaWG does
+	Domains           []string `json:"domains,omitempty"` // what goes through WARP; empty = Epic's (warpDomains)
+	Always            bool     `json:"always"`            // through WARP at once, not trying directly first
 
 	// fnport's fake before the tunnel's first packet to an endpoint, at the fake's TTL: the TSPU
 	// freezes UDP to Cloudflare as to AWS, after the handshake and a few packets
@@ -57,8 +59,16 @@ type warpSettings struct {
 	ctx           context.Context
 }
 
+func (w warpSettings) effective() warpSettings {
+	if w.StrongObfuscation {
+		w.Jc, w.Jmin, w.Jmax = 7, 64, 128
+	}
+	return w
+}
+
 // withFake: the fake and TTL of the settings for the tunnel's UDP
 func (w warpSettings) withFake(s settings) warpSettings {
+	w = w.effective()
 	w.preferredFake = s.Fake
 	if s.Fake == "" || s.Passthrough {
 		return w
@@ -364,6 +374,7 @@ func newWarpDev(ws warpSettings) (*warpTunnel, error) {
 	}
 	bind := &physBind{fake: ws.fake, ttl: ws.fakeTTL, ttlNow: ws.ttlNow}
 	dev := device.NewDevice(tdev, bind, device.NewLogger(device.LogLevelSilent, ""))
+	ws = ws.effective()
 	cfg := fmt.Sprintf("private_key=%s\njc=%d\njmin=%d\njmax=%d\n", priv, ws.Jc, ws.Jmin, ws.Jmax)
 	if norm := vpn.NormalizePacketTemplateForV3(ws.I1); norm != "" {
 		cfg += "i1=" + norm + "\n"
@@ -427,7 +438,7 @@ func probeEndpoint(ctx context.Context, ws warpSettings, ep string) (*warpTunnel
 			why = "выход не определился (HTTPS к 1.1.1.1 не прошёл)"
 			if colo, _, _ := w.exitParts(); colo != "" {
 				observedColo = colo
-				if warpExitTier(colo) < 0 {
+				if warpExitTierWithOptions(colo, ws.AllowNL) < 0 {
 					logf("WARP: %s ведёт в %s, страна не входит в разрешённый список", ep, colo)
 					w.close()
 					return nil, 0, colo
@@ -611,28 +622,42 @@ func startWarp(ws warpSettings) (*warpTunnel, error) {
 var errWarpExitRegion = errors.New("не найден доступный выход WARP в Латвии, Польше, Эстонии, Финляндии, Швеции или Германии")
 
 func warpExitTier(colo string) int {
+	return warpExitTierWithOptions(colo, false)
+}
+
+func warpExitTierWithOptions(colo string, allowNL bool) int {
 	switch coloCountry[colo] {
 	case "LV", "PL", "EE", "FI", "SE":
 		return 0
 	case "DE":
 		return 1
+	case "NL":
+		if allowNL {
+			return 2
+		}
+		return -1
 	default:
 		return -1
 	}
 }
+
 func betterWarpExit(colo string, rtt time.Duration, bestColo string, bestRTT time.Duration) bool {
-	return betterWarpExitMeasured(colo, rtt, 0, bestColo, bestRTT, 0)
+	return betterWarpExitMeasuredWithOptions(colo, rtt, 0, bestColo, bestRTT, 0, false)
 }
 
 func betterWarpExitMeasured(colo string, rtt time.Duration, mbps float64, bestColo string, bestRTT time.Duration, bestMbps float64) bool {
-	tier := warpExitTier(colo)
+	return betterWarpExitMeasuredWithOptions(colo, rtt, mbps, bestColo, bestRTT, bestMbps, false)
+}
+
+func betterWarpExitMeasuredWithOptions(colo string, rtt time.Duration, mbps float64, bestColo string, bestRTT time.Duration, bestMbps float64, allowNL bool) bool {
+	tier := warpExitTierWithOptions(colo, allowNL)
 	if tier < 0 || rtt <= 0 {
 		return false
 	}
 	if bestColo == "" {
 		return true
 	}
-	bestTier := warpExitTier(bestColo)
+	bestTier := warpExitTierWithOptions(bestColo, allowNL)
 	if bestTier < 0 || tier != bestTier {
 		return bestTier < 0 || tier < bestTier
 	}
@@ -654,13 +679,19 @@ func startWarpWith(ws warpSettings) (*warpTunnel, error) {
 	if ctx == nil {
 		ctx = context.Background()
 	}
-	return selectWarpExit(ctx, warpEndpoints(ws.Endpoint), warpCompareWindow,
+	ws = ws.effective()
+	return selectWarpExitWithOptions(ctx, warpEndpoints(ws.Endpoint), warpCompareWindow, ws.AllowNL,
 		func(ctx context.Context, ep string) (*warpTunnel, time.Duration, string) {
 			return probeEndpoint(ctx, ws, ep)
 		})
 }
 
 func selectWarpExit(ctx context.Context, endpoints []string, window time.Duration,
+	probe func(context.Context, string) (*warpTunnel, time.Duration, string)) (*warpTunnel, error) {
+	return selectWarpExitWithOptions(ctx, endpoints, window, false, probe)
+}
+
+func selectWarpExitWithOptions(ctx context.Context, endpoints []string, window time.Duration, allowNL bool,
 	probe func(context.Context, string) (*warpTunnel, time.Duration, string)) (*warpTunnel, error) {
 	probeCtx := ctx
 	var best *warpTunnel
@@ -682,7 +713,7 @@ func selectWarpExit(ctx context.Context, endpoints []string, window time.Duratio
 		}
 		if w == nil {
 			if colo != "" {
-				if warpExitTier(colo) < 0 {
+				if warpExitTierWithOptions(colo, allowNL) < 0 {
 					excluded++
 				} else {
 					eligibleSeen = true
@@ -690,7 +721,7 @@ func selectWarpExit(ctx context.Context, endpoints []string, window time.Duratio
 			}
 			continue
 		}
-		if warpExitTier(colo) == 0 {
+		if warpExitTierWithOptions(colo, allowNL) == 0 {
 			preferred++
 			if preferred == 1 {
 				var cancel context.CancelFunc
@@ -704,7 +735,7 @@ func selectWarpExit(ctx context.Context, endpoints []string, window time.Duratio
 		}
 		mbps := w.download.mbps()
 		logf("WARP: %s ведёт в %s (%s), %d мс; проверка загрузки %.1f Мбит/с (%d КБ)", ep, where, colo, rtt.Milliseconds(), mbps, w.download.Bytes>>10)
-		if betterWarpExitMeasured(colo, rtt, mbps, bestColo, bestRTT, bestMbps) {
+		if betterWarpExitMeasuredWithOptions(colo, rtt, mbps, bestColo, bestRTT, bestMbps, allowNL) {
 			if best != nil {
 				best.close()
 			}
@@ -721,12 +752,18 @@ func selectWarpExit(ctx context.Context, endpoints []string, window time.Duratio
 	}
 	if best == nil {
 		if excluded > 0 && !eligibleSeen {
+			if allowNL {
+				return nil, errors.New("не найден доступный выход WARP в Латвии, Польше, Эстонии, Финляндии, Швеции, Германии или Нидерландах")
+			}
 			return nil, errWarpExitRegion
 		}
 		return nil, errors.New("ни один адрес WARP не пропустил контрольную загрузку 1 МБ")
 	}
-	if warpExitTier(bestColo) == 1 {
+	switch warpExitTierWithOptions(bestColo, allowNL) {
+	case 1:
 		logf("WARP: подходящий выход в приоритетных странах не найден, использую Германию")
+	case 2:
+		logf("WARP: подходящий выход в приоритетных странах и Германии не найден, использую Нидерланды")
 	}
 	best.lastRTT.Store(int64(bestRTT))
 	logf("WARP: выбран %s (%s), %d мс, контрольная загрузка %.1f Мбит/с", coloCity[bestColo], bestColo, bestRTT.Milliseconds(), best.download.mbps())

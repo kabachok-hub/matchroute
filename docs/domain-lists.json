@@ -1,0 +1,90 @@
+{
+  "version": 1,
+  "updated_at": "2026-11-29",
+  "categories": {
+    "youtube": [
+      "yt3.googleusercontent.com",
+      "jnn-pa.googleapis.com",
+      "play.google.com"
+    ],
+    "telegram": [
+      "t.me",
+      "telegram.org",
+      "tdesktop.com",
+      "telegra.ph",
+      "telesco.pe",
+      "tx.me",
+      "tg.dev",
+      "fragment.com"
+    ],
+    "twitch": [
+      "twitch.tv",
+      "ttvnw.net",
+      "jtvnw.net",
+      "twitchcdn.net",
+      "twitchsvc.net",
+      "ext-twitch.tv"
+    ],
+    "ai": [
+      "openai.com",
+      "chatgpt.com",
+      "oaistatic.com",
+      "oaiusercontent.com",
+      "claude.ai",
+      "anthropic.com",
+      "gemini.google.com",
+      "aistudio.google.com",
+      "generativelanguage.googleapis.com",
+      "perplexity.ai",
+      "pplx.ai",
+      "copilot.microsoft.com",
+      "cursor.sh",
+      "cursor.com",
+      "poe.com",
+      "x.ai",
+      "grok.com"
+    ],
+    "steam": [
+      "steampowered.com",
+      "steamcommunity.com",
+      "steamstatic.com",
+      "steamcontent.com",
+      "steamserver.net",
+      "steam-chat.com",
+      "s.team"
+    ],
+    "spotify": [
+      "spotify.com",
+      "scdn.co",
+      "spotifycdn.com",
+      "spoti.fi",
+      "pscdn.co",
+      "byspotify.com"
+    ],
+    "bypass_ru": [
+      "gosuslugi.ru",
+      "sberbank.ru",
+      "tbank.ru",
+      "tinkoff.ru",
+      "alfabank.ru",
+      "vtb.ru",
+      "ozon.ru",
+      "wildberries.ru",
+      "wb.ru",
+      "vk.com",
+      "vk.cc",
+      "vkuservideo.net",
+      "userapi.com",
+      "mycdn.me",
+      "yandex.ru",
+      "yandex.com",
+      "yandex.net",
+      "yastatic.net",
+      "ya.ru",
+      "kinopoisk.ru",
+      "avito.ru",
+      "rutube.ru",
+      "dzen.ru"
+    ]
+  }
+}

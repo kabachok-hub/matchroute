@@ -24,9 +24,88 @@ var discordDomains = vpn.DiscordDomains
 
 var youtubeDomains = []string{"youtube.com", "googlevideo.com", "ytimg.com", "youtu.be", "youtube-nocookie.com", "youtubei.googleapis.com", "ggpht.com"}
 
-func (s connectionSettings) matchesExtraDomain(domain string) bool {
-	if vpn.MatchDomain(domain, s.Domains) || (s.YouTube && vpn.MatchDomain(domain, youtubeDomains)) {
+var telegramDomains = []string{"t.me", "telegram.org", "telegram.me", "tdesktop.com", "telegra.ph", "telesco.pe", "tx.me", "tg.dev", "fragment.com"}
+
+var telegramProcesses = []string{"Telegram.exe", "AyuGram.exe", "Unigram.exe"}
+
+var telegramPrefixes = []netip.Prefix{
+	netip.MustParsePrefix("91.108.4.0/22"),
+	netip.MustParsePrefix("91.108.8.0/21"),
+	netip.MustParsePrefix("91.108.16.0/21"),
+	netip.MustParsePrefix("91.108.56.0/22"),
+	netip.MustParsePrefix("149.154.160.0/20"),
+	netip.MustParsePrefix("91.105.192.0/23"),
+	netip.MustParsePrefix("185.76.151.0/24"),
+}
+
+var twitchDomains = []string{"twitch.tv", "ttvnw.net", "jtvnw.net", "twitchcdn.net", "twitchsvc.net", "ext-twitch.tv"}
+
+var aiDomains = []string{
+	"openai.com", "chatgpt.com", "oaistatic.com", "oaiusercontent.com",
+	"claude.ai", "anthropic.com",
+	"gemini.google.com", "aistudio.google.com", "generativelanguage.googleapis.com",
+	"perplexity.ai", "pplx.ai",
+	"copilot.microsoft.com", "cursor.sh", "cursor.com", "poe.com", "x.ai", "grok.com",
+}
+
+var steamDomains = []string{"steampowered.com", "steamcommunity.com", "steamstatic.com", "steamcontent.com", "steamserver.net", "steam-chat.com", "s.team"}
+
+var spotifyDomains = []string{"spotify.com", "scdn.co", "spotifycdn.com", "spoti.fi", "pscdn.co", "byspotify.com"}
+
+var spotifyProcesses = []string{"Spotify.exe"}
+
+var ruBypassDomains = []string{"vk.com", "vk.cc", "vkuservideo.net", "userapi.com", "mycdn.me", "yandex.com", "yandex.net", "yastatic.net", "wbstatic.net", "sberdevices.ru"}
+
+func isRussianDomain(domain string) bool {
+	d := strings.TrimSuffix(strings.ToLower(strings.TrimSpace(domain)), ".")
+	if d == "" {
+		return false
+	}
+	for _, tld := range []string{"ru", "su", "xn--p1ai", "рф"} {
+		if d == tld || strings.HasSuffix(d, "."+tld) {
+			return true
+		}
+	}
+	return vpn.MatchDomain(d, ruBypassDomains) || matchRemoteCategoryDomain("bypass_ru", d)
+}
+
+func (s connectionSettings) matchesExplicitTunnelDomain(domain string) bool {
+	if s.Epic && vpn.MatchEpic(domain, nil) {
 		return true
+	}
+	if s.Discord && vpn.MatchDomain(domain, vpn.DiscordDomains) {
+		return true
+	}
+	return s.matchesExtraDomain(domain)
+}
+
+func (s connectionSettings) shouldBypassRU(domain string) bool {
+	return s.Enabled && s.AllIPv4 && s.BypassRU && !s.matchesExplicitTunnelDomain(domain) && isRussianDomain(domain)
+}
+
+func (s connectionSettings) matchesExtraDomain(domain string) bool {
+	if vpn.MatchDomain(domain, s.Domains) {
+		return true
+	}
+	presets := []struct {
+		id      string
+		enabled bool
+		domains []string
+	}{
+		{"youtube", s.YouTube, youtubeDomains},
+		{"telegram", s.Telegram, telegramDomains},
+		{"twitch", s.Twitch, twitchDomains},
+		{"ai", s.AI, aiDomains},
+		{"steam", s.Steam, steamDomains},
+		{"spotify", s.Spotify, spotifyDomains},
+	}
+	for _, p := range presets {
+		if !p.enabled {
+			continue
+		}
+		if vpn.MatchDomain(domain, p.domains) || matchRemoteCategoryDomain(p.id, domain) {
+			return true
+		}
 	}
 	return !s.AllIPv4 && gameMatchesDomain(s.Games, domain)
 }
@@ -36,7 +115,7 @@ func (s connectionSettings) tunnelsAllIPv4() bool {
 }
 
 func (s connectionSettings) capturesProcesses() bool {
-	return len(s.Processes) > 0 || (!s.AllIPv4 && len(normalizeGameIDs(s.Games, false)) > 0)
+	return len(s.Processes) > 0 || s.Telegram || s.Spotify || (!s.AllIPv4 && len(normalizeGameIDs(s.Games, false)) > 0)
 }
 
 func selectedProcess(name string, names []string) bool {
@@ -54,7 +133,16 @@ func selectedProcess(name string, names []string) bool {
 
 // selectsProcess reports whether ownerName belongs to manually listed processes or a selected game preset.
 func (s connectionSettings) selectsProcess(name string) bool {
-	return selectedProcess(name, s.Processes) || (!s.AllIPv4 && gameMatchesProcess(s.Games, name))
+	if selectedProcess(name, s.Processes) {
+		return true
+	}
+	if s.Telegram && selectedProcess(name, telegramProcesses) {
+		return true
+	}
+	if s.Spotify && selectedProcess(name, spotifyProcesses) {
+		return true
+	}
+	return !s.AllIPv4 && gameMatchesProcess(s.Games, name)
 }
 
 func (r *connectionRouter) dropsQUIC(src, dst netip.AddrPort, game bool) bool {
@@ -62,6 +150,9 @@ func (r *connectionRouter) dropsQUIC(src, dst netip.AddrPort, game bool) bool {
 		return false
 	}
 	if r.settings.tunnelsAllIPv4() {
+		if r.settings.BypassRU && r.leases != nil && r.leases.ServiceOf(dst.Addr()) == "direct_ru" {
+			return false
+		}
 		if r.settings.BypassGames {
 			bypassIDs := effectiveBypassGameIDs(r.settings)
 			if r.ownerLookup != nil || len(bypassIDs) > 0 {
@@ -325,6 +416,9 @@ func (r *connectionRouter) selectedUDP(src, dst netip.AddrPort, game bool) bool 
 		if !vpn.IsRoutableIPv4(dst.Addr()) {
 			return false
 		}
+		if r.settings.BypassRU && r.leases != nil && r.leases.ServiceOf(dst.Addr()) == "direct_ru" {
+			return false
+		}
 		if r.settings.BypassGames {
 			bypassIDs := effectiveBypassGameIDs(r.settings)
 			var o wnet.ProcessOwner
@@ -347,6 +441,9 @@ func (r *connectionRouter) selectedUDP(src, dst netip.AddrPort, game bool) bool 
 	}
 	if !game && !matchPort {
 		if r.settings.Discord && dst.Port() >= 50000 && dst.Port() <= 65535 && inPrefixes(dst.Addr(), vpn.DiscordVoicePrefixes) {
+			return true
+		}
+		if r.settings.Telegram && inPrefixes(dst.Addr(), telegramPrefixes) {
 			return true
 		}
 		if svc := r.leases.ServiceOf(dst.Addr()); (svc == "discord" || svc == "extra") &&

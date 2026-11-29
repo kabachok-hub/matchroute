@@ -107,12 +107,12 @@ type startupResult struct {
 }
 
 type view struct {
-	switches    map[*widget.Bool]*switchMotion
-	connections connectionView
-	ctl         *controller
-	ping        *pinger
-	check       *checker
-	open        func(path string) // opens a file or folder in Windows
+	switches       map[*widget.Bool]*switchMotion
+	connections    connectionView
+	ctl            *controller
+	ping           *pinger
+	check          *checker
+	open           func(path string) // opens a file or folder in Windows
 	pickAWGFile    func() (string, error)
 	pickPresetFile func() (string, error)
 	savePresetFile func() (string, error)
@@ -155,28 +155,28 @@ type view struct {
 	openUpdate widget.Clickable
 
 	// settings: a draft edited here, applied with "Save"
-	page           widget.List
-	draftFor       uint64 // changes counter when the draft was taken; 0 = take it again
-	adapter        widget.Enum
-	fake           widget.Enum
-	ttl            int
-	ttlMinus       widget.Clickable
-	ttlPlus        widget.Clickable
-	routes         widget.Editor
-	ports          widget.Editor
-	batch          widget.Editor
-	rounds         widget.Editor
-	budget         widget.Editor
-	passthru       widget.Bool
-	warpPage       widget.List
-	warpSpeed      widget.Clickable
-	warpReg        widget.Clickable
-	save           widget.Clickable
-	reset          widget.Clickable
-	openFakes      widget.Clickable
-	licenses       widget.Clickable
-	runCheck       widget.Clickable
-	applyCheck     widget.Clickable
+	page              widget.List
+	draftFor          uint64 // changes counter when the draft was taken; 0 = take it again
+	adapter           widget.Enum
+	fake              widget.Enum
+	ttl               int
+	ttlMinus          widget.Clickable
+	ttlPlus           widget.Clickable
+	routes            widget.Editor
+	ports             widget.Editor
+	batch             widget.Editor
+	rounds            widget.Editor
+	budget            widget.Editor
+	passthru          widget.Bool
+	warpPage          widget.List
+	warpSpeed         widget.Clickable
+	warpReg           widget.Clickable
+	save              widget.Clickable
+	reset             widget.Clickable
+	openFakes         widget.Clickable
+	licenses          widget.Clickable
+	runCheck          widget.Clickable
+	applyCheck        widget.Clickable
 	checkDone         chan error // completion delivered back to the UI thread
 	checkMsg          string
 	checkErr          bool
@@ -192,17 +192,17 @@ type view struct {
 	presetMsg         string
 	presetErr         bool
 	adapters          []wnet.IfaceInfo
-	autoAdapter    string // resolved when the settings draft is loaded, not while drawing
-	fakeFiles      []fakes.File
-	saveMsg        string
-	saveErr        bool
-	startupRead    func() (bool, error)
-	startupWrite   func(bool) error
-	startupHint    string
-	startupButton  widget.Clickable
-	startupPending chan startupResult
-	startupLoaded  bool
-	startupState   startupResult
+	autoAdapter       string // resolved when the settings draft is loaded, not while drawing
+	fakeFiles         []fakes.File
+	saveMsg           string
+	saveErr           bool
+	startupRead       func() (bool, error)
+	startupWrite      func(bool) error
+	startupHint       string
+	startupButton     widget.Clickable
+	startupPending    chan startupResult
+	startupLoaded     bool
+	startupState      startupResult
 }
 
 func newView(ctl *controller, ping *pinger, check *checker, open func(string), onQuit func()) *view {
@@ -1185,8 +1185,16 @@ func (v *view) summary(gtx C) D {
 		}),
 		layout.Flexed(1, func(gtx C) D {
 			if len(flows) == 0 {
-				return v.card(gtx, v.label(14, colMuted, "Соединений игры пока не было. Включите MatchRoute и зайдите в матч: здесь появятся "+
-					"серверы, их города и порты, которые нашёл MatchRoute.").Layout)
+				msg := "Соединений игры пока не было. Включите MatchRoute и зайдите в матч: здесь появятся " +
+					"серверы, их города и порты, которые нашёл MatchRoute."
+				if st, _ := v.ctl.state(); st == stateOn {
+					cs := v.ctl.settings().Connection
+					if cs.tunnelsAllIPv4() && !cs.BypassGames {
+						msg = "Сейчас включён режим «Весь интернет-трафик IPv4» без обхода игр — весь игровой трафик идёт напрямую внутрь туннеля ВПН, " +
+							"поэтому отдельные игровые сеансы и смена портов здесь не отображаются. Это нормально: можно смело играть."
+					}
+				}
+				return v.card(gtx, v.label(14, colMuted, msg).Layout)
 			}
 			head := func(s string) material.LabelStyle { return v.label(12, colMuted, s) }
 			gtx.Constraints.Min = gtx.Constraints.Max

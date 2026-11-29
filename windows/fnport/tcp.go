@@ -146,10 +146,23 @@ func (t *tcpRelay) accept(r *tcp.ForwarderRequest) {
 		return
 	}
 
+	throughTunnel := allIPv4 && vpn.IsRoutableIPv4(dst.Addr())
+	if throughTunnel && t.connection != nil && t.connection.settings.BypassRU {
+		svc := ""
+		if t.connection.leases != nil {
+			svc = t.connection.leases.ServiceOf(dst.Addr())
+		}
+		if svc == "direct_ru" {
+			throughTunnel = false
+		} else if dst.Port() == 443 {
+			t.acceptAllIPv4BypassRU(r, dst, svc)
+			return
+		}
+	}
+
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	var out net.Conn
 	var err error
-	throughTunnel := allIPv4 && vpn.IsRoutableIPv4(dst.Addr())
 	if throughTunnel {
 		out, err = t.connection.dial(ctx, dst, false)
 	} else {
@@ -173,6 +186,56 @@ func (t *tcpRelay) accept(r *tcp.ForwarderRequest) {
 	}
 	r.Complete(false)
 	in := gonet.NewTCPConn(&wq, ep)
+	t.total.Add(1)
+	t.active.Add(1)
+	defer t.active.Add(-1)
+	splice(in, out)
+}
+
+func (t *tcpRelay) acceptAllIPv4BypassRU(r *tcp.ForwarderRequest, dst netip.AddrPort, existingSvc string) {
+	var wq waiter.Queue
+	ep, terr := r.CreateEndpoint(&wq)
+	if terr != nil {
+		r.Complete(true)
+		return
+	}
+	r.Complete(false)
+	in := gonet.NewTCPConn(&wq, ep)
+	hello := readHello(in)
+	sni := sniOf(hello)
+
+	throughTunnel := true
+	if t.connection != nil && t.connection.settings.shouldBypassRU(sni) {
+		throughTunnel = false
+		if existingSvc == "" && t.connection.leases != nil {
+			t.connection.leases.AddStatic("direct_ru", []netip.Addr{dst.Addr()}, 10*time.Minute)
+		}
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	var out net.Conn
+	var err error
+	if throughTunnel {
+		out, err = t.connection.dial(ctx, dst, false)
+	} else {
+		out, err = wnet.DialTCP(ctx, dst)
+	}
+	cancel()
+	if err != nil {
+		t.failed.Add(1)
+		in.Close()
+		if throughTunnel && t.connection != nil {
+			t.connection.reportFailure(false, err)
+		}
+		return
+	}
+	if len(hello) > 0 {
+		if _, err := out.Write(hello); err != nil {
+			in.Close()
+			out.Close()
+			return
+		}
+	}
 	t.total.Add(1)
 	t.active.Add(1)
 	defer t.active.Add(-1)

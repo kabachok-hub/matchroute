@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
 	"image"
@@ -109,21 +110,29 @@ type connectionProcessPicker struct {
 	errorMessage string
 }
 
+type domainUpdateResult struct {
+	count     int
+	updatedAt string
+	err       error
+}
+
 // connectionView holds UI-thread-only state for the «Подключения» tab.
 type connectionView struct {
-	imports       connectionImportView
-	loaded        bool
-	registering   bool
-	speedRunning  bool
-	speedDone     chan string
-	warpConfOpen  bool
-	warpConfBtn   widget.Clickable
-	warpLowMTUBtn widget.Clickable
-	warpSwitchBtn widget.Clickable
-	warpApplyConf widget.Clickable
-	warpImportBtn widget.Clickable
-	warpConf      widget.Editor
-	statusNote    string
+	imports          connectionImportView
+	loaded           bool
+	registering      bool
+	speedRunning     bool
+	speedDone        chan string
+	warpConfOpen     bool
+	warpConfBtn      widget.Clickable
+	warpLowMTUBtn    widget.Clickable
+	warpSwitchBtn    widget.Clickable
+	warpStrongObfBtn widget.Clickable
+	warpAllowNLBtn   widget.Clickable
+	warpApplyConf    widget.Clickable
+	warpImportBtn    widget.Clickable
+	warpConf         widget.Editor
+	statusNote       string
 
 	mode             string
 	prevMode         string
@@ -135,9 +144,15 @@ type connectionView struct {
 	epicRouting      widget.Enum // "auto" or "always"
 	discord          widget.Bool
 	youtube          widget.Bool
+	telegram         widget.Bool
+	twitch           widget.Bool
+	ai               widget.Bool
+	steam            widget.Bool
+	spotify          widget.Bool
 	blockQUIC        widget.Bool
 	directSplitTLS   widget.Bool
 	allIPv4          widget.Bool
+	bypassRU         widget.Bool
 	bypassGames      widget.Bool
 	bypassGameChecks []widget.Bool
 	gameChecks       []widget.Bool
@@ -145,6 +160,10 @@ type connectionView struct {
 	trace            widget.Bool
 	traceOpen        widget.Clickable
 	traceExpanded    bool
+
+	presetStandardBtn widget.Clickable
+	presetStrictBtn   widget.Clickable
+	presetServicesBtn widget.Clickable
 
 	config         widget.Editor
 	awgSavedText   string
@@ -154,14 +173,16 @@ type connectionView struct {
 	traceProcesses widget.Editor
 	final          widget.Editor
 
-	picker      connectionProcessPicker
-	tracePicker connectionProcessPicker
-	save        widget.Clickable
-	saveTop     widget.Clickable
-	reset       widget.Clickable
-	openTrace   widget.Clickable
-	flushDNSBtn widget.Clickable
-	flushDone   chan error
+	picker            connectionProcessPicker
+	tracePicker       connectionProcessPicker
+	save              widget.Clickable
+	saveTop           widget.Clickable
+	reset             widget.Clickable
+	openTrace         widget.Clickable
+	flushDNSBtn       widget.Clickable
+	flushDone         chan error
+	updateDomainsBtn  widget.Clickable
+	updateDomainsDone chan domainUpdateResult
 
 	applyDone chan error
 	message   string
@@ -180,6 +201,45 @@ func connectionProcessLines(text string) []string {
 		names = append(names, name)
 	}
 	return names
+}
+
+func (cv *connectionView) applyScenarioPreset(kind string) {
+	clearGames := func() {
+		for i := range cv.gameChecks {
+			cv.gameChecks[i].Value = false
+		}
+	}
+	setPreset := func(allIPv4, bypassRU, bypassGames, yt, tg, tw, ai, steam, spot, epic, discord, quic, split bool, label string) {
+		cv.allIPv4.Value = allIPv4
+		cv.bypassRU.Value = bypassRU
+		cv.bypassGames.Value = bypassGames
+		cv.youtube.Value = yt
+		cv.telegram.Value = tg
+		cv.twitch.Value = tw
+		cv.ai.Value = ai
+		cv.steam.Value = steam
+		cv.spotify.Value = spot
+		cv.epic.Value = epic
+		cv.epicRouting.Value = "auto"
+		cv.discord.Value = discord
+		cv.blockQUIC.Value = quic
+		cv.directSplitTLS.Value = split
+		clearGames()
+		cv.failed = false
+		if cv.mode == "off" {
+			cv.message = fmt.Sprintf("Выбран профиль «%s». Выберите WARP или свой ВПН вверху и нажмите «Применить».", label)
+		} else {
+			cv.message = fmt.Sprintf("Выбран профиль «%s». Нажмите «Применить», чтобы активировать.", label)
+		}
+	}
+	switch kind {
+	case "strict":
+		setPreset(true, true, false, false, false, false, false, false, false, false, false, true, false, "Всё в ВПН + обход РФ")
+	case "services":
+		setPreset(false, false, false, true, true, true, true, true, true, true, true, true, true, "Сервисы и ИИ")
+	default:
+		setPreset(false, false, false, true, false, false, false, false, false, true, true, true, true, "Стандарт")
+	}
 }
 
 func (cv *connectionView) setMode(next string, now time.Time) {
@@ -230,9 +290,15 @@ func (cv *connectionView) load(s settings) {
 	}
 	cv.discord.Value = s.Connection.Discord
 	cv.youtube.Value = s.Connection.YouTube
+	cv.telegram.Value = s.Connection.Telegram
+	cv.twitch.Value = s.Connection.Twitch
+	cv.ai.Value = s.Connection.AI
+	cv.steam.Value = s.Connection.Steam
+	cv.spotify.Value = s.Connection.Spotify
 	cv.blockQUIC.Value = s.Connection.BlockQUIC
 	cv.directSplitTLS.Value = s.Connection.DirectSplitTLS
 	cv.allIPv4.Value = s.Connection.AllIPv4
+	cv.bypassRU.Value = s.Connection.BypassRU
 	cv.bypassGames.Value = s.Connection.BypassGames
 	bypassIDs := s.Connection.BypassGameIDs
 	if len(bypassIDs) == 0 {
@@ -448,9 +514,15 @@ func (cv *connectionView) draft() (connectionSettings, networkTraceSettings, err
 		EpicAlways:     cv.epicRouting.Value == "always",
 		Discord:        cv.discord.Value,
 		YouTube:        cv.youtube.Value,
+		Telegram:       cv.telegram.Value,
+		Twitch:         cv.twitch.Value,
+		AI:             cv.ai.Value,
+		Steam:          cv.steam.Value,
+		Spotify:        cv.spotify.Value,
 		BlockQUIC:      cv.blockQUIC.Value,
 		DirectSplitTLS: cv.directSplitTLS.Value,
 		AllIPv4:        cv.allIPv4.Value,
+		BypassRU:       cv.bypassRU.Value,
 		BypassGames:    cv.bypassGames.Value,
 		BypassGameIDs:  bypassGameIDs,
 		Games:          selectedGames,
@@ -808,6 +880,20 @@ func (v *view) updateConnections(gtx C) {
 		}
 	}
 
+	if cv.updateDomainsDone != nil {
+		select {
+		case res := <-cv.updateDomainsDone:
+			cv.updateDomainsDone = nil
+			cv.failed = res.err != nil
+			if res.err != nil {
+				cv.message = "Не удалось обновить базу доменов: " + res.err.Error()
+			} else {
+				cv.message = fmt.Sprintf("База доменов обновлена: %d доменов (%s).", res.count, res.updatedAt)
+			}
+		default:
+		}
+	}
+
 	if cv.applyDone != nil {
 		select {
 		case err := <-cv.applyDone:
@@ -830,10 +916,32 @@ func (v *view) updateConnections(gtx C) {
 		}
 	}
 
-	busy := cv.applyDone != nil || cv.importing() || cv.speedRunning || cv.flushDone != nil
+	busy := cv.applyDone != nil || cv.importing() || cv.speedRunning || cv.flushDone != nil || cv.updateDomainsDone != nil
 	if cv.reset.Clicked(gtx) && !busy {
 		cv.load(v.ctl.settings())
 		cv.message, cv.failed = "", false
+	}
+	if cv.presetStandardBtn.Clicked(gtx) && !busy {
+		cv.applyScenarioPreset("standard")
+	}
+	if cv.presetStrictBtn.Clicked(gtx) && !busy {
+		cv.applyScenarioPreset("strict")
+	}
+	if cv.presetServicesBtn.Clicked(gtx) && !busy {
+		cv.applyScenarioPreset("services")
+	}
+	if cv.updateDomainsBtn.Clicked(gtx) && !busy {
+		cv.failed = false
+		cv.message = "Загружаю свежие списки доменов с GitHub…"
+		done := make(chan domainUpdateResult, 1)
+		cv.updateDomainsDone = done
+		go func() {
+			ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+			defer cancel()
+			bundle, count, err := fetchAndUpdateRemoteDomains(ctx, "", "")
+			done <- domainUpdateResult{count: count, updatedAt: bundle.UpdatedAt, err: err}
+			changes.Add(1)
+		}()
 	}
 	if cv.flushDNSBtn.Clicked(gtx) && !busy {
 		cv.failed = false
@@ -913,8 +1021,22 @@ func (v *view) updateConnections(gtx C) {
 		}
 	}
 
-	if cv.warpLowMTUBtn.Clicked(gtx) && !busy {
+	applyWarpFlag := func(msg, note string, fn func(*warpSettings)) {
 		cv.failed = false
+		cv.statusNote = note
+		cv.message = msg
+		cv.applyDone = make(chan error, 1)
+		done, ctl := cv.applyDone, v.ctl
+		go func() {
+			done <- ctl.update(func(s *settings) error {
+				fn(&s.Warp)
+				return nil
+			})
+			changes.Add(1)
+		}()
+	}
+
+	if cv.warpLowMTUBtn.Clicked(gtx) && !busy {
 		cur := v.ctl.settings()
 		nextMTU := 1200
 		note := "Установлен низкий MTU WARP (1200) для PPPoE и мобильного интернета."
@@ -922,17 +1044,25 @@ func (v *view) updateConnections(gtx C) {
 			nextMTU = 0
 			note = "Восстановлен стандартный MTU WARP (1280)."
 		}
-		cv.statusNote = note
-		cv.message = "Сохраняю MTU WARP…"
-		cv.applyDone = make(chan error, 1)
-		done, ctl := cv.applyDone, v.ctl
-		go func() {
-			done <- ctl.update(func(s *settings) error {
-				s.Warp.MTU = nextMTU
-				return nil
-			})
-			changes.Add(1)
-		}()
+		applyWarpFlag("Сохраняю MTU WARP…", note, func(w *warpSettings) { w.MTU = nextMTU })
+	}
+
+	if cv.warpStrongObfBtn.Clicked(gtx) && !busy {
+		next := !v.ctl.settings().Warp.StrongObfuscation
+		note := "Включена стандартная маскировка WARP."
+		if next {
+			note = "Включена усиленная маскировка WARP (Jc=7, Jmin=64, Jmax=128) против строгого ТСПУ."
+		}
+		applyWarpFlag("Сохраняю маскировку WARP…", note, func(w *warpSettings) { w.StrongObfuscation = next })
+	}
+
+	if cv.warpAllowNLBtn.Clicked(gtx) && !busy {
+		next := !v.ctl.settings().Warp.AllowNL
+		note := "Резервный выход в Нидерландах отключён."
+		if next {
+			note = "Разрешён резервный выход WARP через Нидерланды (Амстердам)."
+		}
+		applyWarpFlag("Сохраняю страны WARP…", note, func(w *warpSettings) { w.AllowNL = next })
 	}
 
 	if cv.warpApplyConf.Clicked(gtx) && !busy {
@@ -1067,7 +1197,16 @@ func (v *view) warpModePanel(gtx C) D {
 	if s.Warp.MTU > 0 && s.Warp.MTU <= 1220 {
 		mtuBtnLabel = "MTU: 1200"
 	}
+	obfLabel := "Маскировка: обычная"
+	if s.Warp.StrongObfuscation {
+		obfLabel = "Маскировка: усиленная"
+	}
+	nlLabel := "Резерв NL: выкл"
+	if s.Warp.AllowNL {
+		nlLabel = "Резерв NL: вкл"
+	}
 
+	idle := cv.applyDone == nil && !cv.speedRunning && cv.flushDone == nil && cv.updateDomainsDone == nil
 	kids := []layout.FlexChild{
 		layout.Rigid(func(gtx C) D {
 			return v.statusBanner(gtx, dotColor, headline, v.ctl.connectionExit())
@@ -1076,11 +1215,11 @@ func (v *view) warpModePanel(gtx C) D {
 		layout.Rigid(func(gtx C) D {
 			return layout.Flex{Alignment: layout.Middle}.Layout(gtx,
 				layout.Rigid(func(gtx C) D {
-					return v.compactButton(gtx, &v.warpReg, keyLabel, !s.Warp.ready(), cv.applyDone == nil && !cv.speedRunning && cv.flushDone == nil)
+					return v.compactButton(gtx, &v.warpReg, keyLabel, !s.Warp.ready(), idle)
 				}),
 				hspace(8),
 				layout.Rigid(func(gtx C) D {
-					return v.compactButton(gtx, &v.warpSpeed, "Скорость", false, !cv.speedRunning && cv.applyDone == nil && cv.flushDone == nil && !v.ctl.nativeAWGActive())
+					return v.compactButton(gtx, &v.warpSpeed, "Скорость", false, idle && !v.ctl.nativeAWGActive())
 				}),
 				hspace(8),
 				layout.Rigid(func(gtx C) D {
@@ -1091,11 +1230,22 @@ func (v *view) warpModePanel(gtx C) D {
 		layout.Rigid(func(gtx C) D {
 			return layout.Flex{Alignment: layout.Middle}.Layout(gtx,
 				layout.Rigid(func(gtx C) D {
-					return v.compactButton(gtx, &cv.warpLowMTUBtn, mtuBtnLabel, false, cv.applyDone == nil && !cv.speedRunning && cv.flushDone == nil)
+					return v.compactButton(gtx, &cv.warpLowMTUBtn, mtuBtnLabel, false, idle)
 				}),
 				hspace(8),
 				layout.Rigid(func(gtx C) D {
-					return v.compactButton(gtx, &cv.warpSwitchBtn, "Сменить узел", false, s.Warp.ready() && cv.applyDone == nil && !cv.speedRunning && cv.flushDone == nil)
+					return v.compactButton(gtx, &cv.warpSwitchBtn, "Сменить узел", false, s.Warp.ready() && idle)
+				}))
+		}),
+		vspace(8),
+		layout.Rigid(func(gtx C) D {
+			return layout.Flex{Alignment: layout.Middle}.Layout(gtx,
+				layout.Rigid(func(gtx C) D {
+					return v.smallButton(gtx, &cv.warpStrongObfBtn, obfLabel, idle)
+				}),
+				hspace(8),
+				layout.Rigid(func(gtx C) D {
+					return v.smallButton(gtx, &cv.warpAllowNLBtn, nlLabel, idle)
 				}))
 		}),
 	}
@@ -1234,6 +1384,10 @@ func (v *view) vpnModePanel(gtx C) D {
 				return layout.Flex{Alignment: layout.Middle}.Layout(gtx,
 					layout.Flexed(1, v.label(12, colMuted, fmt.Sprintf("%s · серверов: %d", title, len(sub.Nodes))).Layout),
 					layout.Rigid(func(gtx C) D {
+						return v.smallButton(gtx, &cv.imports.autoPickBtn, "Авто (быстрый)", len(sub.Nodes) > 1 && !cv.importing())
+					}),
+					hspace(8),
+					layout.Rigid(func(gtx C) D {
 						return v.smallButton(gtx, &cv.imports.sortByPing, sortLabel, len(sub.Nodes) > 1)
 					}),
 					hspace(8),
@@ -1253,7 +1407,7 @@ func (v *view) connectionsBody(gtx C) D {
 		cv.load(v.ctl.settings())
 	}
 	cv.syncLegacyModeFromProtocol()
-	disabled := cv.applyDone != nil || cv.importing() || cv.speedRunning || cv.flushDone != nil
+	disabled := cv.applyDone != nil || cv.importing() || cv.speedRunning || cv.flushDone != nil || cv.updateDomainsDone != nil
 
 	card1 := func(gtx C) D {
 		return v.card(gtx, func(gtx C) D {
@@ -1284,10 +1438,31 @@ func (v *view) connectionsBody(gtx C) D {
 				gtx = gtx.Disabled()
 			}
 			kids := v.sectionTitle("Что направлять через подключение", "Чтобы оставить только игровую маршрутизацию Fortnite, выберите «Выключено» вверху и нажмите «Применить».")
-			kids = append(kids, layout.Rigid(func(gtx C) D {
-				return v.switchRow(gtx, &cv.allIPv4, "Весь интернет-трафик IPv4", "TCP и UDP идут через выбранный ВПН. IPv6 и локальная сеть идут напрямую.")
-			}))
+			kids = append(kids,
+				layout.Rigid(v.label(12, colMuted, "Быстрые профили:").Layout),
+				vspace(4),
+				layout.Rigid(func(gtx C) D {
+					return layout.Flex{Alignment: layout.Middle}.Layout(gtx,
+						layout.Rigid(func(gtx C) D {
+							return v.smallButton(gtx, &cv.presetStandardBtn, "Стандарт", true)
+						}),
+						hspace(8),
+						layout.Rigid(func(gtx C) D {
+							return v.smallButton(gtx, &cv.presetStrictBtn, "Всё в ВПН + обход РФ", true)
+						}),
+						hspace(8),
+						layout.Rigid(func(gtx C) D {
+							return v.smallButton(gtx, &cv.presetServicesBtn, "Сервисы и ИИ", true)
+						}))
+				}),
+				vspace(10),
+				layout.Rigid(func(gtx C) D {
+					return v.switchRow(gtx, &cv.allIPv4, "Весь интернет-трафик IPv4", "TCP и UDP идут через выбранный ВПН. IPv6 и локальная сеть идут напрямую.")
+				}))
 			if cv.allIPv4.Value {
+				kids = append(kids, vspace(8), layout.Rigid(func(gtx C) D {
+					return v.switchRow(gtx, &cv.bypassRU, "Российские сайты напрямую (.ru, .рф, банки, VK)", "Открывает российские сайты, банки и Госуслуги без ВПН — быстрее и без блокировок со стороны сайтов.")
+				}))
 				kids = append(kids, vspace(8), layout.Rigid(func(gtx C) D {
 					return v.switchRow(gtx, &cv.bypassGames, "Игры напрямую (минуя ВПН)", "Оставьте выключенным, если игра работает только с ВПН. Включите, чтобы снизить пинг в выбранных играх.")
 				}))
@@ -1322,6 +1497,11 @@ func (v *view) connectionsBody(gtx C) D {
 				layout.Rigid(func(gtx C) D {
 					return v.switchRow(gtx, &cv.discord, "Discord", "Сообщения, медиафайлы, стримы и голосовые каналы")
 				}),
+				vspace(6),
+				layout.Rigid(v.label(12, colMuted, "Другие сервисы и площадки через ВПН:").Layout),
+				vspace(4))
+			kids = append(kids, v.servicePresetGrid()...)
+			kids = append(kids,
 				vspace(6),
 				layout.Rigid(func(gtx C) D {
 					return v.switchRow(gtx, &cv.blockQUIC, "Отключать QUIC (UDP 443) для сайтов", "Переводит браузеры с QUIC на TCP/TLS — помогает при зависании YouTube и сайтов.")
@@ -1365,6 +1545,10 @@ func (v *view) connectionsBody(gtx C) D {
 						layout.Rigid(func(gtx C) D {
 							return v.smallButton(gtx, &cv.flushDNSBtn, "Очистить кэш DNS", cv.flushDone == nil)
 						}),
+						hspace(8),
+						layout.Rigid(func(gtx C) D {
+							return v.smallButton(gtx, &cv.updateDomainsBtn, "Обновить базу доменов", cv.updateDomainsDone == nil)
+						}),
 					}
 					if traceAvailable() {
 						row = append(row, hspace(8), layout.Rigid(func(gtx C) D {
@@ -1372,6 +1556,18 @@ func (v *view) connectionsBody(gtx C) D {
 						}))
 					}
 					return layout.Flex{Alignment: layout.Middle}.Layout(gtx, row...)
+				}),
+				vspace(6),
+				layout.Rigid(func(gtx C) D {
+					summary := "База доменов: встроенная"
+					if cnt, dt := remoteDomainsSummary(); cnt > 0 {
+						if dt != "" {
+							summary = fmt.Sprintf("Доп. база доменов: %d доменов (от %s)", cnt, dt)
+						} else {
+							summary = fmt.Sprintf("Доп. база доменов: %d доменов", cnt)
+						}
+					}
+					return v.label(11, colMuted, summary).Layout(gtx)
 				}))
 			return layout.Flex{Axis: layout.Vertical}.Layout(gtx, kids...)
 		})
@@ -1439,9 +1635,52 @@ func (v *view) gamePresetGrid(checks []widget.Bool, includeBypassOnly bool) []la
 	return rows
 }
 
+func (v *view) servicePresetGrid() []layout.FlexChild {
+	cv := &v.connections
+	items := []struct {
+		check *widget.Bool
+		label string
+	}{
+		{&cv.telegram, "Telegram"},
+		{&cv.twitch, "Twitch"},
+		{&cv.ai, "ChatGPT / Claude / ИИ"},
+		{&cv.steam, "Steam (сайт и чат)"},
+		{&cv.spotify, "Spotify"},
+	}
+	var rows []layout.FlexChild
+	for i := 0; i < len(items); i += 2 {
+		left := items[i]
+		hasRight := i+1 < len(items)
+		var right struct {
+			check *widget.Bool
+			label string
+		}
+		if hasRight {
+			right = items[i+1]
+		}
+		rows = append(rows, layout.Rigid(func(gtx C) D {
+			cell := func(ok bool, cb *widget.Bool, label string) layout.FlexChild {
+				if !ok {
+					return layout.Flexed(1, func(gtx C) D { return D{} })
+				}
+				return layout.Flexed(1, func(gtx C) D {
+					return layout.Inset{Right: 8, Bottom: 4}.Layout(gtx, func(gtx C) D {
+						return v.connectionCheck(gtx, cb, label)
+					})
+				})
+			}
+			return layout.Flex{Alignment: layout.Middle}.Layout(gtx,
+				cell(true, left.check, left.label),
+				cell(hasRight, right.check, right.label),
+			)
+		}))
+	}
+	return rows
+}
+
 func (v *view) warpTab(gtx C) D {
 	v.updateConnections(gtx)
-	busy := v.connections.applyDone != nil || v.connections.importing() || v.connections.speedRunning || v.connections.flushDone != nil
+	busy := v.connections.applyDone != nil || v.connections.importing() || v.connections.speedRunning || v.connections.flushDone != nil || v.connections.updateDomainsDone != nil
 	msgColor := colGreen
 	if v.connections.failed {
 		msgColor = colRed

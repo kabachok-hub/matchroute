@@ -42,6 +42,8 @@ type connectionImportView struct {
 	subscription       *connectionSubscription
 	fetch              widget.Clickable
 	pingBtn            widget.Clickable
+	autoPickBtn        widget.Clickable
+	autoPickPending    bool
 	sortByPing         widget.Clickable
 	sortPingActive     bool
 	importFile         widget.Clickable
@@ -195,6 +197,13 @@ func (v *view) updateConnectionImports(gtx C) {
 			for k, val := range res {
 				i.nodePings[k] = val
 			}
+			if i.autoPickPending {
+				i.autoPickPending = false
+				if !cv.selectFastestNode() {
+					cv.failed = true
+					cv.message = "Не удалось найти отвечающий сервер при пинге."
+				}
+			}
 		default:
 		}
 	}
@@ -265,6 +274,14 @@ func (v *view) updateConnectionImports(gtx C) {
 	if i.pingBtn.Clicked(gtx) && !i.pinging && !cv.importing() {
 		cv.startProfilePings()
 	}
+	if i.autoPickBtn.Clicked(gtx) && !cv.importing() {
+		if !cv.selectFastestNode() && !i.pinging {
+			i.autoPickPending = true
+			cv.failed = false
+			cv.message = "Пингую серверы, чтобы выбрать самый быстрый…"
+			cv.startProfilePings()
+		}
+	}
 	if i.sortByPing.Clicked(gtx) {
 		i.sortPingActive = !i.sortPingActive
 		i.serverList.Position = layout.Position{}
@@ -316,6 +333,44 @@ func (v *view) updateConnectionImports(gtx C) {
 	if cv.importing() || i.pinging {
 		gtx.Execute(op.InvalidateCmd{At: gtx.Now.Add(100 * time.Millisecond)})
 	}
+}
+
+func fastestSubscriptionNode(s *connectionSubscription, pings map[string]profilePingState) (subscriptionNode, profilePingState, bool) {
+	if s == nil || len(s.Nodes) == 0 || len(pings) == 0 {
+		return subscriptionNode{}, profilePingState{}, false
+	}
+	var best subscriptionNode
+	var bestPing profilePingState
+	found := false
+	for _, node := range s.Nodes {
+		p, ok := pings[node.ID]
+		if !ok || !p.Checked || !p.OK || p.RTT <= 0 {
+			continue
+		}
+		if !found || p.RTT < bestPing.RTT {
+			best = node
+			bestPing = p
+			found = true
+		}
+	}
+	return best, bestPing, found
+}
+
+func (cv *connectionView) selectFastestNode() bool {
+	i := &cv.imports
+	best, p, ok := fastestSubscriptionNode(i.subscription, i.nodePings)
+	if !ok {
+		return false
+	}
+	i.subscription.Selected = best.ID
+	cv.protocol = best.Protocol
+	cv.mode = "vpn"
+	cv.enabled.Value = true
+	cv.final.SetText("")
+	cleanTitle, _ := vpn.DisplayNodeName(best.Name)
+	cv.failed = false
+	cv.message = fmt.Sprintf("Выбран самый быстрый узел: %s (%d мс). Нажмите «Применить».", cleanTitle, p.RTT.Milliseconds())
+	return true
 }
 
 func subscriptionServerIndices(s *connectionSubscription, query string, pings map[string]profilePingState, sortByPing bool) []int {

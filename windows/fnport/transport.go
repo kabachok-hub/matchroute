@@ -24,24 +24,30 @@ import (
 const connectionCoreVersion = "1.14.4"
 
 type connectionSettings struct {
-	Enabled      bool                    `json:"enabled"`
-	Protocol     string                  `json:"protocol"`
-	Config       json.RawMessage         `json:"config,omitempty"`
-	SourceText   string                  `json:"source_text,omitempty"`
-	Processes    []string                `json:"processes,omitempty"`
-	Domains      []string                `json:"domains,omitempty"`
+	Enabled        bool                    `json:"enabled"`
+	Protocol       string                  `json:"protocol"`
+	Config         json.RawMessage         `json:"config,omitempty"`
+	SourceText     string                  `json:"source_text,omitempty"`
+	Processes      []string                `json:"processes,omitempty"`
+	Domains        []string                `json:"domains,omitempty"`
 	YouTube        bool                    `json:"youtube,omitempty"`
+	Telegram       bool                    `json:"telegram,omitempty"`
+	Twitch         bool                    `json:"twitch,omitempty"`
+	AI             bool                    `json:"ai,omitempty"`
+	Steam          bool                    `json:"steam,omitempty"`
+	Spotify        bool                    `json:"spotify,omitempty"`
 	BlockQUIC      bool                    `json:"block_quic,omitempty"`
 	DirectSplitTLS bool                    `json:"direct_split_tls,omitempty"`
 	AllIPv4        bool                    `json:"all_ipv4,omitempty"`
-	BypassGames   bool                    `json:"bypass_games,omitempty"`
-	BypassGameIDs []string                `json:"bypass_game_ids,omitempty"`
-	Games         []string                `json:"games,omitempty"`
-	Epic          bool                    `json:"epic"`
-	EpicAlways   bool                    `json:"epic_always,omitempty"`
-	Discord      bool                    `json:"discord"`
-	Final        string                  `json:"final,omitempty"`
-	Subscription *connectionSubscription `json:"subscription,omitempty"`
+	BypassRU       bool                    `json:"bypass_ru,omitempty"`
+	BypassGames    bool                    `json:"bypass_games,omitempty"`
+	BypassGameIDs  []string                `json:"bypass_game_ids,omitempty"`
+	Games          []string                `json:"games,omitempty"`
+	Epic           bool                    `json:"epic"`
+	EpicAlways     bool                    `json:"epic_always,omitempty"`
+	Discord        bool                    `json:"discord"`
+	Final          string                  `json:"final,omitempty"`
+	Subscription   *connectionSubscription `json:"subscription,omitempty"`
 }
 
 type connectionProtocol struct {
