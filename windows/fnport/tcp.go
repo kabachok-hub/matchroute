@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"fmt"
 	"io"
@@ -234,7 +235,7 @@ func (t *tcpRelay) acceptSplit(r *tcp.ForwarderRequest, dst netip.AddrPort) {
 			isDiscord := cs.Discord && (vpn.MatchDomain(name, vpn.DiscordDomains) || (name == "" && svc == "discord") ||
 				selectedProcess(owner.Name, []string{"Discord.exe", "DiscordPTB.exe", "DiscordCanary.exe"}))
 			isExtra := cs.matchesExtraDomain(name) || (name == "" && svc == "extra")
-			isProc := selectedProcess(owner.Name, cs.Processes)
+			isProc := cs.selectsProcess(owner.Name)
 			isEpicConn = cs.Epic && (vpn.MatchEpic(name, nil) || (name == "" && (svc == "epic" || t.epicIP(dst.Addr()))))
 
 			if (isDiscord || isExtra || isProc) && !isEpicConn {
@@ -287,6 +288,7 @@ func (t *tcpRelay) acceptSplit(r *tcp.ForwarderRequest, dst netip.AddrPort) {
 	if useNonWarpTunnel {
 		tunnelLabel = vpn.ProtocolLabel(t.connection.settings.Protocol)
 	}
+	splitDirect := t.connection != nil && t.connection.settings.Enabled && t.connection.settings.DirectSplitTLS
 	var cut atomic.Bool
 	if listed && t.warpBadRecently(shown) {
 		listed = false
@@ -294,7 +296,7 @@ func (t *tcpRelay) acceptSplit(r *tcp.ForwarderRequest, dst netip.AddrPort) {
 	if listed {
 		viaTunnel = t.always.Load() || t.blockedRecently(shown)
 		if !viaTunnel {
-			if out, first = tryDirect(dst, hello); out != nil {
+			if out, first = tryDirectWithSplit(dst, hello, splitDirect, name); out != nil {
 				sent = len(hello) > 0
 				counted = &countConn{Conn: out, tls: len(hello) > 0}
 				counted.feed(first)
@@ -381,7 +383,7 @@ func (t *tcpRelay) acceptSplit(r *tcp.ForwarderRequest, dst netip.AddrPort) {
 		defer finish()
 	}
 	if len(hello) > 0 && !sent {
-		if _, err := out.Write(hello); err != nil {
+		if err := writeHelloDirect(out, hello, splitDirect && !tunnelActive, name); err != nil {
 			in.Close()
 			out.Close()
 			return
@@ -647,10 +649,50 @@ func (t *tcpRelay) blockedRecently(name string) bool {
 	return ok && time.Since(v.(time.Time)) < 10*time.Minute
 }
 
+// writeHelloDirect sends the TLS ClientHello directly, optionally splitting it across multiple
+// TCP segments (byte 2 and inside SNI when present) to bypass packet-boundary DPI inspection.
+func writeHelloDirect(c net.Conn, hello []byte, splitTLS bool, sni string) error {
+	if len(hello) == 0 {
+		return nil
+	}
+	if !splitTLS || len(hello) <= 10 {
+		_, err := c.Write(hello)
+		return err
+	}
+	if tc, ok := c.(*net.TCPConn); ok {
+		_ = tc.SetNoDelay(true)
+	}
+	parts := [][]byte{hello[:2], hello[2:]}
+	if sni != "" {
+		if cut := bytes.Index(hello, []byte(sni)); cut > 2 {
+			mid := cut + len(sni)/2
+			if mid > 2 && mid < len(hello) {
+				parts = [][]byte{hello[:2], hello[2:mid], hello[mid:]}
+			}
+		}
+	}
+	for i, part := range parts {
+		if len(part) == 0 {
+			continue
+		}
+		if _, err := c.Write(part); err != nil {
+			return err
+		}
+		if i+1 < len(parts) {
+			time.Sleep(time.Millisecond)
+		}
+	}
+	return nil
+}
+
 // tryDirect: a direct connection that answered the ClientHello, with the answer's first bytes;
 // nil when it did not connect or kept silent. Without a ClientHello (not HTTPS) only connecting
 // counts
 func tryDirect(dst netip.AddrPort, hello []byte) (net.Conn, []byte) {
+	return tryDirectWithSplit(dst, hello, false, "")
+}
+
+func tryDirectWithSplit(dst netip.AddrPort, hello []byte, splitTLS bool, sni string) (net.Conn, []byte) {
 	ctx, cancel := context.WithTimeout(context.Background(), 4*time.Second)
 	c, err := wnet.DialTCP(ctx, dst)
 	cancel()
@@ -660,7 +702,7 @@ func tryDirect(dst netip.AddrPort, hello []byte) (net.Conn, []byte) {
 	if len(hello) == 0 {
 		return c, nil
 	}
-	if _, err := c.Write(hello); err != nil {
+	if err := writeHelloDirect(c, hello, splitTLS, sni); err != nil {
 		c.Close()
 		return nil, nil
 	}

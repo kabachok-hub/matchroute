@@ -75,7 +75,7 @@ func TestConnectionPolicyKeepsFortniteUDPDirect(t *testing.T) {
 
 func TestConnectionPolicyYouTubePreset(t *testing.T) {
 	settings := connectionSettings{Enabled: true, YouTube: true, Domains: []string{"example.org"}}
-	for _, domain := range []string{"www.youtube.com", "rr1.googlevideo.com", "i.ytimg.com", "youtubei.googleapis.com", "app.example.org"} {
+	for _, domain := range []string{"www.youtube.com", "rr1.googlevideo.com", "i.ytimg.com", "youtubei.googleapis.com", "yt3.ggpht.com", "app.example.org"} {
 		if !settings.selects(wnet.ProcessOwner{}, domain) {
 			t.Errorf("expected %s to enter the tunnel", domain)
 		}
@@ -83,6 +83,51 @@ func TestConnectionPolicyYouTubePreset(t *testing.T) {
 	settings.YouTube = false
 	if settings.selects(wnet.ProcessOwner{}, "www.youtube.com") || !settings.selects(wnet.ProcessOwner{}, "app.example.org") {
 		t.Fatal("disabling the preset changed the custom-domain policy")
+	}
+}
+
+func TestConnectionPolicySelectsProcessAndDropsQUIC(t *testing.T) {
+	s := connectionSettings{Enabled: true, Games: []string{"roblox", "valorant"}, BlockQUIC: true}
+	if !s.selectsProcess("RobloxPlayerLauncher.exe") || !s.selectsProcess("vgc.exe") || s.selectsProcess("chrome.exe") {
+		t.Fatalf("selectsProcess failed for expanded game helpers")
+	}
+	src := netip.MustParseAddrPort("10.254.77.2:50000")
+	quicDst := netip.MustParseAddrPort("142.250.74.14:443")
+	voiceDst := netip.MustParseAddrPort("66.22.192.10:50005")
+
+	router := &connectionRouter{
+		settings: s,
+		ownerLookup: func(_ uint8, _, _ netip.AddrPort) (wnet.ProcessOwner, error) {
+			return wnet.ProcessOwner{Name: "chrome.exe"}, nil
+		},
+	}
+	if !router.dropsQUIC(src, quicDst, false) {
+		t.Fatal("expected browser UDP:443 (QUIC) to be dropped when BlockQUIC is enabled")
+	}
+	if router.dropsQUIC(src, voiceDst, false) || router.dropsQUIC(src, quicDst, true) {
+		t.Fatal("non-443 or game flow should never be dropped as QUIC")
+	}
+	router.ownerLookup = func(_ uint8, _, _ netip.AddrPort) (wnet.ProcessOwner, error) {
+		return wnet.ProcessOwner{Name: "RobloxPlayerBeta.exe"}, nil
+	}
+	if router.dropsQUIC(src, quicDst, false) {
+		t.Fatal("selected game process UDP:443 must not be dropped as browser QUIC")
+	}
+
+	bypassRouter := &connectionRouter{
+		settings: connectionSettings{Enabled: true, AllIPv4: true, BypassGames: true, BypassGameIDs: []string{"roblox"}, BlockQUIC: true},
+		ownerLookup: func(_ uint8, _, _ netip.AddrPort) (wnet.ProcessOwner, error) {
+			return wnet.ProcessOwner{Name: "RobloxPlayerBeta.exe"}, nil
+		},
+	}
+	if bypassRouter.dropsQUIC(src, quicDst, false) {
+		t.Fatal("bypassed game UDP:443 must not be dropped in AllIPv4 + BypassGames")
+	}
+	bypassRouter.ownerLookup = func(_ uint8, _, _ netip.AddrPort) (wnet.ProcessOwner, error) {
+		return wnet.ProcessOwner{Name: "msedge.exe"}, nil
+	}
+	if !bypassRouter.dropsQUIC(src, quicDst, false) {
+		t.Fatal("expected browser UDP:443 to be dropped in AllIPv4 + BlockQUIC")
 	}
 }
 

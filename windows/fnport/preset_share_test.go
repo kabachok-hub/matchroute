@@ -22,6 +22,8 @@ func TestPortablePresetRoundTripExcludesSecrets(t *testing.T) {
 	src.Connection.Config = json.RawMessage(`{"type":"vless","uuid":"secret-uuid"}`)
 	src.Connection.SourceText = "vless://secret-uuid@host:443"
 	src.Connection.YouTube = true
+	src.Connection.BlockQUIC = true
+	src.Connection.DirectSplitTLS = true
 	src.Connection.AllIPv4 = true
 	src.Connection.BypassGames = true
 	src.Connection.BypassGameIDs = []string{"fortnite", "cs2"}
@@ -55,7 +57,8 @@ func TestPortablePresetRoundTripExcludesSecrets(t *testing.T) {
 		string(updated.Connection.Config) != `{"type":"trojan","password":"keep"}` {
 		t.Fatal("preset import overwrote private connection or adapter fields")
 	}
-	if !updated.Connection.YouTube || !updated.Connection.AllIPv4 || !updated.Connection.BypassGames ||
+	if !updated.Connection.YouTube || !updated.Connection.BlockQUIC || !updated.Connection.DirectSplitTLS ||
+		!updated.Connection.AllIPv4 || !updated.Connection.BypassGames ||
 		!hasGameID(updated.Connection.BypassGameIDs, "cs2") || !hasGameID(updated.Connection.Games, "roblox") ||
 		updated.FakeTTL != 7 {
 		t.Fatalf("preset routing fields not imported: %+v", updated)

@@ -22,7 +22,7 @@ var devTrace = "off"
 
 var discordDomains = vpn.DiscordDomains
 
-var youtubeDomains = []string{"youtube.com", "googlevideo.com", "ytimg.com", "youtu.be", "youtube-nocookie.com", "youtubei.googleapis.com"}
+var youtubeDomains = []string{"youtube.com", "googlevideo.com", "ytimg.com", "youtu.be", "youtube-nocookie.com", "youtubei.googleapis.com", "ggpht.com"}
 
 func (s connectionSettings) matchesExtraDomain(domain string) bool {
 	if vpn.MatchDomain(domain, s.Domains) || (s.YouTube && vpn.MatchDomain(domain, youtubeDomains)) {
@@ -52,6 +52,37 @@ func selectedProcess(name string, names []string) bool {
 	return false
 }
 
+// selectsProcess reports whether ownerName belongs to manually listed processes or a selected game preset.
+func (s connectionSettings) selectsProcess(name string) bool {
+	return selectedProcess(name, s.Processes) || (!s.AllIPv4 && gameMatchesProcess(s.Games, name))
+}
+
+func (r *connectionRouter) dropsQUIC(src, dst netip.AddrPort, game bool) bool {
+	if r == nil || !r.settings.Enabled || !r.settings.BlockQUIC || dst.Port() != 443 || game {
+		return false
+	}
+	if r.settings.tunnelsAllIPv4() {
+		if r.settings.BypassGames {
+			bypassIDs := effectiveBypassGameIDs(r.settings)
+			if r.ownerLookup != nil || len(bypassIDs) > 0 {
+				o := r.owner(17, src, dst)
+				if (hasGameID(bypassIDs, "fortnite") && isFortniteGameUDP(o.Name, game, false, dst.Port())) ||
+					gameMatchesProcess(bypassIDs, o.Name) {
+					return false
+				}
+			}
+		}
+		return true
+	}
+	if len(r.settings.Games) > 0 || r.ownerLookup != nil {
+		o := r.owner(17, src, dst)
+		if gameMatchesProcess(r.settings.Games, o.Name) {
+			return false
+		}
+	}
+	return true
+}
+
 func (s connectionSettings) selects(owner wnet.ProcessOwner, domain string) bool {
 	if !s.Enabled {
 		return false
@@ -65,10 +96,7 @@ func (s connectionSettings) selects(owner wnet.ProcessOwner, domain string) bool
 	if s.matchesExtraDomain(domain) {
 		return true
 	}
-	if !s.AllIPv4 && gameMatchesProcess(s.Games, owner.Name) {
-		return true
-	}
-	return selectedProcess(owner.Name, s.Processes)
+	return s.selectsProcess(owner.Name)
 }
 
 type connectionRouter struct {

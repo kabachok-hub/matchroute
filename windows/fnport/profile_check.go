@@ -181,7 +181,11 @@ func checkProfileCandidates(ctx context.Context, s settings, targets profileTarg
 		result.message = "Не найден сетевой адаптер для проверки."
 		return result
 	}
+	allWarp := true
 	for _, candidate := range candidates {
+		if candidate.conn.Protocol != "warp" {
+			allWarp = false
+		}
 		if ctx.Err() != nil {
 			break
 		}
@@ -201,6 +205,9 @@ func checkProfileCandidates(ctx context.Context, s settings, targets profileTarg
 		result.message += fmt.Sprintf("%s — %s.\n", candidate.label, failure)
 	}
 	result.message += "Подходящий профиль среди проверенных не найден."
+	if allWarp && len(candidates) > 0 && ctx.Err() == nil {
+		result.message += " Добавьте подписку VLESS или AmneziaWG во вкладке «Подключения»."
+	}
 	if ctx.Err() != nil {
 		result.message += " Время проверки истекло."
 	}
@@ -223,6 +230,12 @@ func checkProfile(parent context.Context, s settings, iface string, candidate co
 		router.transport, err = startConnection(ctx, candidate, iface)
 	}
 	if err != nil {
+		if candidate.Protocol == "warp" {
+			if errors.Is(err, errWarpExitRegion) {
+				return "нет разрешённого выхода WARP", 0
+			}
+			return "WARP не подключился (возможно, провайдер блокирует UDP)", 0
+		}
 		return "профиль не подключился", 0
 	}
 	var measuredPing time.Duration

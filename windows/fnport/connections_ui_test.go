@@ -317,13 +317,15 @@ func TestConnectionMenuApplyPersistsVLESS(t *testing.T) {
 	v.connections.config.SetText("vless://00000000-0000-4000-8000-000000000001@127.0.0.1:443?security=tls&sni=example.org")
 	v.connections.epic.Value = true
 	v.connections.discord.Value = true
+	v.connections.blockQUIC.Value = true
+	v.connections.directSplitTLS.Value = true
 	v.connections.domains.SetText("youtube.com\n*.rutracker.org")
 	v.connections.saveTop.Click()
 	frame()
 	select {
 	case result := <-saved:
 		c := result.Connection
-		if !c.Enabled || c.Protocol != "vless" || !c.Epic || !c.Discord || len(c.Config) == 0 || result.Warp.Enabled {
+		if !c.Enabled || c.Protocol != "vless" || !c.Epic || !c.Discord || !c.BlockQUIC || !c.DirectSplitTLS || len(c.Config) == 0 || result.Warp.Enabled {
 			t.Fatal("chosen VPN was not persisted for both services")
 		}
 		if !reflect.DeepEqual(c.Domains, []string{"youtube.com", "rutracker.org"}) {

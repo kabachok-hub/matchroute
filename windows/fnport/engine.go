@@ -344,7 +344,16 @@ func lockBefore(mu *sync.Mutex, deadline time.Time, done <-chan struct{}) bool {
 // assign picks the flow's source port (probing for game flows), sends what was held meanwhile
 func (e *engine) assign(f *uflow) {
 	dst := f.key.dst
-	if e.connection != nil && e.connection.selectedUDP(netip.AddrPortFrom(f.key.srcIP, f.key.cport), dst, f.game) {
+	src := netip.AddrPortFrom(f.key.srcIP, f.key.cport)
+	if e.connection != nil && e.connection.dropsQUIC(src, dst, f.game) {
+		f.mu.Lock()
+		f.failed = true
+		f.retryAfter = time.Now().Add(30 * time.Second)
+		f.pending = nil
+		f.mu.Unlock()
+		return
+	}
+	if e.connection != nil && e.connection.selectedUDP(src, dst, f.game) {
 		e.assignConnection(f)
 		return
 	}

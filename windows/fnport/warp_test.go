@@ -173,6 +173,49 @@ func TestTryDirect(t *testing.T) {
 	}
 }
 
+func TestWriteHelloDirectSplitsTLSRecord(t *testing.T) {
+	a, b := net.Pipe()
+	defer a.Close()
+	defer b.Close()
+
+	hello := append([]byte{22, 3, 1, 0, 40}, []byte("aaaaaaaabbbbwww.youtube.comcccccccdddddd")...)
+	var chunks [][]byte
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		buf := make([]byte, 256)
+		for {
+			n, err := b.Read(buf)
+			if n > 0 {
+				chunks = append(chunks, append([]byte(nil), buf[:n]...))
+			}
+			if err != nil {
+				return
+			}
+		}
+	}()
+
+	if err := writeHelloDirect(a, hello, true, "www.youtube.com"); err != nil {
+		t.Fatal(err)
+	}
+	a.Close()
+	<-done
+
+	if len(chunks) < 3 {
+		t.Fatalf("expected SNI-split ClientHello across >=3 writes, got %d", len(chunks))
+	}
+	if len(chunks[0]) != 2 {
+		t.Fatalf("first segment len = %d, want 2", len(chunks[0]))
+	}
+	var joined []byte
+	for _, ch := range chunks {
+		joined = append(joined, ch...)
+	}
+	if string(joined) != string(hello) {
+		t.Fatalf("reassembled hello mismatch: got %q", joined)
+	}
+}
+
 // a stop inside a TLS record is a freeze, a stop between records is not
 func TestStalled(t *testing.T) {
 	rec := func(n int) []byte { return append([]byte{23, 3, 3, byte(n >> 8), byte(n)}, make([]byte, n)...) }

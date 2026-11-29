@@ -118,28 +118,32 @@ type connectionView struct {
 	speedDone     chan string
 	warpConfOpen  bool
 	warpConfBtn   widget.Clickable
+	warpLowMTUBtn widget.Clickable
 	warpApplyConf widget.Clickable
 	warpImportBtn widget.Clickable
 	warpConf      widget.Editor
+	statusNote    string
 
-	mode          string
-	prevMode      string
-	modeSince     time.Time
-	modeButtons   [4]widget.Clickable
-	enabled       widget.Bool
-	protocol      string
-	epic          widget.Bool
-	epicRouting   widget.Enum // "auto" or "always"
+	mode             string
+	prevMode         string
+	modeSince        time.Time
+	modeButtons      [4]widget.Clickable
+	enabled          widget.Bool
+	protocol         string
+	epic             widget.Bool
+	epicRouting      widget.Enum // "auto" or "always"
 	discord          widget.Bool
 	youtube          widget.Bool
+	blockQUIC        widget.Bool
+	directSplitTLS   widget.Bool
 	allIPv4          widget.Bool
 	bypassGames      widget.Bool
 	bypassGameChecks []widget.Bool
 	gameChecks       []widget.Bool
 	showConfig       widget.Bool
-	trace         widget.Bool
-	traceOpen     widget.Clickable
-	traceExpanded bool
+	trace            widget.Bool
+	traceOpen        widget.Clickable
+	traceExpanded    bool
 
 	config         widget.Editor
 	awgSavedText   string
@@ -155,6 +159,8 @@ type connectionView struct {
 	saveTop     widget.Clickable
 	reset       widget.Clickable
 	openTrace   widget.Clickable
+	flushDNSBtn widget.Clickable
+	flushDone   chan error
 
 	applyDone chan error
 	message   string
@@ -223,6 +229,8 @@ func (cv *connectionView) load(s settings) {
 	}
 	cv.discord.Value = s.Connection.Discord
 	cv.youtube.Value = s.Connection.YouTube
+	cv.blockQUIC.Value = s.Connection.BlockQUIC
+	cv.directSplitTLS.Value = s.Connection.DirectSplitTLS
 	cv.allIPv4.Value = s.Connection.AllIPv4
 	cv.bypassGames.Value = s.Connection.BypassGames
 	bypassIDs := s.Connection.BypassGameIDs
@@ -431,15 +439,17 @@ func (cv *connectionView) draft() (connectionSettings, networkTraceSettings, err
 	}
 
 	cs := connectionSettings{
-		Enabled:       cv.enabled.Value,
-		Protocol:      protocol,
-		Config:        raw,
-		SourceText:    sourceText,
-		Epic:          cv.epic.Value,
-		EpicAlways:    cv.epicRouting.Value == "always",
-		Discord:       cv.discord.Value,
-		YouTube:       cv.youtube.Value,
-		AllIPv4:       cv.allIPv4.Value,
+		Enabled:        cv.enabled.Value,
+		Protocol:       protocol,
+		Config:         raw,
+		SourceText:     sourceText,
+		Epic:           cv.epic.Value,
+		EpicAlways:     cv.epicRouting.Value == "always",
+		Discord:        cv.discord.Value,
+		YouTube:        cv.youtube.Value,
+		BlockQUIC:      cv.blockQUIC.Value,
+		DirectSplitTLS: cv.directSplitTLS.Value,
+		AllIPv4:        cv.allIPv4.Value,
 		BypassGames:   cv.bypassGames.Value,
 		BypassGameIDs: bypassGameIDs,
 		Games:         selectedGames,
@@ -783,6 +793,20 @@ func (v *view) updateConnections(gtx C) {
 		}
 	}
 
+	if cv.flushDone != nil {
+		select {
+		case err := <-cv.flushDone:
+			cv.flushDone = nil
+			cv.failed = err != nil
+			if err != nil {
+				cv.message = "Не удалось очистить кэш DNS: " + err.Error()
+			} else {
+				cv.message = "Кэш DNS Windows очищен."
+			}
+		default:
+		}
+	}
+
 	if cv.applyDone != nil {
 		select {
 		case err := <-cv.applyDone:
@@ -790,6 +814,8 @@ func (v *view) updateConnections(gtx C) {
 			cv.failed = err != nil
 			if err != nil {
 				cv.message = "Не применено: " + err.Error()
+			} else if cv.statusNote != "" {
+				cv.message = cv.statusNote
 			} else if cv.registering {
 				cv.message = "Ключ WARP получен и сохранён. Нажмите «Применить», чтобы включить."
 			} else {
@@ -797,15 +823,26 @@ func (v *view) updateConnections(gtx C) {
 				cv.loaded = false
 			}
 			cv.registering = false
+			cv.statusNote = ""
 			v.draftFor = 0
 		default:
 		}
 	}
 
-	busy := cv.applyDone != nil || cv.importing() || cv.speedRunning
+	busy := cv.applyDone != nil || cv.importing() || cv.speedRunning || cv.flushDone != nil
 	if cv.reset.Clicked(gtx) && !busy {
 		cv.load(v.ctl.settings())
 		cv.message, cv.failed = "", false
+	}
+	if cv.flushDNSBtn.Clicked(gtx) && !busy {
+		cv.failed = false
+		cv.message = "Очищаю кэш DNS…"
+		done := make(chan error, 1)
+		cv.flushDone = done
+		go func() {
+			done <- flushDNSCache()
+			changes.Add(1)
+		}()
 	}
 	if cv.openTrace.Clicked(gtx) && v.open != nil {
 		v.open(filepath.Join(appDir(), "network-trace"))
@@ -848,6 +885,28 @@ func (v *view) updateConnections(gtx C) {
 		go func() {
 			s := ctl.settings()
 			done <- speedTest(ctl.warpTunnel(), s.Warp.withFake(s))
+			changes.Add(1)
+		}()
+	}
+
+	if cv.warpLowMTUBtn.Clicked(gtx) && !busy {
+		cv.failed = false
+		cur := v.ctl.settings()
+		nextMTU := 1200
+		note := "Установлен низкий MTU WARP (1200) для PPPoE и мобильного интернета."
+		if cur.Warp.MTU > 0 && cur.Warp.MTU <= 1220 {
+			nextMTU = 0
+			note = "Восстановлен стандартный MTU WARP (1280)."
+		}
+		cv.statusNote = note
+		cv.message = "Сохраняю MTU WARP…"
+		cv.applyDone = make(chan error, 1)
+		done, ctl := cv.applyDone, v.ctl
+		go func() {
+			done <- ctl.update(func(s *settings) error {
+				s.Warp.MTU = nextMTU
+				return nil
+			})
 			changes.Add(1)
 		}()
 	}
@@ -901,7 +960,7 @@ func (v *view) updateConnections(gtx C) {
 		}
 	}
 
-	if cv.applyDone != nil || cv.speedDone != nil || cv.picker.done != nil || cv.tracePicker.done != nil {
+	if cv.applyDone != nil || cv.speedDone != nil || cv.picker.done != nil || cv.tracePicker.done != nil || cv.flushDone != nil {
 		gtx.Execute(op.InvalidateCmd{At: gtx.Now.Add(100 * time.Millisecond)})
 	}
 }
@@ -980,6 +1039,10 @@ func (v *view) warpModePanel(gtx C) D {
 	if cv.warpConfOpen {
 		confBtnLabel = "Скрыть .conf"
 	}
+	mtuBtnLabel := "MTU: 1280"
+	if s.Warp.MTU > 0 && s.Warp.MTU <= 1220 {
+		mtuBtnLabel = "MTU: 1200"
+	}
 
 	kids := []layout.FlexChild{
 		layout.Rigid(func(gtx C) D {
@@ -989,13 +1052,17 @@ func (v *view) warpModePanel(gtx C) D {
 		layout.Rigid(func(gtx C) D {
 			return layout.Flex{Alignment: layout.Middle}.Layout(gtx,
 				layout.Rigid(func(gtx C) D {
-					return v.compactButton(gtx, &v.warpReg, keyLabel, !s.Warp.ready(), cv.applyDone == nil && !cv.speedRunning)
+					return v.compactButton(gtx, &v.warpReg, keyLabel, !s.Warp.ready(), cv.applyDone == nil && !cv.speedRunning && cv.flushDone == nil)
 				}),
-				hspace(10),
+				hspace(8),
 				layout.Rigid(func(gtx C) D {
-					return v.compactButton(gtx, &v.warpSpeed, "Проверить скорость", false, !cv.speedRunning && cv.applyDone == nil && !v.ctl.nativeAWGActive())
+					return v.compactButton(gtx, &v.warpSpeed, "Скорость", false, !cv.speedRunning && cv.applyDone == nil && cv.flushDone == nil && !v.ctl.nativeAWGActive())
 				}),
-				hspace(10),
+				hspace(8),
+				layout.Rigid(func(gtx C) D {
+					return v.compactButton(gtx, &cv.warpLowMTUBtn, mtuBtnLabel, false, cv.applyDone == nil && !cv.speedRunning && cv.flushDone == nil)
+				}),
+				hspace(8),
 				layout.Rigid(func(gtx C) D {
 					return v.compactButton(gtx, &cv.warpConfBtn, confBtnLabel, false, true)
 				}))
@@ -1155,7 +1222,7 @@ func (v *view) connectionsBody(gtx C) D {
 		cv.load(v.ctl.settings())
 	}
 	cv.syncLegacyModeFromProtocol()
-	disabled := cv.applyDone != nil || cv.importing() || cv.speedRunning
+	disabled := cv.applyDone != nil || cv.importing() || cv.speedRunning || cv.flushDone != nil
 
 	card1 := func(gtx C) D {
 		return v.card(gtx, func(gtx C) D {
@@ -1197,6 +1264,9 @@ func (v *view) connectionsBody(gtx C) D {
 					kids = append(kids, vspace(6), layout.Rigid(v.label(12, colMuted, "Какие игры оставлять напрямую (игровой UDP):").Layout), vspace(4))
 					kids = append(kids, v.gamePresetGrid(cv.bypassGameChecks, true)...)
 				}
+				kids = append(kids, vspace(8), layout.Rigid(func(gtx C) D {
+					return v.switchRow(gtx, &cv.blockQUIC, "Отключать QUIC (UDP 443) в браузерах", "Переводит YouTube и сайты на стабильный TCP/TLS — помогает от зависаний видео и обрывов.")
+				}))
 				return layout.Flex{Axis: layout.Vertical}.Layout(gtx, kids...)
 			}
 			kids = append(kids, vspace(10), layout.Rigid(func(gtx C) D {
@@ -1220,6 +1290,13 @@ func (v *view) connectionsBody(gtx C) D {
 				vspace(10),
 				layout.Rigid(func(gtx C) D {
 					return v.switchRow(gtx, &cv.discord, "Discord", "Сообщения, медиафайлы, стримы и голосовые каналы")
+				}),
+				vspace(6),
+				layout.Rigid(func(gtx C) D {
+					return v.switchRow(gtx, &cv.blockQUIC, "Отключать QUIC (UDP 443) для сайтов", "Переводит браузеры с QUIC на TCP/TLS — помогает при зависании YouTube и сайтов.")
+				}),
+				layout.Rigid(func(gtx C) D {
+					return v.switchRow(gtx, &cv.directSplitTLS, "Дробить TLS при прямом входе", "Разделяет ClientHello на части для обхода простого DPI без отправки всего трафика в ВПН.")
 				}),
 				vspace(10),
 				layout.Rigid(v.divider),
@@ -1250,12 +1327,21 @@ func (v *view) connectionsBody(gtx C) D {
 				vspace(4),
 				layout.Rigid(func(gtx C) D {
 					return v.connectionProcessEditor(gtx, &cv.processes, &cv.picker)
+				}),
+				vspace(10),
+				layout.Rigid(func(gtx C) D {
+					row := []layout.FlexChild{
+						layout.Rigid(func(gtx C) D {
+							return v.smallButton(gtx, &cv.flushDNSBtn, "Очистить кэш DNS", cv.flushDone == nil)
+						}),
+					}
+					if traceAvailable() {
+						row = append(row, hspace(8), layout.Rigid(func(gtx C) D {
+							return v.smallButton(gtx, &cv.traceOpen, "Диагностика (devtrace)", true)
+						}))
+					}
+					return layout.Flex{Alignment: layout.Middle}.Layout(gtx, row...)
 				}))
-			if traceAvailable() {
-				kids = append(kids, vspace(10), layout.Rigid(func(gtx C) D {
-					return v.smallButton(gtx, &cv.traceOpen, "Диагностика (devtrace)", true)
-				}))
-			}
 			return layout.Flex{Axis: layout.Vertical}.Layout(gtx, kids...)
 		})
 	}
@@ -1324,7 +1410,7 @@ func (v *view) gamePresetGrid(checks []widget.Bool, includeBypassOnly bool) []la
 
 func (v *view) warpTab(gtx C) D {
 	v.updateConnections(gtx)
-	busy := v.connections.applyDone != nil || v.connections.importing() || v.connections.speedRunning
+	busy := v.connections.applyDone != nil || v.connections.importing() || v.connections.speedRunning || v.connections.flushDone != nil
 	msgColor := colGreen
 	if v.connections.failed {
 		msgColor = colRed

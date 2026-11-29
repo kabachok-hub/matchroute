@@ -112,3 +112,21 @@ func TestCheckRecommendationDoesNotChangeRunningTTL(t *testing.T) {
 		t.Fatal("configured and runtime TTL conflated", report)
 	}
 }
+
+func TestDetectConflictingBypassProcess(t *testing.T) {
+	if got := detectConflictingBypassProcess([]string{"explorer.exe", "Discord.exe"}); got != "" {
+		t.Fatalf("false conflict detected: %q", got)
+	}
+	for _, tc := range []struct {
+		proc string
+		want string
+	}{
+		{`C:\zapret\winws.exe`, "Zapret (winws.exe)"},
+		{"GoodByeDPI.EXE", "GoodbyeDPI (goodbyedpi.exe)"},
+		{"ciadpi.exe", "ByeDPI (ciadpi.exe)"},
+	} {
+		if got := detectConflictingBypassProcess([]string{"svchost.exe", tc.proc}); got != tc.want {
+			t.Fatalf("detectConflictingBypassProcess(%q) = %q, want %q", tc.proc, got, tc.want)
+		}
+	}
+}

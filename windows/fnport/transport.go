@@ -30,8 +30,10 @@ type connectionSettings struct {
 	SourceText   string                  `json:"source_text,omitempty"`
 	Processes    []string                `json:"processes,omitempty"`
 	Domains      []string                `json:"domains,omitempty"`
-	YouTube       bool                    `json:"youtube,omitempty"`
-	AllIPv4       bool                    `json:"all_ipv4,omitempty"`
+	YouTube        bool                    `json:"youtube,omitempty"`
+	BlockQUIC      bool                    `json:"block_quic,omitempty"`
+	DirectSplitTLS bool                    `json:"direct_split_tls,omitempty"`
+	AllIPv4        bool                    `json:"all_ipv4,omitempty"`
 	BypassGames   bool                    `json:"bypass_games,omitempty"`
 	BypassGameIDs []string                `json:"bypass_game_ids,omitempty"`
 	Games         []string                `json:"games,omitempty"`

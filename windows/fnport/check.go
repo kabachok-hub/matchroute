@@ -5,6 +5,7 @@ import (
 	"math/rand/v2"
 	"net"
 	"net/netip"
+	"path/filepath"
 	"strings"
 	"sync"
 	"time"
@@ -197,6 +198,38 @@ func activeForeignTunnel() string {
 	return ""
 }
 
+func detectConflictingBypassProcess(procs []string) string {
+	known := map[string]string{
+		"winws.exe":      "Zapret (winws.exe)",
+		"winws2.exe":     "Zapret (winws2.exe)",
+		"goodbyedpi.exe": "GoodbyeDPI (goodbyedpi.exe)",
+		"byedpi.exe":     "ByeDPI (byedpi.exe)",
+		"ciadpi.exe":     "ByeDPI (ciadpi.exe)",
+	}
+	for _, proc := range procs {
+		base := strings.ToLower(filepath.Base(strings.ReplaceAll(strings.TrimSpace(proc), `\`, "/")))
+		if label, ok := known[base]; ok {
+			return label
+		}
+	}
+	return ""
+}
+
+func activeBypassConflict() string {
+	procs, err := wnet.ProcessNames()
+	if err != nil {
+		return ""
+	}
+	return detectConflictingBypassProcess(procs)
+}
+
+func activeNetworkConflict() string {
+	if tunnel := activeForeignTunnel(); tunnel != "" {
+		return "ВПН «" + tunnel + "»"
+	}
+	return activeBypassConflict()
+}
+
 func (k *checker) run(cur settings) *checkResult {
 	defer func() {
 		k.mu.Lock()
@@ -207,9 +240,9 @@ func (k *checker) run(cur settings) *checkResult {
 			w.close()
 		}
 	}()
-	r := &checkResult{PortKept: "unknown", Settings: cur, ForeignVPN: activeForeignTunnel()}
+	r := &checkResult{PortKept: "unknown", Settings: cur, ForeignVPN: activeNetworkConflict()}
 	if r.ForeignVPN != "" {
-		k.say("ВНИМАНИЕ: активен сторонний ВПН (%s) — проверка провайдера может ошибаться.", r.ForeignVPN)
+		k.say("ВНИМАНИЕ: обнаружен активный %s — проверка провайдера и обход могут конфликтовать.", r.ForeignVPN)
 	}
 	usePhysical(cur.Adapter)
 
@@ -437,7 +470,7 @@ func finish(r *checkResult, cur settings) *checkResult {
 	rec := cur
 	defer func() {
 		if r.ForeignVPN != "" {
-			add(fmt.Sprintf("ВНИМАНИЕ: во время проверки был включён сторонний ВПН (%s) — выключите его для точной проверки провайдера.", r.ForeignVPN))
+			add(fmt.Sprintf("ВНИМАНИЕ: во время проверки был активен сторонний инструмент (%s) — выключите его для точной проверки провайдера.", r.ForeignVPN))
 		}
 		if blocked := epicBlocked(r.Epic); len(blocked) > 0 {
 			add(fmt.Sprintf("Сервисы Epic напрямую не открываются (%s): если не получается войти или скачать "+

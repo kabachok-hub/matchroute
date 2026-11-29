@@ -112,7 +112,7 @@ func (b *winDNSBroker) selectedDNSProcess(proto uint8, src, dst netip.AddrPort) 
 		return false
 	}
 	owner := b.router.owner(proto, src, dst).Name
-	return selectedProcess(owner, s.Processes) || (!s.AllIPv4 && gameMatchesProcess(s.Games, owner))
+	return s.selectsProcess(owner)
 }
 
 func (b *winDNSBroker) answer(parent context.Context, wire []byte, selectedProcess bool) []byte {

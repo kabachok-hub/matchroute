@@ -7,8 +7,11 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/netip"
+	"os"
 	"testing"
 	"time"
+
+	"github.com/YUNGSLXRD/fnport/windows/internal/fakes"
 )
 
 // A blocked Epic DNS request must neither delay the first endpoint attempt nor
@@ -138,5 +141,38 @@ func TestWarpProbeRejectsBurstThenStall(t *testing.T) {
 	d, why := measureWarpDownload(ctx, srv.Client(), srv.URL+"/")
 	if why == "" || d.Bytes != 0 {
 		t.Fatal("accepted burst followed by stalled tunnel")
+	}
+}
+
+func TestQuicI1CandidatesPrefersConfiguredFake(t *testing.T) {
+	if err := fakes.Ensure(fakesDir()); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(fakesDir()) })
+
+	cands := quicI1Candidates("quic_initial_ozon_ru.bin")
+	if len(cands) < 2 {
+		t.Fatalf("expected >=2 fake I1 candidates, got %d", len(cands))
+	}
+	if cands[0].name != "quic_initial_ozon_ru.bin" {
+		t.Fatalf("preferred fake not first: got %q", cands[0].name)
+	}
+	if cands[1].name != fakes.Default() {
+		t.Fatalf("default fake not second fallback: got %q", cands[1].name)
+	}
+}
+
+func TestSettingsValidatesWarpMTU(t *testing.T) {
+	s := defaultSettings()
+	s.Fake = ""
+	s.Warp.MTU = 1200
+	if _, err := s.config(); err != nil {
+		t.Fatalf("valid WARP MTU rejected: %v", err)
+	}
+	for _, bad := range []int{400, 1500} {
+		s.Warp.MTU = bad
+		if _, err := s.config(); err == nil {
+			t.Fatalf("invalid WARP MTU %d accepted", bad)
+		}
 	}
 }

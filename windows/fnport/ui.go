@@ -1411,7 +1411,7 @@ func (v *view) settingsTab(gtx C) D {
 		v.quickSetupErr = false
 	}
 	if v.runCheck.Clicked(gtx) && !running && wait <= 0 && v.checkDone == nil && !v.profileCheck.busy() && !v.quickSetupRunning {
-		v.foreignTunnel = activeForeignTunnel()
+		v.foreignTunnel = activeNetworkConflict()
 		v.check.start(v.ctl.settings())
 		v.reportMsg, v.checkMsg = "", ""
 	}
@@ -1567,7 +1567,7 @@ func checkNextStep(r *checkResult, st state) (string, string) {
 func (v *view) startQuickSetup() {
 	v.quickSetupRunning = true
 	v.quickSetupErr = false
-	v.foreignTunnel = activeForeignTunnel()
+	v.foreignTunnel = activeNetworkConflict()
 	v.reportMsg, v.checkMsg = "", ""
 	targets := v.profileCheck.targets()
 	if targets == (profileTargets{}) {
@@ -1593,7 +1593,11 @@ func (v *view) onQuickProfileDone(result profileCheckResult) {
 		}()
 		return
 	}
-	v.quickSetupMsg = "Шаг 1/2: подходящий ВПН не найден. Шаг 2/2: проверяю провайдера для прямой игры…"
+	if strings.Contains(result.message, "VLESS") {
+		v.quickSetupMsg = "Шаг 1/2: WARP заблокирован провайдером (добавьте VLESS/AmneziaWG в «Подключениях»). Шаг 2/2: проверяю провайдера для игры…"
+	} else {
+		v.quickSetupMsg = "Шаг 1/2: подходящий ВПН не найден. Шаг 2/2: проверяю провайдера для прямой игры…"
+	}
 	v.check.start(v.ctl.settings())
 }
 
@@ -1622,7 +1626,7 @@ func (v *view) quickSetupCard(gtx C, checkBusy bool, wait time.Duration) D {
 		}))
 		if v.foreignTunnel != "" {
 			kids = append(kids, vspace(8), layout.Rigid(v.label(12, colYellow,
-				fmt.Sprintf("Обнаружен активный сторонний ВПН («%s»): выключите его перед проверкой провайдера.", v.foreignTunnel)).Layout))
+				fmt.Sprintf("Обнаружен конфликт (%s): выключите его перед проверкой и запуском.", v.foreignTunnel)).Layout))
 		}
 		if v.quickSetupMsg != "" {
 			c := colMuted
@@ -1750,7 +1754,7 @@ func (v *view) checkCard(gtx C, running bool, lines []string, res *checkResult, 
 		}))
 		if v.foreignTunnel != "" {
 			kids = append(kids, vspace(8), layout.Rigid(v.label(12, colYellow,
-				fmt.Sprintf("Обнаружен сторонний ВПН («%s»): для точной проверки выключите его.", v.foreignTunnel)).Layout))
+				fmt.Sprintf("Обнаружен конфликт (%s): для точной проверки выключите его.", v.foreignTunnel)).Layout))
 		}
 		if res != nil && !running {
 			st, _ := v.ctl.state()

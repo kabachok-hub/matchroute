@@ -206,6 +206,9 @@ func (s settings) config() (*config, error) {
 	if s.Connection.Enabled && s.Connection.Protocol == "amneziawg" && s.Warp.Enabled {
 		return nil, fmt.Errorf("для AmneziaWG отключите одновременный режим WARP")
 	}
+	if s.Warp.MTU != 0 && (s.Warp.MTU < 576 || s.Warp.MTU > 1420) {
+		return nil, fmt.Errorf("MTU WARP: от 576 до 1420")
+	}
 	if err := s.Connection.validate(); err != nil {
 		return nil, err
 	}

@@ -17,9 +17,11 @@ type portablePreset struct {
 	Routes        []string `json:"routes,omitempty"`
 	GamePorts     []string `json:"game_ports,omitempty"`
 	PairFrom      string   `json:"pair_from,omitempty"`
-	PairOffset    int      `json:"pair_offset,omitempty"`
-	YouTube       bool     `json:"youtube,omitempty"`
-	Epic          bool     `json:"epic"`
+	PairOffset     int      `json:"pair_offset,omitempty"`
+	YouTube        bool     `json:"youtube,omitempty"`
+	BlockQUIC      bool     `json:"block_quic,omitempty"`
+	DirectSplitTLS bool     `json:"direct_split_tls,omitempty"`
+	Epic           bool     `json:"epic"`
 	EpicAlways    bool     `json:"epic_always,omitempty"`
 	Discord       bool     `json:"discord"`
 	AllIPv4       bool     `json:"all_ipv4,omitempty"`
@@ -38,9 +40,11 @@ func buildPortablePreset(s settings) portablePreset {
 		Routes:        append([]string(nil), s.Routes...),
 		GamePorts:     append([]string(nil), s.GamePorts...),
 		PairFrom:      s.PairFrom,
-		PairOffset:    s.PairOffset,
-		YouTube:       s.Connection.YouTube,
-		Epic:          s.Connection.Epic,
+		PairOffset:     s.PairOffset,
+		YouTube:        s.Connection.YouTube,
+		BlockQUIC:      s.Connection.BlockQUIC,
+		DirectSplitTLS: s.Connection.DirectSplitTLS,
+		Epic:           s.Connection.Epic,
 		EpicAlways:    s.Connection.EpicAlways,
 		Discord:       s.Connection.Discord,
 		AllIPv4:       s.Connection.AllIPv4,
@@ -89,6 +93,8 @@ func applyPortablePreset(cur settings, raw []byte) (settings, error) {
 		next.PairOffset = p.PairOffset
 	}
 	next.Connection.YouTube = p.YouTube
+	next.Connection.BlockQUIC = p.BlockQUIC
+	next.Connection.DirectSplitTLS = p.DirectSplitTLS
 	next.Connection.Epic = p.Epic
 	next.Connection.EpicAlways = p.EpicAlways
 	next.Connection.Discord = p.Discord

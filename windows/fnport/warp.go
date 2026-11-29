@@ -48,16 +48,18 @@ type warpSettings struct {
 
 	// fnport's fake before the tunnel's first packet to an endpoint, at the fake's TTL: the TSPU
 	// freezes UDP to Cloudflare as to AWS, after the handshake and a few packets
-	fake        []byte
-	fakeTTL     int
-	exclusive   bool       // custom AWG headers require exclusive use of process-global library state
-	servicesOff bool       // tunnel for selected processes only; Epic rules disabled
-	ttlNow      func() int // the engine's TTL as it moves; nil = fakeTTL
-	ctx         context.Context
+	fake          []byte
+	fakeTTL       int
+	preferredFake string     // configured fake name (used first for I1 fallback)
+	exclusive     bool       // custom AWG headers require exclusive use of process-global library state
+	servicesOff   bool       // tunnel for selected processes only; Epic rules disabled
+	ttlNow        func() int // the engine's TTL as it moves; nil = fakeTTL
+	ctx           context.Context
 }
 
 // withFake: the fake and TTL of the settings for the tunnel's UDP
 func (w warpSettings) withFake(s settings) warpSettings {
+	w.preferredFake = s.Fake
 	if s.Fake == "" || s.Passthrough {
 		return w
 	}
@@ -533,12 +535,54 @@ const (
 // quicI1: AWG's signature packet as the fake fnport opens game flows with, a QUIC Initial to a
 // whitelisted name: before each handshake, so a DPI that blocks WireGuard may let the flow be
 func quicI1() string {
+	return quicI1For(fakes.Default())
+}
+
+func quicI1For(name string) string {
+	if name == "" {
+		return ""
+	}
 	for _, f := range fakes.List(fakesDir()) {
-		if f.Name == fakes.Default() {
+		if f.Name == name {
 			return "<b 0x" + hex.EncodeToString(f.Data) + ">"
 		}
 	}
 	return ""
+}
+
+type quicFakeCandidate struct {
+	name string
+	i1   string
+}
+
+func quicI1Candidates(preferred string) []quicFakeCandidate {
+	list := fakes.List(fakesDir())
+	if len(list) == 0 {
+		return nil
+	}
+	var out []quicFakeCandidate
+	seen := make(map[string]bool)
+	addName := func(want string) {
+		if want == "" || seen[want] {
+			return
+		}
+		for _, f := range list {
+			if f.Name == want {
+				seen[want] = true
+				out = append(out, quicFakeCandidate{name: f.Name, i1: "<b 0x" + hex.EncodeToString(f.Data) + ">"})
+				return
+			}
+		}
+	}
+	addName(preferred)
+	addName(fakes.Default())
+	for _, f := range list {
+		if len(out) >= 3 {
+			break
+		}
+		addName(f.Name)
+	}
+	return out
 }
 
 // startWarp: as it is first, then, if no endpoint answers, with the QUIC decoy before the handshake
@@ -547,11 +591,19 @@ func startWarp(ws warpSettings) (*warpTunnel, error) {
 	if err == nil || ws.I1 != "" || errors.Is(err, errWarpExitRegion) || ws.ctx != nil && ws.ctx.Err() != nil {
 		return w, err
 	}
-	if ws.I1 = quicI1(); ws.I1 == "" {
-		return nil, err
+	for _, cand := range quicI1Candidates(ws.preferredFake) {
+		if ws.ctx != nil && ws.ctx.Err() != nil {
+			break
+		}
+		tryWS := ws
+		tryWS.I1 = cand.i1
+		logf("WARP: ни один адрес не ответил, пробую с приманкой QUIC %s перед рукопожатием", fakes.Label(cand.name))
+		w, err = startWarpWith(tryWS)
+		if err == nil || errors.Is(err, errWarpExitRegion) || (ws.ctx != nil && ws.ctx.Err() != nil) {
+			return w, err
+		}
 	}
-	logf("WARP: ни один адрес не ответил, пробую с приманкой QUIC %s перед рукопожатием", fakes.Label(fakes.Default()))
-	return startWarpWith(ws)
+	return nil, err
 }
 
 // Preferred countries are compared by measured tunnel RTT after a full download.
