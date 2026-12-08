@@ -102,7 +102,12 @@ try {
     Invoke-Go vet ./...
     Invoke-Go test -count=1 ./fnport
     $app = Join-Path $bundle.FullName 'MatchRoute.exe'
-    Invoke-Go build -trimpath -ldflags "-s -w -H windowsgui -X main.version=$Version -X main.devTrace=off" -o $app ./fnport
+    $ldflags = "-s -w -H windowsgui -X main.version=$Version -X main.devTrace=off"
+    if ($env:WARP_RELAY_URL) { $ldflags += " -X github.com/YUNGSLXRD/fnport/windows/internal/vpn.warpRelayURL=$($env:WARP_RELAY_URL)" }
+    if ($env:WARP_RELAY_HOST) { $ldflags += " -X github.com/YUNGSLXRD/fnport/windows/internal/vpn.warpRelayHost=$($env:WARP_RELAY_HOST)" }
+    if ($env:WARP_RELAY_ADDR) { $ldflags += " -X github.com/YUNGSLXRD/fnport/windows/internal/vpn.warpRelayAddr=$($env:WARP_RELAY_ADDR)" }
+    if ($env:WARP_RELAY_KEY) { $ldflags += " -X github.com/YUNGSLXRD/fnport/windows/internal/vpn.warpRelayKey=$($env:WARP_RELAY_KEY)" }
+    Invoke-Go build -trimpath -ldflags $ldflags -o $app ./fnport
 
     Add-Type -AssemblyName System.Drawing
     $iconPath = Join-Path $cache.FullName 'matchroute.ico'

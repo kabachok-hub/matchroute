@@ -6,6 +6,7 @@ import (
 	"context"
 	"crypto/ecdh"
 	"crypto/rand"
+	"crypto/tls"
 	"encoding/base64"
 	"encoding/json"
 	"errors"
@@ -15,6 +16,7 @@ import (
 	"net/http"
 	"net/netip"
 	"strings"
+	"sync"
 	"time"
 
 	utls "github.com/refraction-networking/utls"
@@ -25,12 +27,23 @@ const (
 	warpAPIVersion = "v0a5641"
 )
 
-// WarpAPIAddrs are Cloudflare registration API addresses that answer from Russia
-// when domestic resolvers return unreachable anycast ranges.
+// WarpAPIAddrs are Cloudflare registration API addresses across distinct prefixes
+// that answer for api.cloudflareclient.com when domestic resolvers return unreachable ranges.
 var WarpAPIAddrs = []netip.Addr{
 	netip.MustParseAddr("104.16.24.84"),
 	netip.MustParseAddr("104.16.192.82"),
+	netip.MustParseAddr("162.159.138.105"),
+	netip.MustParseAddr("172.64.155.141"),
+	netip.MustParseAddr("104.18.32.115"),
 }
+
+// Optional build-time injected relay settings (via -ldflags; empty in public source).
+var (
+	warpRelayURL  string
+	warpRelayHost string
+	warpRelayAddr string
+	warpRelayKey  string
+)
 
 type warpRegResponse struct {
 	ID     string `json:"id"`
@@ -174,7 +187,13 @@ func RegisterWARP(
 	})
 	reply, err := call("POST", "/reg", "", body)
 	if err != nil {
-		return AWGConfig{}, err
+		// Last resort: if direct WAN interface attempts all failed (e.g. strict ISP DPI),
+		// try the default OS network/proxy stack in case a system VPN or proxy is active.
+		var fbErr error
+		reply, fbErr = fallbackPostReg(ctx, body)
+		if fbErr != nil {
+			return AWGConfig{}, err
+		}
 	}
 	var reg warpRegResponse
 	if err := json.Unmarshal(reply, &reg); err != nil {
@@ -204,53 +223,185 @@ func RegisterWARP(
 	return cfg, nil
 }
 
+func fallbackPostReg(parent context.Context, body []byte) ([]byte, error) {
+	if b, err := postRegURL(parent, "https://"+warpAPIHost+"/"+warpAPIVersion+"/reg", "", "", "", body); err == nil {
+		return b, nil
+	} else if warpRelayURL == "" {
+		return nil, err
+	}
+	return postRegURL(parent, warpRelayURL, warpRelayHost, warpRelayAddr, warpRelayKey, body)
+}
+
+func postRegURL(parent context.Context, targetURL, tlsHost, dialAddr, relayKey string, body []byte) ([]byte, error) {
+	ctx, cancel := context.WithTimeout(parent, 6*time.Second)
+	defer cancel()
+	dialer := &net.Dialer{Timeout: 4 * time.Second}
+	tr := &http.Transport{
+		Proxy: http.ProxyFromEnvironment,
+		DialContext: func(dctx context.Context, network, addr string) (net.Conn, error) {
+			if dialAddr != "" {
+				return dialer.DialContext(dctx, network, dialAddr)
+			}
+			return dialer.DialContext(dctx, network, addr)
+		},
+	}
+	if tlsHost != "" {
+		tr.TLSClientConfig = &tls.Config{ServerName: tlsHost}
+	}
+	defer tr.CloseIdleConnections()
+	cl := &http.Client{Transport: tr, Timeout: 6 * time.Second}
+	req, err := http.NewRequestWithContext(ctx, "POST", targetURL, bytes.NewReader(body))
+	if err != nil {
+		return nil, err
+	}
+	req.Header.Set("User-Agent", "1.1.1.1/6.38.9-5641 (Android 16.0.0)")
+	req.Header.Set("CF-Client-Version", "a-6.38.9-5641")
+	req.Header.Set("Content-Type", "application/json; charset=UTF-8")
+	if relayKey != "" {
+		req.Header.Set("X-MR-Key", relayKey)
+	}
+	resp, err := cl.Do(req)
+	if err != nil {
+		return nil, err
+	}
+	defer resp.Body.Close()
+	b, err := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
+	if err != nil {
+		return nil, err
+	}
+	if resp.StatusCode/100 != 2 {
+		return nil, fmt.Errorf("Cloudflare ответил %s", resp.Status)
+	}
+	return b, nil
+}
+
+func dedupAddrs(in []netip.Addr) []netip.Addr {
+	seen := make(map[netip.Addr]bool, len(in))
+	out := make([]netip.Addr, 0, len(in))
+	for _, ip := range in {
+		ip = ip.Unmap()
+		if !ip.Is4() || seen[ip] {
+			continue
+		}
+		seen[ip] = true
+		out = append(out, ip)
+	}
+	return out
+}
+
+func dialWARPTLS(
+	ctx context.Context,
+	dialTCP func(context.Context, netip.AddrPort) (net.Conn, error),
+	ip netip.Addr,
+	records bool,
+) (*utls.UConn, bool, error) {
+	raw, err := dialTCP(ctx, netip.AddrPortFrom(ip, 443))
+	if err != nil {
+		return nil, false, fmt.Errorf("не соединяется с Cloudflare: %w", err)
+	}
+	_ = raw.SetDeadline(time.Now().Add(5 * time.Second))
+	sc := &splitConn{Conn: raw, mark: []byte(warpAPIHost), records: records}
+	tc := utls.UClient(sc, &utls.Config{ServerName: warpAPIHost, NextProtos: []string{"http/1.1"}}, utls.HelloCustom)
+	err = tc.ApplyPreset(warpHello())
+	if err == nil {
+		err = tc.HandshakeContext(ctx)
+	}
+	if err == nil {
+		_ = raw.SetDeadline(time.Now().Add(20 * time.Second))
+		return tc, false, nil
+	}
+	_ = raw.Close()
+	return nil, true, err
+}
+
 func connectWARPAPI(
 	ctx context.Context,
 	dialTCP func(context.Context, netip.AddrPort) (net.Conn, error),
 	ips []netip.Addr,
 ) (*utls.UConn, error) {
-	var lastErr error
-	var handshakeFailed bool
-	for _, records := range []bool{false, true} {
-		tried := make(map[netip.Addr]bool)
-		for _, ip := range ips {
-			if ctx.Err() != nil {
-				return nil, ctx.Err()
-			}
-			if tried[ip] {
-				continue
-			}
-			tried[ip] = true
-			attemptCtx, cancel := context.WithTimeout(ctx, 6*time.Second)
-			raw, err := dialTCP(attemptCtx, netip.AddrPortFrom(ip, 443))
-			if err != nil {
-				cancel()
-				lastErr = fmt.Errorf("не соединяется с Cloudflare: %w", err)
-				continue
-			}
-			_ = raw.SetDeadline(time.Now().Add(6 * time.Second))
-			sc := &splitConn{Conn: raw, mark: []byte(warpAPIHost), records: records}
-			tc := utls.UClient(sc, &utls.Config{ServerName: warpAPIHost, NextProtos: []string{"http/1.1"}}, utls.HelloCustom)
-			err = tc.ApplyPreset(warpHello())
-			if err == nil {
-				err = tc.HandshakeContext(attemptCtx)
-			}
-			cancel()
-			if err == nil {
-				_ = raw.SetDeadline(time.Now().Add(20 * time.Second))
-				return tc, nil
-			}
-			_ = raw.Close()
-			handshakeFailed = true
-			lastErr = err
+	unique := dedupAddrs(ips)
+	if len(unique) == 0 {
+		return nil, errors.New("не найден адрес " + warpAPIHost)
+	}
+
+	type attempt struct {
+		ip      netip.Addr
+		records bool
+	}
+	var attempts []attempt
+	// Prefer TLS-record + SNI split first, then plain TCP SNI split across all IPs.
+	for _, records := range []bool{true, false} {
+		for _, ip := range unique {
+			attempts = append(attempts, attempt{ip: ip, records: records})
 		}
 	}
+
+	var lastErr error
+	var handshakeFailed bool
+	const batchSize = 5
+	for i := 0; i < len(attempts); i += batchSize {
+		if ctx.Err() != nil {
+			break
+		}
+		end := i + batchSize
+		if end > len(attempts) {
+			end = len(attempts)
+		}
+		batch := attempts[i:end]
+
+		waveCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+		type res struct {
+			conn      *utls.UConn
+			handshake bool
+			err       error
+		}
+		ch := make(chan res, len(batch))
+		var wg sync.WaitGroup
+		for _, a := range batch {
+			wg.Add(1)
+			go func(att attempt) {
+				defer wg.Done()
+				c, hs, err := dialWARPTLS(waveCtx, dialTCP, att.ip, att.records)
+				if err != nil {
+					ch <- res{handshake: hs, err: err}
+					return
+				}
+				ch <- res{conn: c}
+			}(a)
+		}
+
+		var winner *utls.UConn
+		for range batch {
+			r := <-ch
+			if r.conn != nil && winner == nil {
+				winner = r.conn
+				cancel()
+			} else if r.conn != nil {
+				_ = r.conn.Close()
+			} else if r.err != nil {
+				if r.handshake {
+					handshakeFailed = true
+				}
+				lastErr = r.err
+			}
+		}
+		cancel()
+		wg.Wait()
+		if winner != nil {
+			return winner, nil
+		}
+	}
+
 	if handshakeFailed {
 		return nil, fmt.Errorf("HTTPS к Cloudflare не прошёл (%v): похоже, провайдер блокирует регистрацию WARP. "+
 			"Получите ключ в другой сети (дома, с телефона) или импортируйте готовый файл .conf", lastErr)
 	}
 	if lastErr == nil {
-		lastErr = errors.New("не найден адрес " + warpAPIHost)
+		if ctx.Err() != nil {
+			lastErr = ctx.Err()
+		} else {
+			lastErr = errors.New("не найден адрес " + warpAPIHost)
+		}
 	}
-	return nil, lastErr
+	return nil, fmt.Errorf("не удалось подключиться к Cloudflare (%w): похоже, провайдер блокирует регистрацию WARP — импортируйте готовый .conf", lastErr)
 }

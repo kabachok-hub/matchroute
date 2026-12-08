@@ -27,6 +27,10 @@ jobs:
         shell: pwsh
         env:
           MATCHROUTE_VERSION_INPUT: ${{ inputs.version }}
+          WARP_RELAY_URL: ${{ secrets.WARP_RELAY_URL }}
+          WARP_RELAY_HOST: ${{ secrets.WARP_RELAY_HOST }}
+          WARP_RELAY_ADDR: ${{ secrets.WARP_RELAY_ADDR }}
+          WARP_RELAY_KEY: ${{ secrets.WARP_RELAY_KEY }}
         run: |
           $version = if ($env:GITHUB_REF_TYPE -eq 'tag') {
               $env:GITHUB_REF_NAME -replace '^matchroute-', ''
