@@ -6,7 +6,7 @@ import (
 	"net/netip"
 	"os"
 	"path/filepath"
-	"reflect"
+	"slices"
 	"sort"
 	"sync"
 	"sync/atomic"
@@ -92,22 +92,23 @@ const (
 )
 
 type controller struct {
-	applyMu sync.Mutex           // serializes settings changes and engine lifecycle
-	persist func(settings) error // nil uses settings.save; testable persistence boundary
-	mu      sync.Mutex
-	set     settings
-	cfg     *config // what the engine runs with while on
-	st      state
-	err     string
-	iface   wnet.IfaceInfo
-	dev     wnet.Dev
-	tcp     *tcpRelay
-	eng     *engine
-	extExit *vpn.ExitReport
-	stats   statSnapshot // of the engines that ran before, added up
-	history []flowInfo   // game flows that ended, newest last
-	since   time.Time
-	ticker  chan struct{}
+	fortniteRoutes fortniteRoutes
+	applyMu        sync.Mutex           // serializes settings changes and engine lifecycle
+	persist        func(settings) error // nil uses settings.save; testable persistence boundary
+	mu             sync.Mutex
+	set            settings
+	cfg            *config // what the engine runs with while on
+	st             state
+	err            string
+	iface          wnet.IfaceInfo
+	dev            wnet.Dev
+	tcp            *tcpRelay
+	eng            *engine
+	extExit        *vpn.ExitReport
+	stats          statSnapshot // of the engines that ran before, added up
+	history        []flowInfo   // game flows that ended, newest last
+	since          time.Time
+	ticker         chan struct{}
 }
 
 const historyKeep = 60
@@ -152,13 +153,15 @@ func physical(name string) (wnet.IfaceInfo, error) {
 }
 
 // usePhysical points this program's own sockets (pings, checks) at the chosen adapter
-func usePhysical(name string) {
-	if info, err := physical(name); err == nil {
+func usePhysical(name string) (wnet.IfaceInfo, error) {
+	info, err := physical(name)
+	if err == nil {
 		wnet.PhysIndex, wnet.PhysAddr = info.Index, info.Addr
 	}
+	return info, err
 }
 
-// apply checks and saves new settings; if fnport is on, it restarts with them
+// apply validates and persists settings before publishing any changes.
 func (c *controller) apply(s settings) error {
 	c.applyMu.Lock()
 	defer c.applyMu.Unlock()
@@ -193,22 +196,24 @@ func (c *controller) applyLocked(s settings) error {
 		c.mu.Unlock()
 		return errorf("не сохранить matchroute.json: %v", err)
 	}
-	old, st := c.set, c.st
+	old, st, tcp := c.set, c.st, c.tcp
 	c.set = s
 	c.mu.Unlock()
 
 	logf("настройки сохранены")
-	// the theme alone does not need fnport restarted
-	same := s
-	same.Theme = old.Theme
-	if st == stateOn && !reflect.DeepEqual(same, old) {
+	if st != stateOn {
+		usePhysical(s.Adapter)
+	} else if sameRunningConfig(old, s) {
+		if tcp != nil && tcp.dns != nil && (!slices.Equal(s.Connection.Domains, old.Connection.Domains) || s.Connection.RetryWindowsDNS != old.Connection.RetryWindowsDNS) {
+			tcp.dns.replaceDomains(tcp.ctx, s.Connection.Domains, s.Connection.RetryWindowsDNS)
+			logf("Подключения: правила DNS обновлены без перезапуска, правила действуют для новых соединений")
+		}
+	} else {
 		c.stopLocked()
 		c.startLocked()
 		if st, why := c.state(); st != stateOn {
 			return errorf("настройки сохранены, но включение не удалось: %s", why)
 		}
-	} else if st == stateOff && s.Adapter != old.Adapter {
-		usePhysical(s.Adapter)
 	}
 	changes.Add(1)
 	return nil
@@ -288,10 +293,6 @@ func (c *controller) startLocked() {
 	if info.Tunnel {
 		logf("ВНИМАНИЕ: похоже, это ВПН. Игра пойдёт через него, а не напрямую: выключите ВПН/WARP.")
 	}
-	if set.Connection.Enabled && set.Connection.Protocol == "warp" && !set.Warp.ready() {
-		fail(errorf("для выбранного подключения сначала получите ключ WARP"))
-		return
-	}
 
 	life, cancelConnection := context.WithCancel(context.Background())
 	var helper *connectionTransport
@@ -351,6 +352,7 @@ func (c *controller) startLocked() {
 		return
 	}
 	tcp.captureAll = cfg.captureAll
+	tcp.fortniteRoutes = &c.fortniteRoutes
 	e := newEngine(cfg, dev, clientIP, tcp)
 
 	if set.Connection.Enabled && set.Connection.Protocol == "amneziawg" {
@@ -363,7 +365,8 @@ func (c *controller) startLocked() {
 		}
 	}
 
-	router := &connectionRouter{settings: set.Connection, tcp: tcp, transport: helper, native: native, cancel: cancelConnection}
+	router := &connectionRouter{settings: set.Connection, tcp: tcp, native: native, cancel: cancelConnection}
+	router.transport.Store(helper)
 	alwaysEpic := set.Connection.EpicAlways || (set.Connection.Epic && !set.Connection.EpicAlways && networkFreezes())
 	router.always.Store(alwaysEpic)
 	tcp.always.Store(alwaysEpic)
@@ -399,6 +402,13 @@ func (c *controller) startLocked() {
 	if set.Trace.Enabled && !cfg.captureAll {
 		logf("Сетевой след: запись без глобального перехвата маршрутов")
 	}
+	if helper != nil {
+		router.startWatch(life, func(ctx context.Context) (*connectionTransport, error) {
+			return startConnection(ctx, router.settings, info.Alias)
+		})
+	} else if native != nil {
+		router.startWatch(life, nil)
+	}
 	e.gone = c.addHistory
 
 	if set.Connection.Enabled && set.Connection.Protocol == "warp" && set.Warp.ready() {
@@ -407,13 +417,12 @@ func (c *controller) startLocked() {
 		ws.servicesOff = !set.Connection.Epic
 		ws.ttlNow = e.prober.fakeTTL
 		tcp.warpWait.Store(true)
-		go runWarp(ws, dev, routed, tcp)
+		go runWarp(ws, tcp)
 	} else if set.Connection.Enabled {
 		go func() {
 			if tcp.dns != nil {
 				tcp.dns.refreshServiceRoutes(tcp.ctx, true)
 			}
-			router.probeExit(tcp.ctx)
 			tk := time.NewTicker(2 * time.Minute)
 			defer tk.Stop()
 			label := vpn.ProtocolLabel(set.Connection.Protocol)

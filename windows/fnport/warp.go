@@ -73,7 +73,7 @@ func (w warpSettings) withFake(s settings) warpSettings {
 	if s.Fake == "" || s.Passthrough {
 		return w
 	}
-	for _, f := range fakes.List(fakesDir()) {
+	for _, f := range availableFakes(fakesDir(), s.Fake) {
 		if f.Name == s.Fake {
 			w.fake, w.fakeTTL = f.Data, s.FakeTTL
 		}
@@ -402,21 +402,27 @@ func (w *warpTunnel) setEndpoint(ep string) bool {
 // point and its code; nil when none does. The TSPU freezes the tunnel's UDP like a game flow,
 // by source port: up to two ports are tried, as fnport does for the game (home, October 2026:
 // the handshake and a few kilobytes passed, then the tunnel stood still)
-func probeEndpoint(ctx context.Context, ws warpSettings, ep string) (*warpTunnel, time.Duration, string) {
+func probeEndpoint(ctx context.Context, ws warpSettings, ep string) (*warpTunnel, time.Duration, string, error) {
 	// without the fake the tunnel froze every time (home, October 2026): no try without it
 	var whys []string
 	observedColo := ""
 	for try := 0; try < 2; try++ {
 		if ctx.Err() != nil {
-			return nil, 0, observedColo
+			return nil, 0, observedColo, nil
 		}
 		w, err := newWarpDev(ws)
 		if err != nil {
-			return nil, 0, ""
+			// Device creation precedes endpoint selection. Retrying every
+			// address cannot repair a local bind or configuration failure.
+			var socket *udpSocketError
+			if errors.As(err, &socket) {
+				return nil, 0, observedColo, socket
+			}
+			return nil, 0, observedColo, errWarpDevice
 		}
 		if !w.setEndpoint(ep) || !w.worksContext(ctx) {
 			w.close()
-			return nil, 0, "" // no handshake: the address, not the port
+			return nil, 0, observedColo, nil
 		}
 		var best time.Duration
 		for i := 0; i < 3; i++ {
@@ -441,11 +447,11 @@ func probeEndpoint(ctx context.Context, ws warpSettings, ep string) (*warpTunnel
 				if warpExitTierWithOptions(colo, ws.AllowNL) < 0 {
 					logf("WARP: %s ведёт в %s, страна не входит в разрешённый список", ep, colo)
 					w.close()
-					return nil, 0, colo
+					return nil, 0, colo, nil
 				}
 				if why = w.bulk(ctx); why == "" && ctx.Err() == nil {
 					w.endpoint.Store(ep)
-					return w, best, colo
+					return w, best, colo, nil
 				}
 			}
 		}
@@ -453,7 +459,7 @@ func probeEndpoint(ctx context.Context, ws warpSettings, ep string) (*warpTunnel
 		w.close()
 	}
 	logf("WARP: %s не подошёл (%s)", ep, strings.Join(whys, "; "))
-	return nil, 0, observedColo
+	return nil, 0, observedColo, nil
 }
 
 // bulk: the first 1 MiB of a large file through the tunnel within 8 s, a flow well past the 25
@@ -553,7 +559,7 @@ func quicI1For(name string) string {
 	if name == "" {
 		return ""
 	}
-	for _, f := range fakes.List(fakesDir()) {
+	for _, f := range availableFakes(fakesDir(), name) {
 		if f.Name == name {
 			return "<b 0x" + hex.EncodeToString(f.Data) + ">"
 		}
@@ -599,7 +605,7 @@ func quicI1Candidates(preferred string) []quicFakeCandidate {
 // startWarp: as it is first, then, if no endpoint answers, with the QUIC decoy before the handshake
 func startWarp(ws warpSettings) (*warpTunnel, error) {
 	w, err := startWarpWith(ws)
-	if err == nil || ws.I1 != "" || errors.Is(err, errWarpExitRegion) || ws.ctx != nil && ws.ctx.Err() != nil {
+	if (err != errWarpNoExit && err != errWarpDownload) || ws.I1 != "" || ws.ctx != nil && ws.ctx.Err() != nil {
 		return w, err
 	}
 	for _, cand := range quicI1Candidates(ws.preferredFake) {
@@ -619,7 +625,12 @@ func startWarp(ws warpSettings) (*warpTunnel, error) {
 
 // Preferred countries are compared by measured tunnel RTT after a full download.
 // Germany is a fallback; other/unknown countries are never silently accepted.
-var errWarpExitRegion = errors.New("не найден доступный выход WARP в Латвии, Польше, Эстонии, Финляндии, Швеции или Германии")
+var (
+	errWarpDevice     = errors.New("не удалось создать локальный туннель WARP, проверьте настройки подключения")
+	errWarpNoExit     = errors.New("не удалось установить туннель или определить выход WARP")
+	errWarpDownload   = errors.New("ни один адрес WARP не пропустил контрольную загрузку 1 МБ")
+	errWarpExitRegion = errors.New("не найден доступный выход WARP в Латвии, Польше, Эстонии, Финляндии, Швеции или Германии")
+)
 
 func warpExitTier(colo string) int {
 	return warpExitTierWithOptions(colo, false)
@@ -681,18 +692,18 @@ func startWarpWith(ws warpSettings) (*warpTunnel, error) {
 	}
 	ws = ws.effective()
 	return selectWarpExitWithOptions(ctx, warpEndpoints(ws.Endpoint), warpCompareWindow, ws.AllowNL,
-		func(ctx context.Context, ep string) (*warpTunnel, time.Duration, string) {
+		func(ctx context.Context, ep string) (*warpTunnel, time.Duration, string, error) {
 			return probeEndpoint(ctx, ws, ep)
 		})
 }
 
 func selectWarpExit(ctx context.Context, endpoints []string, window time.Duration,
-	probe func(context.Context, string) (*warpTunnel, time.Duration, string)) (*warpTunnel, error) {
+	probe func(context.Context, string) (*warpTunnel, time.Duration, string, error)) (*warpTunnel, error) {
 	return selectWarpExitWithOptions(ctx, endpoints, window, false, probe)
 }
 
 func selectWarpExitWithOptions(ctx context.Context, endpoints []string, window time.Duration, allowNL bool,
-	probe func(context.Context, string) (*warpTunnel, time.Duration, string)) (*warpTunnel, error) {
+	probe func(context.Context, string) (*warpTunnel, time.Duration, string, error)) (*warpTunnel, error) {
 	probeCtx := ctx
 	var best *warpTunnel
 	var bestRTT time.Duration
@@ -704,12 +715,18 @@ func selectWarpExitWithOptions(ctx context.Context, endpoints []string, window t
 		if probeCtx.Err() != nil || preferred >= 4 || i >= 16 {
 			break
 		}
-		w, rtt, colo := probe(probeCtx, ep)
+		w, rtt, colo, setupErr := probe(probeCtx, ep)
 		if probeCtx.Err() != nil {
 			if w != nil {
 				w.close()
 			}
 			break
+		}
+		if setupErr != nil {
+			if best != nil {
+				break // A verified exit is still usable.
+			}
+			return nil, setupErr
 		}
 		if w == nil {
 			if colo != "" {
@@ -757,7 +774,10 @@ func selectWarpExitWithOptions(ctx context.Context, endpoints []string, window t
 			}
 			return nil, errWarpExitRegion
 		}
-		return nil, errors.New("ни один адрес WARP не пропустил контрольную загрузку 1 МБ")
+		if eligibleSeen {
+			return nil, errWarpDownload
+		}
+		return nil, errWarpNoExit
 	}
 	switch warpExitTierWithOptions(bestColo, allowNL) {
 	case 1:
@@ -983,7 +1003,7 @@ func (b *physBind) Open(port uint16) ([]conn.ReceiveFunc, uint16, error) {
 	}
 	c, err := wnet.ListenUDP(int(port), true)
 	if err != nil {
-		return nil, 0, err
+		return nil, 0, socketFailure(err)
 	}
 	b.c = c
 	recv := func(packets [][]byte, sizes []int, eps []conn.Endpoint) (int, error) {
@@ -1085,11 +1105,11 @@ func startRouteRefresh(parent context.Context, refresh func(context.Context)) fu
 	}
 }
 
-func runWarp(ws warpSettings, dev wnet.Dev, routed []netip.Prefix, t *tcpRelay) {
-	runWarpSession(ws, dev, routed, t, lookupAllContext, startWarp)
+func runWarp(ws warpSettings, t *tcpRelay) {
+	runWarpSession(ws, t, lookupAllContext, startWarp)
 }
 
-func runWarpSession(ws warpSettings, dev wnet.Dev, routed []netip.Prefix, t *tcpRelay,
+func runWarpSession(ws warpSettings, t *tcpRelay,
 	lookup func(context.Context, string) []netip.Addr, connect func(warpSettings) (*warpTunnel, error)) {
 	ws.ctx = t.ctx
 	names := ws.domains()
@@ -1105,7 +1125,6 @@ func runWarpSession(ws warpSettings, dev wnet.Dev, routed []netip.Prefix, t *tcp
 	// listed names wait for the tunnel instead of going directly, where they would freeze
 	t.warpWait.Store(true)
 	defer t.warpWait.Store(false)
-	adder, _ := dev.(interface{ AddRoute(netip.Prefix) error })
 	known := map[netip.Addr]bool{}
 	refresh := func(ctx context.Context) {
 		next := map[netip.Addr]bool{}
@@ -1125,11 +1144,16 @@ func runWarpSession(ws warpSettings, dev wnet.Dev, routed []netip.Prefix, t *tcp
 				if next[a] {
 					continue
 				}
-				next[a] = true
-				if adder != nil && !inPrefixes(a, routed) {
-					adder.AddRoute(netip.PrefixFrom(a, 32))
-					added++
+				if t.dns != nil {
+					installed, ready := t.dns.ensureRoute(a)
+					if !ready {
+						continue // allow another attempt on refresh
+					}
+					if installed {
+						added++
+					}
 				}
+				next[a] = true
 			}
 		}
 		if len(known) > 0 && added > 0 {
@@ -1151,29 +1175,8 @@ func runWarpSession(ws warpSettings, dev wnet.Dev, routed []netip.Prefix, t *tcp
 		stop := startRouteRefresh(t.ctx, refresh)
 		defer stop()
 	}
-	w, err := connect(ws)
-	if t.ctx.Err() != nil {
-		if w != nil {
-			w.close()
-		}
-		return
-	}
-	if err != nil {
-		t.warpWait.Store(false)
-		t.state.Store("не подключился: " + err.Error())
-		changes.Add(1)
-		if ws.servicesOff {
-			logf("WARP не подключился: %v. Подключение выбранных сервисов и приложений недоступно.", err)
-		} else {
-			logf("WARP не подключился: %v. Сервисы Epic идут напрямую.", err)
-		}
-		return
-	}
-	t.warp.Store(w)
-	if t.ctx.Err() != nil { // fnport went off meanwhile
-		if w := t.warp.Swap(nil); w != nil {
-			w.close()
-		}
+	w := t.connectWarp(ws, connect)
+	if w == nil {
 		return
 	}
 	if t.dns != nil {
@@ -1185,8 +1188,10 @@ func runWarpSession(ws warpSettings, dev wnet.Dev, routed []netip.Prefix, t *tcp
 	changes.Add(1)
 	if ws.servicesOff {
 		logf("WARP подключён через %s: для выбранных сервисов и приложений", w.where())
+	} else if t.always.Load() {
+		logf("WARP подключён через %s. Сервисы Epic сначала через WARP, игра напрямую", w.where())
 	} else {
-		logf("WARP подключён через %s: сервисы Epic идут через него, игра — напрямую", w.where())
+		logf("WARP подключён через %s. Сервисы Epic сначала напрямую, WARP при сбое. Игра напрямую", w.where())
 	}
 	rememberEndpoint(w)
 	if ex, _ := w.exitInfo.Load().(string); ex != "" {
@@ -1225,7 +1230,7 @@ func runWarpSession(ws warpSettings, dev wnet.Dev, routed []netip.Prefix, t *tcp
 				continue
 			}
 			logf("WARP: туннель через %s не отвечает, поднимаю новый", w.where())
-			w = t.rebuildWarp(ws, w)
+			w = t.rebuildWarp(ws, w, connect)
 			if w == nil {
 				return
 			}
@@ -1240,7 +1245,7 @@ func runWarpSession(ws warpSettings, dev wnet.Dev, routed []netip.Prefix, t *tcp
 				continue
 			}
 			logf("WARP: соединение через %s встало, туннель не отвечает — поднимаю новый с другого порта", w.where())
-			w = t.rebuildWarp(ws, w)
+			w = t.rebuildWarp(ws, w, connect)
 			if w == nil {
 				return
 			}
@@ -1308,7 +1313,7 @@ func rememberNetworkFreezes() {
 
 // rebuildWarp: a new tunnel (new ports, maybe another point) in place of old; Epic goes directly
 // meanwhile. nil when fnport went off
-func (t *tcpRelay) rebuildWarp(ws warpSettings, old *warpTunnel) *warpTunnel {
+func (t *tcpRelay) rebuildWarp(ws warpSettings, old *warpTunnel, connect func(warpSettings) (*warpTunnel, error)) *warpTunnel {
 	t.warp.Store(nil)
 	if t.dns != nil {
 		t.dns.closeIdle()
@@ -1316,33 +1321,69 @@ func (t *tcpRelay) rebuildWarp(ws warpSettings, old *warpTunnel) *warpTunnel {
 	t.state.Store("переподключается…")
 	changes.Add(1)
 	old.close()
-	for t.ctx.Err() == nil {
+	w := t.connectWarp(ws, connect)
+	if w != nil {
+		logf("WARP снова подключён, через %s", w.where())
+		rememberEndpoint(w)
+	}
+	return w
+}
+
+// Initial startup and rebuilding use the same policy. Socket failures happen
+// before any network probe. Only those warrant a short retry interval.
+func warpRetryDelay(err error, failures int) time.Duration {
+	var socket *udpSocketError
+	if errors.As(err, &socket) {
+		delays := [...]time.Duration{5 * time.Second, 15 * time.Second, time.Minute, 5 * time.Minute}
+		return delays[min(failures, len(delays)-1)]
+	}
+	if err == errWarpNoExit || err == errWarpDownload || err == errWarpExitRegion {
+		return 5 * time.Minute
+	}
+	return 0
+}
+
+func (t *tcpRelay) connectWarp(ws warpSettings, connect func(warpSettings) (*warpTunnel, error)) *warpTunnel {
+	for failures := 0; t.ctx.Err() == nil; failures++ {
 		t.warpWait.Store(true)
-		t.state.Store("ищет новый выход…")
+		t.state.Store("ищет выход…")
 		changes.Add(1)
-		if w, err := startWarp(ws); err == nil {
+		w, err := connect(ws)
+		if err == nil {
+			t.warp.Store(w)
+			// close can race publication after connect has returned.
 			if t.ctx.Err() != nil {
-				w.close()
+				if t.warp.CompareAndSwap(w, nil) {
+					w.close()
+				}
 				return nil
 			}
-			t.warp.Store(w)
-			logf("WARP снова подключён, через %s", w.where())
-			rememberEndpoint(w)
 			changes.Add(1)
 			return w
 		}
-		// nothing waits for a tunnel that is not coming soon
 		t.warpWait.Store(false)
-		t.state.Store("не подключился, повтор через 5 минут")
+		if t.ctx.Err() != nil {
+			return nil
+		}
+		delay := warpRetryDelay(err, failures)
+		status := "не подключился: " + err.Error()
+		if delay > 0 {
+			status += fmt.Sprintf(". Повтор через %d с", int(delay/time.Second))
+		}
+		t.state.Store(status)
 		changes.Add(1)
 		if ws.servicesOff {
-			logf("WARP не подключился: повторю поиск через 5 минут")
+			logf("WARP %s. Подключение выбранных сервисов и приложений недоступно.", status)
 		} else {
-			logf("WARP не подключился: сервисы Epic идут напрямую, попробую снова через 5 минут")
+			logf("WARP %s. Сервисы Epic идут напрямую.", status)
+		}
+		if delay == 0 {
+			return nil
 		}
 		select {
 		case <-t.ctx.Done():
-		case <-time.After(5 * time.Minute):
+			return nil
+		case <-time.After(delay):
 		}
 	}
 	return nil

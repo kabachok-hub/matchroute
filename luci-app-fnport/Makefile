@@ -1,8 +1,8 @@
 include $(TOPDIR)/rules.mk
 
 PKG_NAME:=luci-app-fnport
-PKG_VERSION:=0.7.2
-PKG_RELEASE:=1
+PKG_VERSION:=0.7.3
+PKG_RELEASE:=2
 PKG_LICENSE:=MIT
 
 LUCI_TITLE:=LuCI support for fnport

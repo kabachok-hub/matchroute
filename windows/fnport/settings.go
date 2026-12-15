@@ -68,6 +68,28 @@ func appDir() string {
 func settingsPath() string { return filepath.Join(appDir(), "matchroute.json") }
 func fakesDir() string     { return filepath.Join(appDir(), "fakes") }
 
+// Keep user files and the choice of spares on disk. A restored profile
+// may refer to a bundled file missing from a partially extracted folder.
+// Only the requested built-in can fall back to its embedded copy.
+func availableFakes(dir, selected string) []fakes.File {
+	files := fakes.List(dir)
+	if selected == "" {
+		return files
+	}
+	for i, f := range files {
+		if strings.EqualFold(f.Name, selected) {
+			files[i].Name = selected // Windows filenames are case insensitive.
+			return files
+		}
+	}
+	for _, f := range fakes.Load() {
+		if f.Name == selected {
+			return append(files, f)
+		}
+	}
+	return files
+}
+
 // settingsBackupPath points to %LOCALAPPDATA%\MatchRoute\settings-backup.json; overridden in tests.
 var settingsBackupPath = func() string {
 	dir, err := os.UserCacheDir()
@@ -209,6 +231,10 @@ func (s settings) config() (*config, error) {
 	if s.Warp.MTU != 0 && (s.Warp.MTU < 576 || s.Warp.MTU > 1420) {
 		return nil, fmt.Errorf("MTU WARP: от 576 до 1420")
 	}
+	// applyLocked validates here before persisting or stopping a running engine.
+	if s.Connection.Enabled && s.Connection.Protocol == "warp" && !s.Warp.ready() {
+		return nil, fmt.Errorf("для выбранного подключения сначала получите ключ WARP")
+	}
 	if err := s.Connection.validate(); err != nil {
 		return nil, err
 	}
@@ -267,7 +293,7 @@ func (s settings) config() (*config, error) {
 		cfg.pairOffset = 0
 	}
 	if s.Fake != "" {
-		all := fakes.List(fakesDir())
+		all := availableFakes(fakesDir(), s.Fake)
 		for _, f := range all {
 			if f.Name == s.Fake {
 				cfg.fakes = append(cfg.fakes, f)

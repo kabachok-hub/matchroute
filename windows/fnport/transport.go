@@ -24,30 +24,32 @@ import (
 const connectionCoreVersion = "1.14.4"
 
 type connectionSettings struct {
-	Enabled        bool                    `json:"enabled"`
-	Protocol       string                  `json:"protocol"`
-	Config         json.RawMessage         `json:"config,omitempty"`
-	SourceText     string                  `json:"source_text,omitempty"`
-	Processes      []string                `json:"processes,omitempty"`
-	Domains        []string                `json:"domains,omitempty"`
-	YouTube        bool                    `json:"youtube,omitempty"`
-	Telegram       bool                    `json:"telegram,omitempty"`
-	Twitch         bool                    `json:"twitch,omitempty"`
-	AI             bool                    `json:"ai,omitempty"`
-	Steam          bool                    `json:"steam,omitempty"`
-	Spotify        bool                    `json:"spotify,omitempty"`
-	BlockQUIC      bool                    `json:"block_quic,omitempty"`
-	DirectSplitTLS bool                    `json:"direct_split_tls,omitempty"`
-	AllIPv4        bool                    `json:"all_ipv4,omitempty"`
-	BypassRU       bool                    `json:"bypass_ru,omitempty"`
-	BypassGames    bool                    `json:"bypass_games,omitempty"`
-	BypassGameIDs  []string                `json:"bypass_game_ids,omitempty"`
-	Games          []string                `json:"games,omitempty"`
-	Epic           bool                    `json:"epic"`
-	EpicAlways     bool                    `json:"epic_always,omitempty"`
-	Discord        bool                    `json:"discord"`
-	Final          string                  `json:"final,omitempty"`
-	Subscription   *connectionSubscription `json:"subscription,omitempty"`
+	Enabled         bool                    `json:"enabled"`
+	Protocol        string                  `json:"protocol"`
+	Config          json.RawMessage         `json:"config,omitempty"`
+	SourceText      string                  `json:"source_text,omitempty"`
+	Processes       []string                `json:"processes,omitempty"`
+	Domains         []string                `json:"domains,omitempty"`
+	RetryWindowsDNS bool                    `json:"retry_windows_dns,omitempty"`
+	YouTube         bool                    `json:"youtube,omitempty"`
+	Telegram        bool                    `json:"telegram,omitempty"`
+	Twitch          bool                    `json:"twitch,omitempty"`
+	AI              bool                    `json:"ai,omitempty"`
+	Steam           bool                    `json:"steam,omitempty"`
+	Spotify         bool                    `json:"spotify,omitempty"`
+	BlockQUIC       bool                    `json:"block_quic,omitempty"`
+	DirectSplitTLS  bool                    `json:"direct_split_tls,omitempty"`
+	AllIPv4         bool                    `json:"all_ipv4,omitempty"`
+	BypassRU        bool                    `json:"bypass_ru,omitempty"`
+	BypassGames     bool                    `json:"bypass_games,omitempty"`
+	BypassGameIDs   []string                `json:"bypass_game_ids,omitempty"`
+	Games           []string                `json:"games,omitempty"`
+	Epic            bool                    `json:"epic"`
+	EpicAlways      bool                    `json:"epic_always,omitempty"`
+	EpicIslands     bool                    `json:"epic_islands,omitempty"`
+	Discord         bool                    `json:"discord"`
+	Final           string                  `json:"final,omitempty"`
+	Subscription    *connectionSubscription `json:"subscription,omitempty"`
 }
 
 type connectionProtocol struct {
@@ -86,6 +88,10 @@ func (s connectionSettings) validate() error {
 // No user-supplied JSON values or core diagnostics may appear in returned errors:
 // a malformed type, tag or even parser diagnostic may contain credentials.
 func connectionConfig(s connectionSettings, iface string, port int, user, password string) ([]byte, bool, error) {
+	return compileConnection(s, iface, port, user, password, nil)
+}
+
+func compileConnection(s connectionSettings, iface string, port int, user, password string, bootstrap *vpn.NodeDNS) ([]byte, bool, error) {
 	fail := func(msg string) ([]byte, bool, error) { return nil, false, errors.New(msg) }
 	if strings.TrimSpace(iface) == "" {
 		return fail("connection requires a physical interface")
@@ -181,18 +187,22 @@ func connectionConfig(s connectionSettings, iface string, port int, user, passwo
 	if s.Discord && !udp {
 		return fail("выбранный профиль не поддерживает UDP, необходимый для голосовых каналов Discord")
 	}
-	root["log"] = map[string]any{"disabled": true}
+	root["log"] = map[string]any{"level": "error", "output": "stderr"}
 	if root["dns"] == nil {
-		root["dns"] = map[string]any{
-			"servers": []any{
-				map[string]any{
-					"type":           "udp",
-					"tag":            "bootstrap",
-					"server":         "77.88.8.8",
-					"bind_interface": iface,
-				},
-			},
+		// Validation is side-effect free. A profile with its own DNS keeps it.
+		var server map[string]any
+		if bootstrap != nil {
+			var err error
+			server, err = setupNodeDNS(bootstrap, nodes)
+			if err != nil {
+				return nil, false, err
+			}
 		}
+		if server == nil {
+			p := vpn.DNSProviders["cloudflare"]
+			server = map[string]any{"type": "https", "tag": "bootstrap", "server": p.IP, "path": p.Path, "bind_interface": iface, "tls": map[string]any{"enabled": true, "server_name": p.Host}}
+		}
+		root["dns"] = map[string]any{"servers": []any{server}}
 	}
 	routeObj := map[string]any{
 		"final":                   final,
@@ -317,6 +327,7 @@ type connectionTransport struct {
 	done                    chan struct{}
 	mu                      sync.Mutex
 	closed                  bool
+	retiring                bool
 	exitCode                int
 	exitUnexpected          bool
 	conns                   map[*connectionTracked]struct{}
@@ -338,6 +349,10 @@ func startConnection(ctx context.Context, s connectionSettings, iface string) (*
 // check and run: github.com/SagerNet/sing-box/blob/v1.14.4/cmd/sing-box/cmd_run.go.
 // No config files, temporary directories or diagnostic logs are created.
 func startConnectionCommand(ctx context.Context, s connectionSettings, iface string, command connectionCommand) (*connectionTransport, error) {
+	return runConnectionCore(ctx, s, iface, command, &vpn.NodeDNS{})
+}
+
+func runConnectionCore(ctx context.Context, s connectionSettings, iface string, command connectionCommand, bootstrap *vpn.NodeDNS) (*connectionTransport, error) {
 	if !s.Enabled {
 		return nil, errors.New("connection is disabled")
 	}
@@ -360,7 +375,8 @@ func startConnectionCommand(ctx context.Context, s connectionSettings, iface str
 	}
 	port := listener.Addr().(*net.TCPAddr).Port
 	listener.Close()
-	config, udp, err := connectionConfig(s, iface, port, user, password)
+	defer bootstrap.CloseUnused()
+	config, udp, err := compileConnection(s, iface, port, user, password, bootstrap)
 	if err != nil {
 		return nil, err
 	}
@@ -391,12 +407,13 @@ func startConnectionCommand(ctx context.Context, s connectionSettings, iface str
 	cmd.Stdin = bytes.NewReader(config)
 	cmd.Stdout = io.Discard
 	var diagnostic connectionCoreDiagnostic
-	cmd.Stderr = &diagnostic
+	cmd.Stderr = io.MultiWriter(&diagnostic, &coreStageWriter{})
 	started := time.Now()
 	if cmd.Start() != nil {
 		stop()
 		return nil, errors.New("cannot start bundled sing-box.exe")
 	}
+	bootstrap.Start(life)
 	c := &connectionTransport{address: net.JoinHostPort("127.0.0.1", fmt.Sprint(port)), user: user, password: password, udpSupported: udp,
 		ctx: life, cancel: stop, done: make(chan struct{}), conns: map[*connectionTracked]struct{}{}}
 	go func() {
@@ -409,6 +426,8 @@ func startConnectionCommand(ctx context.Context, s connectionSettings, iface str
 		if unexpected {
 			logf("Подключения: sing-box неожиданно завершился; код %d (0x%08X), работал %s, диагностика %s. Дополнительное подключение недоступно.", code, uint32(code), time.Since(started).Round(time.Millisecond), diagnostic.category())
 		}
+		stop()
+		bootstrap.Wait()
 		close(c.done)
 		c.close()
 	}()
@@ -482,13 +501,35 @@ type connectionTracked struct {
 
 func (c *connectionTracked) Close() error {
 	var err error
-	c.once.Do(func() { err = c.Conn.Close(); c.owner.mu.Lock(); delete(c.owner.conns, c); c.owner.mu.Unlock() })
+	c.once.Do(func() {
+		err = c.Conn.Close()
+		owner := c.owner
+		owner.mu.Lock()
+		delete(owner.conns, c)
+		last := owner.retiring && len(owner.conns) == 0
+		owner.mu.Unlock()
+		if last && owner.cancel != nil {
+			owner.cancel()
+		}
+	})
 	return err
 }
+
+// Keep established flows alive on the old core until their owners close them.
+func (c *connectionTransport) retire() {
+	c.mu.Lock()
+	c.retiring = true
+	idle := len(c.conns) == 0
+	c.mu.Unlock()
+	if idle && c.cancel != nil {
+		c.cancel()
+	}
+}
+
 func (c *connectionTransport) track(conn net.Conn) (net.Conn, error) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	if c.closed {
+	if c.closed || c.retiring {
 		conn.Close()
 		return nil, net.ErrClosed
 	}

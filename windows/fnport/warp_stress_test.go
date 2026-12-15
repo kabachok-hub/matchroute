@@ -16,6 +16,7 @@ import (
 	"time"
 
 	"github.com/YUNGSLXRD/fnport/windows/internal/awgnet"
+	"github.com/YUNGSLXRD/fnport/windows/internal/vpn"
 	"github.com/amnezia-vpn/amneziawg-go/v3/device"
 	"gvisor.dev/gvisor/pkg/buffer"
 	"gvisor.dev/gvisor/pkg/tcpip"
@@ -149,6 +150,15 @@ func TestWarpTunnelCloseBusy(t *testing.T) {
 // adapter, the relay picks them by name and sends them through the WARP tunnel to the server.
 // Data in TLS records, so the freeze watch sees what it sees in life and must not cut anything
 func TestWarpWholePath(t *testing.T) {
+	testWarpWholePath(t, nil)
+}
+
+func TestFortniteIslandTunnelPath(t *testing.T) {
+	testWarpWholePath(t, vpn.IslandWarmup())
+}
+
+func testWarpWholePath(t *testing.T, islands []string) {
+	t.Helper()
 	ws, stop := loopbackPeer(t, 52013)
 	defer stop()
 	w, err := newWarpDev(ws)
@@ -163,9 +173,16 @@ func TestWarpWholePath(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer tr.close()
-	names := []string{"epicgames.com"}
-	tr.names.Store(&names)
-	tr.always.Store(true)
+	count := 20
+	if islands == nil {
+		names := []string{"epicgames.com"}
+		tr.names.Store(&names)
+		tr.always.Store(true)
+	} else {
+		count = len(islands)
+		tr.connection = &connectionRouter{settings: connectionSettings{Protocol: "warp", Enabled: true, EpicIslands: true}, tcp: tr}
+		tr.fortniteRoutes = &fortniteRoutes{}
+	}
 	tr.warpWait.Store(true)
 	tr.warp.Store(w)
 
@@ -213,12 +230,16 @@ func TestWarpWholePath(t *testing.T) {
 		data = append(data, rec...)
 	}
 	var wg sync.WaitGroup
-	errs := make(chan error, 20)
-	for i := 0; i < 20; i++ {
+	errs := make(chan error, count)
+	for i := 0; i < count; i++ {
 		wg.Add(1)
 		go func(i int) {
 			defer wg.Done()
-			hello := clientHello(t, fmt.Sprintf("svc%d.ol.epicgames.com", i))
+			host := fmt.Sprintf("svc%d.ol.epicgames.com", i)
+			if islands != nil {
+				host = islands[i]
+			}
+			hello := clientHello(t, host)
 			c, err := gonet.DialContextTCP(ctx, win, tcpip.FullAddress{NIC: 1, Addr: tcpip.AddrFrom4([4]byte{10, 9, 0, 1}), Port: 443}, ipv4.ProtocolNumber)
 			if err != nil {
 				errs <- fmt.Errorf("%d dial: %v", i, err)
@@ -239,8 +260,19 @@ func TestWarpWholePath(t *testing.T) {
 	for err := range errs {
 		t.Error(err)
 	}
-	if n := w.conns.Load(); n != 20 {
-		t.Errorf("through WARP %d connections of 20", n)
+	if n := w.conns.Load(); n != int64(count) {
+		t.Errorf("through WARP %d connections of %d", n, count)
+	}
+	if islands != nil {
+		routes := tr.fortniteRoutes.snapshot()
+		if len(routes) != count {
+			t.Fatalf("observed %d of %d island routes", len(routes), count)
+		}
+		for _, r := range routes {
+			if r.path != "WARP" {
+				t.Fatal("expected island service through WARP")
+			}
+		}
 	}
 	if s := tr.statsSummary(); !strings.Contains(s, "WARP 1") || strings.Contains(s, "напрямую") || strings.Contains(s, "оборвано") {
 		t.Errorf("summary: %s", s)

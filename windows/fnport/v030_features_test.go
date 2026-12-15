@@ -75,7 +75,7 @@ func TestBypassRUDNSBrokerAndPolicy(t *testing.T) {
 
 	ruWire, ruReply := packDNS("sberbank.ru", [4]byte{194, 186, 207, 1})
 	usedPhysical := false
-	b.physicalDNS = func(context.Context, []byte) ([]byte, error) {
+	b.physical = func(context.Context, []byte, dnsmessage.Header, dnsmessage.Question) ([]byte, error) {
 		usedPhysical = true
 		return ruReply, nil
 	}
@@ -83,7 +83,7 @@ func TestBypassRUDNSBrokerAndPolicy(t *testing.T) {
 		t.Fatal("Russian domain under BypassRU must not use DoH tunnel")
 		return nil, nil
 	})
-	if got := b.answer(context.Background(), ruWire, false); !bytes.Equal(got, ruReply) {
+	if got := b.answer(context.Background(), ruWire, dnsOrdinary); !bytes.Equal(got, ruReply) {
 		t.Fatal("BypassRU DNS answer mismatch")
 	}
 	if !usedPhysical {
@@ -150,6 +150,7 @@ func TestNewServicePresetsAndPortableRoundTrip(t *testing.T) {
 	cur := defaultSettings()
 	cur.Connection = connectionSettings{
 		Enabled: true, Protocol: "warp",
+		EpicIslands: true, RetryWindowsDNS: true,
 		AllIPv4: true, BypassRU: true,
 		Telegram: true, Twitch: true, AI: true, Steam: true, Spotify: true,
 	}
@@ -161,7 +162,8 @@ func TestNewServicePresetsAndPortableRoundTrip(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !applied.Connection.BypassRU || !applied.Connection.Telegram || !applied.Connection.Twitch ||
+	if !applied.Connection.EpicIslands || !applied.Connection.RetryWindowsDNS ||
+		!applied.Connection.BypassRU || !applied.Connection.Telegram || !applied.Connection.Twitch ||
 		!applied.Connection.AI || !applied.Connection.Steam || !applied.Connection.Spotify {
 		t.Fatalf("portable preset lost new flags: %+v", applied.Connection)
 	}
@@ -190,8 +192,8 @@ func TestWarpStrongObfuscationAndAllowNL(t *testing.T) {
 		t.Fatal("Baltic priority exit (tier 0) must rank above Germany (tier 1)")
 	}
 	_, err := selectWarpExitWithOptions(context.Background(), []string{"162.159.192.1:2408"}, time.Second, false,
-		func(context.Context, string) (*warpTunnel, time.Duration, string) {
-			return nil, 0, "AMS"
+		func(context.Context, string) (*warpTunnel, time.Duration, string, error) {
+			return nil, 0, "AMS", nil
 		})
 	if err == nil {
 		t.Fatal("selectWarpExitWithOptions(allowNL=false) accepted NL-only excluded results")

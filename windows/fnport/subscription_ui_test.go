@@ -17,6 +17,7 @@ import (
 	"gioui.org/io/pointer"
 	"gioui.org/layout"
 	"gioui.org/op"
+	"github.com/YUNGSLXRD/fnport/windows/internal/wnet"
 )
 
 func TestSubscriptionInlineServerListScrollAndSelect(t *testing.T) {
@@ -106,6 +107,9 @@ func TestAWGFileButtonLoadsContentOnlyForAmnezia(t *testing.T) {
 }
 
 func TestSubscriptionSelectionPersistsOnApply(t *testing.T) {
+	prevIdx, prevAddr := wnet.PhysIndex, wnet.PhysAddr
+	t.Cleanup(func() { wnet.PhysIndex, wnet.PhysAddr = prevIdx, prevAddr })
+
 	s := defaultSettings()
 	s.Fake = ""
 	ctl := newController(s)
@@ -127,6 +131,10 @@ func TestSubscriptionSelectionPersistsOnApply(t *testing.T) {
 		}
 	case <-time.After(time.Second):
 		t.Fatal("subscription selection not saved")
+	}
+	for deadline := time.Now().Add(2 * time.Second); v.connections.applyDone != nil && time.Now().Before(deadline); {
+		v.warpTab(connectionTestContext(new(input.Router), new(op.Ops)))
+		time.Sleep(5 * time.Millisecond)
 	}
 }
 

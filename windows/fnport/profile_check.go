@@ -227,7 +227,11 @@ func checkProfile(parent context.Context, s settings, iface string, candidate co
 	case "amneziawg":
 		router.native, err = nativeAWGConfig(candidate.Config, s, nil)
 	default:
-		router.transport, err = startConnection(ctx, candidate, iface)
+		var tr *connectionTransport
+		tr, err = startConnection(ctx, candidate, iface)
+		if err == nil && tr != nil {
+			router.transport.Store(tr)
+		}
 	}
 	if err != nil {
 		if candidate.Protocol == "warp" {
@@ -243,8 +247,8 @@ func checkProfile(parent context.Context, s settings, iface string, candidate co
 		measuredPing = time.Duration(router.native.lastRTT.Load())
 		defer router.native.close()
 	}
-	if router.transport != nil {
-		defer router.transport.close()
+	if tr := router.transport.Load(); tr != nil {
+		defer tr.close()
 	}
 	broker := newWinDNSBroker(router, nil, nil)
 	defer broker.closeIdle()

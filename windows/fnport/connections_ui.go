@@ -142,6 +142,7 @@ type connectionView struct {
 	protocol         string
 	epic             widget.Bool
 	epicRouting      widget.Enum // "auto" or "always"
+	islands          widget.Bool
 	discord          widget.Bool
 	youtube          widget.Bool
 	telegram         widget.Bool
@@ -156,6 +157,7 @@ type connectionView struct {
 	bypassGames      widget.Bool
 	bypassGameChecks []widget.Bool
 	gameChecks       []widget.Bool
+	retryWindowsDNS  widget.Bool
 	showConfig       widget.Bool
 	trace            widget.Bool
 	traceOpen        widget.Clickable
@@ -283,6 +285,7 @@ func (cv *connectionView) load(s settings) {
 	migrateLegacyWarp(&s)
 	cv.enabled.Value = s.Connection.Enabled
 	cv.epic.Value = s.Connection.Epic
+	cv.islands.Value = s.Connection.EpicIslands
 	if s.Connection.EpicAlways {
 		cv.epicRouting.Value = "always"
 	} else {
@@ -310,6 +313,7 @@ func (cv *connectionView) load(s settings) {
 		cv.bypassGameChecks[i].Value = hasGameID(bypassIDs, g.ID)
 		cv.gameChecks[i].Value = !g.BypassOnly && hasGameID(s.Connection.Games, g.ID)
 	}
+	cv.retryWindowsDNS.Value = s.Connection.RetryWindowsDNS
 
 	proto := s.Connection.Protocol
 	if proto == "" {
@@ -324,22 +328,20 @@ func (cv *connectionView) load(s settings) {
 	cv.modeSince = time.Time{}
 
 	cv.awgSavedText = ""
-	cv.vpnSavedText = ""
+	// WARP does not store a standalone VPN profile. Keep its editor text in
+	// this view only, so applying WARP does not discard it for this session.
+	if cv.mode != "warp" || subscriptionURL(strings.TrimSpace(cv.vpnSavedText)) {
+		cv.vpnSavedText = ""
+	}
 	rawStr := strings.TrimSpace(string(s.Connection.Config))
 	if rawStr == "null" {
 		rawStr = ""
 	}
 	displayText := s.Connection.SourceText
+	// Keep native JSON as entered. Converting it to .conf can drop settings
+	// (including an explicit zero keepalive) when only a domain is saved.
 	if displayText == "" {
-		if proto == "amneziawg" && rawStr != "" {
-			if cfg, err := vpn.ParseAWGJSON(s.Connection.Config); err == nil {
-				displayText = vpn.FormatWGConf(cfg)
-			} else {
-				displayText = rawStr
-			}
-		} else {
-			displayText = rawStr
-		}
+		displayText = rawStr
 	}
 
 	cv.loadSubscriptionView(s.Connection.Subscription)
@@ -506,30 +508,32 @@ func (cv *connectionView) draft() (connectionSettings, networkTraceSettings, err
 	}
 
 	cs := connectionSettings{
-		Enabled:        cv.enabled.Value,
-		Protocol:       protocol,
-		Config:         raw,
-		SourceText:     sourceText,
-		Epic:           cv.epic.Value,
-		EpicAlways:     cv.epicRouting.Value == "always",
-		Discord:        cv.discord.Value,
-		YouTube:        cv.youtube.Value,
-		Telegram:       cv.telegram.Value,
-		Twitch:         cv.twitch.Value,
-		AI:             cv.ai.Value,
-		Steam:          cv.steam.Value,
-		Spotify:        cv.spotify.Value,
-		BlockQUIC:      cv.blockQUIC.Value,
-		DirectSplitTLS: cv.directSplitTLS.Value,
-		AllIPv4:        cv.allIPv4.Value,
-		BypassRU:       cv.bypassRU.Value,
-		BypassGames:    cv.bypassGames.Value,
-		BypassGameIDs:  bypassGameIDs,
-		Games:          selectedGames,
-		Domains:        domains,
-		Processes:      connectionProcessLines(cv.processes.Text()),
-		Final:          final,
-		Subscription:   subscription,
+		Enabled:         cv.enabled.Value,
+		Protocol:        protocol,
+		Config:          raw,
+		SourceText:      sourceText,
+		Epic:            cv.epic.Value,
+		EpicAlways:      cv.epicRouting.Value == "always",
+		EpicIslands:     cv.islands.Value,
+		Discord:         cv.discord.Value,
+		YouTube:         cv.youtube.Value,
+		Telegram:        cv.telegram.Value,
+		Twitch:          cv.twitch.Value,
+		AI:              cv.ai.Value,
+		Steam:           cv.steam.Value,
+		Spotify:         cv.spotify.Value,
+		BlockQUIC:       cv.blockQUIC.Value,
+		DirectSplitTLS:  cv.directSplitTLS.Value,
+		AllIPv4:         cv.allIPv4.Value,
+		BypassRU:        cv.bypassRU.Value,
+		BypassGames:     cv.bypassGames.Value,
+		BypassGameIDs:   bypassGameIDs,
+		Games:           selectedGames,
+		Domains:         domains,
+		RetryWindowsDNS: cv.retryWindowsDNS.Value,
+		Processes:       connectionProcessLines(cv.processes.Text()),
+		Final:           final,
+		Subscription:    subscription,
 	}
 	ts := networkTraceSettings{
 		Enabled:   cv.trace.Value,
@@ -918,6 +922,7 @@ func (v *view) updateConnections(gtx C) {
 
 	busy := cv.applyDone != nil || cv.importing() || cv.speedRunning || cv.flushDone != nil || cv.updateDomainsDone != nil
 	if cv.reset.Clicked(gtx) && !busy {
+		cv.vpnSavedText = ""
 		cv.load(v.ctl.settings())
 		cv.message, cv.failed = "", false
 	}
@@ -1401,6 +1406,18 @@ func (v *view) vpnModePanel(gtx C) D {
 	return layout.Flex{Axis: layout.Vertical}.Layout(gtx, kids...)
 }
 
+// Check the editor after the picker has processed this frame's selection.
+func (v *view) windowsDNSRetryRow(gtx C) D {
+	cv := &v.connections
+	if strings.TrimSpace(cv.processes.Text()) == "" {
+		return D{}
+	}
+	return layout.Inset{Top: 8}.Layout(gtx, func(gtx C) D {
+		return v.switchRow(gtx, &cv.retryWindowsDNS, "Повторять сбойные DNS-запросы Windows через подключение",
+			"При сбое DNS в туннель могут попасть запросы имён от других приложений.")
+	})
+}
+
 func (v *view) connectionsBody(gtx C) D {
 	cv := &v.connections
 	if !cv.loaded {
@@ -1495,6 +1512,12 @@ func (v *view) connectionsBody(gtx C) D {
 				layout.Rigid(v.divider),
 				vspace(10),
 				layout.Rigid(func(gtx C) D {
+					return v.switchRow(gtx, &cv.islands, "Творческие карты", "Загрузка островов и подбор игроков во всех режимах")
+				}),
+				vspace(10),
+				layout.Rigid(v.divider),
+				vspace(10),
+				layout.Rigid(func(gtx C) D {
 					return v.switchRow(gtx, &cv.discord, "Discord", "Сообщения, медиафайлы, стримы и голосовые каналы")
 				}),
 				vspace(6),
@@ -1526,7 +1549,7 @@ func (v *view) connectionsBody(gtx C) D {
 			if disabled {
 				gtx = gtx.Disabled()
 			}
-			kids := v.sectionTitle("Свои домены и приложения", "По одному домену в строке. Поддомены включаются автоматически.")
+			kids := v.sectionTitle("Свои домены и приложения", "По одному домену в строке, поддомены включаются автоматически. Список обновляется без перезапуска.")
 			kids = append(kids,
 				layout.Rigid(func(gtx C) D {
 					return v.field(gtx, &cv.domains, "Например, example.org", 3)
@@ -1539,6 +1562,8 @@ func (v *view) connectionsBody(gtx C) D {
 				layout.Rigid(func(gtx C) D {
 					return v.connectionProcessEditor(gtx, &cv.processes, &cv.picker)
 				}),
+				vspace(8),
+				layout.Rigid(v.windowsDNSRetryRow),
 				vspace(10),
 				layout.Rigid(func(gtx C) D {
 					row := []layout.FlexChild{
