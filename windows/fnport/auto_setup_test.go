@@ -412,3 +412,47 @@ func TestProbeUDPConnDetects25PacketFreezeAndMeasuresRTT(t *testing.T) {
 		t.Fatalf("expected 25-packet freeze cutoff detection, got %+v", frozenRep)
 	}
 }
+
+func TestAutoSetupSkipConflictAndProcessGuards(t *testing.T) {
+	s := defaultSettings()
+	beacons := []netip.Addr{netip.MustParseAddr("3.66.90.173")}
+
+	out := runAutoSetup(context.Background(), nil, s, false, autoSetupDeps{
+		skipConflict: true,
+		conflict:     func() string { return "Zapret (winws.exe)" },
+		adapterInfo:  testAdapterInfoOK,
+		beacons:      func() []netip.Addr { return beacons },
+		pingBeacon:   func(netip.Addr) time.Duration { return 45 * time.Millisecond },
+		runProvider: func(settings) *checkResult {
+			return &checkResult{Control: []cityReplies{{City: "Франкфурт"}}, Freeze: "no", PortKept: "yes"}
+		},
+		directServices: func(context.Context, []epicResult) directServicesReport {
+			return directServicesReport{EpicOK: true, YouTubeOK: true, DiscordOK: true}
+		},
+	}, func(string, string) {})
+	if !out.res.Success || out.res.ChosenMode != "direct" || out.res.Conflict != "" {
+		t.Fatalf("expected skipConflict=true to bypass conflict stop cleanly, got %+v", out.res)
+	}
+	if len(out.res.SummaryLines) == 0 || out.res.SummaryLines[0] != "Пропущен активный конфликт (Zapret (winws.exe)) — проверка выполнена поверх него." {
+		t.Fatalf("expected skipped conflict note in summary, got %v", out.res.SummaryLines)
+	}
+
+	if !shouldSkipConflictProcess(123, 123, `C:\Program Files\MatchRoute\other.exe`, `C:\Program Files\MatchRoute`) {
+		t.Fatal("must skip own PID")
+	}
+	if !shouldSkipConflictProcess(999, 123, `C:\Program Files\MatchRoute\sing-box.exe`, `C:\Program Files\MatchRoute`) {
+		t.Fatal("must skip MatchRoute's own bundled processes in appDir")
+	}
+	if shouldSkipConflictProcess(999, 123, `C:\Tools\Zapret\winws.exe`, `C:\Program Files\MatchRoute`) {
+		t.Fatal("expected external Zapret winws.exe not to be skipped by self guard")
+	}
+	if got := conflictActionLabel("Zapret (winws.exe)", true); got != "Закрыть Zapret и продолжить" {
+		t.Fatalf("unexpected conflictActionLabel for Zapret: %q", got)
+	}
+	if got := conflictActionLabel("ВПН «Radmin VPN»", false); got != "Закрыть сторонний ВПН" {
+		t.Fatalf("unexpected conflictActionLabel for VPN: %q", got)
+	}
+	if got := conflictActionLabel("системный прокси Windows (127.0.0.1:8080)", true); got != "Отключить системный прокси и продолжить" {
+		t.Fatalf("unexpected conflictActionLabel for proxy: %q", got)
+	}
+}

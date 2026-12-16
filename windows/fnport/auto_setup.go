@@ -126,6 +126,7 @@ func (r vpnEvalResult) EffectivePingMs() int {
 }
 
 type autoSetupDeps struct {
+	skipConflict   bool
 	conflict       func() string
 	adapterInfo    func(string) (wnet.IfaceInfo, error)
 	beacons        func() []netip.Addr
@@ -140,11 +141,12 @@ type autoSetupDeps struct {
 	startEngine    func() error
 }
 
-func defaultAutoSetupDeps(k *checker, ctl *controller) autoSetupDeps {
+func defaultAutoSetupDeps(k *checker, ctl *controller, skipConflict bool) autoSetupDeps {
 	return autoSetupDeps{
-		conflict:    activeNetworkConflict,
-		adapterInfo: usePhysical,
-		beacons:     resolveBeacons,
+		skipConflict: skipConflict,
+		conflict:     activeNetworkConflict,
+		adapterInfo:  usePhysical,
+		beacons:      resolveBeacons,
 		pingBeacon: func(b netip.Addr) time.Duration {
 			return qos.Ping(b, 5)
 		},
@@ -189,6 +191,10 @@ func defaultAutoSetupDeps(k *checker, ctl *controller) autoSetupDeps {
 }
 
 func (k *checker) startAuto(ctl *controller) bool {
+	return k.startAutoWithOptions(ctl, false)
+}
+
+func (k *checker) startAutoWithOptions(ctl *controller, skipConflict bool) bool {
 	k.mu.Lock()
 	if k.running || k.auto.Running || (!k.finished.IsZero() && time.Since(k.finished) < checkCooldown) {
 		k.mu.Unlock()
@@ -230,9 +236,9 @@ func (k *checker) startAuto(ctl *controller) bool {
 
 		var out autoSetupOutcome
 		if autoFn != nil {
-			out = autoFn(ctx, cur, wasOn, progress)
+			out = autoFn(ctx, cur, wasOn, skipConflict, progress)
 		} else {
-			out = runAutoSetup(ctx, k, cur, wasOn, defaultAutoSetupDeps(k, ctl), progress)
+			out = runAutoSetup(ctx, k, cur, wasOn, defaultAutoSetupDeps(k, ctl, skipConflict), progress)
 		}
 
 		if out.nextSettings != nil {
@@ -310,17 +316,26 @@ func applyAutoSetupTarget(dst *settings, next settings) {
 
 func runAutoSetup(ctx context.Context, k *checker, cur settings, wasOn bool, deps autoSetupDeps, progress autoSetupProgress) autoSetupOutcome {
 	migrateLegacyWarp(&cur)
-	if conflict := deps.conflict(); conflict != "" {
-		msg := fmt.Sprintf("Закройте %s перед автонастройкой", conflict)
-		return autoSetupOutcome{
-			res: &autoSetupResult{
-				Success:      false,
-				Conflict:     conflict,
-				Headline:     msg,
-				SummaryLines: []string{"Сторонний обход или ВПН искажает замеры провайдера и конфликтует с адаптером MatchRoute."},
-				ActionHint:   "Выключите конфликтующую программу через трей или снимите системный прокси Windows, затем нажмите «Подобрать настройку» снова.",
-			},
+	conflict := ""
+	if deps.conflict != nil {
+		conflict = deps.conflict()
+	}
+	skippedConflict := ""
+	if conflict != "" {
+		if !deps.skipConflict {
+			msg := fmt.Sprintf("Закройте %s перед автонастройкой", conflict)
+			return autoSetupOutcome{
+				res: &autoSetupResult{
+					Success:      false,
+					Conflict:     conflict,
+					Headline:     msg,
+					SummaryLines: []string{"Сторонний обход или ВПН искажает замеры провайдера и конфликтует с адаптером MatchRoute."},
+					ActionHint:   "Нажмите кнопку ниже, чтобы закрыть его автоматически, либо нажмите «Пропустить».",
+				},
+			}
 		}
+		skippedConflict = conflict
+		progress("Подготовка", fmt.Sprintf("Конфликт (%s) пропущен — продолжаю проверку…", skippedConflict))
 	}
 
 	if wasOn {
@@ -447,6 +462,9 @@ func runAutoSetup(ctx context.Context, k *checker, cur settings, wasOn bool, dep
 	}
 
 	res, nextSet := decideAutoSetupPlan(work, directPingMs, prov, directGamePct, directGameNote, directSvc, bestVPN, warpRegErr)
+	if skippedConflict != "" && res != nil {
+		res.SummaryLines = append([]string{fmt.Sprintf("Пропущен активный конфликт (%s) — проверка выполнена поверх него.", skippedConflict)}, res.SummaryLines...)
+	}
 	return autoSetupOutcome{
 		res:          res,
 		provider:     prov,

@@ -156,61 +156,66 @@ type view struct {
 	openUpdate widget.Clickable
 
 	// settings: a draft edited here, applied with "Save"
-	page                widget.List
-	draftFor            uint64 // changes counter when the draft was taken; 0 = take it again
-	adapter             widget.Enum
-	fake                widget.Enum
-	ttl                 int
-	ttlMinus            widget.Clickable
-	ttlPlus             widget.Clickable
-	routes              widget.Editor
-	ports               widget.Editor
-	batch               widget.Editor
-	rounds              widget.Editor
-	budget              widget.Editor
-	passthru            widget.Bool
-	warpPage            widget.List
-	warpSpeed           widget.Clickable
-	warpReg             widget.Clickable
-	save                widget.Clickable
-	reset               widget.Clickable
-	openFakes           widget.Clickable
-	licenses            widget.Clickable
-	runCheck            widget.Clickable
-	applyCheck          widget.Clickable
-	checkDone           chan error // completion delivered back to the UI thread
-	checkMsg            string
-	checkErr            bool
-	profileCheck        profileCheckView
-	autoSetupBtn        widget.Clickable
-	autoPowerBtn        widget.Clickable
-	autoSwitchVPNBtn    widget.Clickable
-	autoSwitchDirectBtn widget.Clickable
-	autoOpenConnBtn     widget.Clickable
-	autoToggleManual    widget.Clickable
-	manualChecksOpen    bool
-	autoActionDone      chan error
-	autoActionMsg       string
-	autoActionErr       bool
-	lastAutoGen         uint64
-	foreignTunnel       string
-	presetExport        widget.Clickable
-	presetImport        widget.Clickable
-	presetDone          chan presetActionResult
-	presetMsg           string
-	presetErr           bool
-	adapters            []wnet.IfaceInfo
-	autoAdapter         string // resolved when the settings draft is loaded, not while drawing
-	fakeFiles           []fakes.File
-	saveMsg             string
-	saveErr             bool
-	startupRead         func() (bool, error)
-	startupWrite        func(bool) error
-	startupHint         string
-	startupButton       widget.Clickable
-	startupPending      chan startupResult
-	startupLoaded       bool
-	startupState        startupResult
+	page                 widget.List
+	draftFor             uint64 // changes counter when the draft was taken; 0 = take it again
+	adapter              widget.Enum
+	fake                 widget.Enum
+	ttl                  int
+	ttlMinus             widget.Clickable
+	ttlPlus              widget.Clickable
+	routes               widget.Editor
+	ports                widget.Editor
+	batch                widget.Editor
+	rounds               widget.Editor
+	budget               widget.Editor
+	passthru             widget.Bool
+	warpPage             widget.List
+	warpSpeed            widget.Clickable
+	warpReg              widget.Clickable
+	save                 widget.Clickable
+	reset                widget.Clickable
+	openFakes            widget.Clickable
+	licenses             widget.Clickable
+	runCheck             widget.Clickable
+	applyCheck           widget.Clickable
+	checkDone            chan error // completion delivered back to the UI thread
+	checkMsg             string
+	checkErr             bool
+	profileCheck         profileCheckView
+	autoSetupBtn         widget.Clickable
+	autoPowerBtn         widget.Clickable
+	autoSwitchVPNBtn     widget.Clickable
+	autoSwitchDirectBtn  widget.Clickable
+	autoOpenConnBtn      widget.Clickable
+	autoCloseConflictBtn widget.Clickable
+	autoSkipConflictBtn  widget.Clickable
+	autoToggleManual     widget.Clickable
+	manualChecksOpen     bool
+	skipConflict         bool
+	closeConflictFn      func() conflictCleanupReport
+	conflictCleanupDone  chan conflictCleanupResult
+	autoActionDone       chan error
+	autoActionMsg        string
+	autoActionErr        bool
+	lastAutoGen          uint64
+	foreignTunnel        string
+	presetExport         widget.Clickable
+	presetImport         widget.Clickable
+	presetDone           chan presetActionResult
+	presetMsg            string
+	presetErr            bool
+	adapters             []wnet.IfaceInfo
+	autoAdapter          string // resolved when the settings draft is loaded, not while drawing
+	fakeFiles            []fakes.File
+	saveMsg              string
+	saveErr              bool
+	startupRead          func() (bool, error)
+	startupWrite         func(bool) error
+	startupHint          string
+	startupButton        widget.Clickable
+	startupPending       chan startupResult
+	startupLoaded        bool
+	startupState         startupResult
 }
 
 func newView(ctl *controller, ping *pinger, check *checker, open func(string), onQuit func()) *view {
@@ -1638,10 +1643,34 @@ func checkNextStep(r *checkResult, st state) (string, string) {
 
 func (v *view) autoBusy() bool {
 	snap, _ := v.check.autoState()
-	return snap.Running || v.autoActionDone != nil
+	return snap.Running || v.autoActionDone != nil || v.conflictCleanupDone != nil
 }
 
 func (v *view) syncAutoSetup(gtx C) {
+	if v.conflictCleanupDone != nil {
+		select {
+		case res := <-v.conflictCleanupDone:
+			v.conflictCleanupDone = nil
+			v.foreignTunnel = res.report.Remaining
+			v.draftFor = 0
+			if res.report.Remaining == "" {
+				v.skipConflict = false
+				v.autoActionErr = false
+				if len(res.report.Closed) > 0 {
+					v.autoActionMsg = "Закрыто: " + strings.Join(res.report.Closed, ", ") + "."
+				} else {
+					v.autoActionMsg = "Конфликтующие программы закрыты."
+				}
+				if res.autoStart {
+					v.check.startAutoWithOptions(v.ctl, false)
+				}
+			} else {
+				v.autoActionErr = true
+				v.autoActionMsg = fmt.Sprintf("Не удалось закрыть автоматически (%s). Закройте вручную или нажмите «Пропустить».", res.report.Remaining)
+			}
+		default:
+		}
+	}
 	if v.autoActionDone != nil {
 		select {
 		case err := <-v.autoActionDone:
@@ -1667,12 +1696,37 @@ func (v *view) syncAutoSetup(gtx C) {
 		}
 	}
 	running, _, _, _ := v.check.state()
-	busy := snap.Running || running || v.checkDone != nil || v.profileCheck.busy() || v.autoActionDone != nil
+	busy := snap.Running || running || v.checkDone != nil || v.profileCheck.busy() || v.autoActionDone != nil || v.conflictCleanupDone != nil
 
 	if v.autoSetupBtn.Clicked(gtx) && !busy && wait <= 0 {
 		v.foreignTunnel = activeNetworkConflict()
 		v.reportMsg, v.checkMsg, v.autoActionMsg, v.autoActionErr = "", "", "", false
-		v.check.startAuto(v.ctl)
+		v.check.startAutoWithOptions(v.ctl, v.skipConflict)
+	}
+	if v.autoCloseConflictBtn.Clicked(gtx) && !busy {
+		autoStart := snap.Result != nil && snap.Result.Conflict != ""
+		done := make(chan conflictCleanupResult, 1)
+		v.conflictCleanupDone = done
+		v.autoActionErr = false
+		v.autoActionMsg = "Закрываю сторонний ВПН / обход…"
+		fn := v.closeConflictFn
+		if fn == nil {
+			fn = closeDetectedConflicts
+		}
+		go func() {
+			done <- conflictCleanupResult{autoStart: autoStart, report: fn()}
+			changes.Add(1)
+		}()
+	}
+	if v.autoSkipConflictBtn.Clicked(gtx) && !busy {
+		v.skipConflict = true
+		v.autoActionErr = false
+		if snap.Result != nil && snap.Result.Conflict != "" && wait <= 0 {
+			v.autoActionMsg = ""
+			v.check.startAutoWithOptions(v.ctl, true)
+		} else {
+			v.autoActionMsg = "Предупреждение о конфликте пропущено."
+		}
 	}
 	st, _ := v.ctl.state()
 	if v.autoPowerBtn.Clicked(gtx) && !busy && st == stateOff {
@@ -1728,7 +1782,7 @@ func (v *view) syncAutoSetup(gtx C) {
 func (v *view) autoSetupCard(gtx C, compact, manualExpanded bool) D {
 	snap, wait := v.check.autoState()
 	running, checkLines, _, _ := v.check.state()
-	busy := snap.Running || running || v.checkDone != nil || v.profileCheck.busy() || v.autoActionDone != nil
+	busy := snap.Running || running || v.checkDone != nil || v.profileCheck.busy() || v.autoActionDone != nil || v.conflictCleanupDone != nil
 	st, _ := v.ctl.state()
 
 	hint := "Проверит провайдера, сервисы и выберет режим с минимальным пингом."
@@ -1744,7 +1798,9 @@ func (v *view) autoSetupCard(gtx C, compact, manualExpanded bool) D {
 		mainBtnLabel := "Подобрать настройку"
 		mainPrimary := !snap.Running && snap.Result == nil
 		mainEnabled := !busy && wait <= 0
-		if snap.Running {
+		if v.conflictCleanupDone != nil {
+			mainBtnLabel = "Закрываю конфликт…"
+		} else if snap.Running {
 			mainBtnLabel = "Идёт настройка…"
 		} else if wait > 0 {
 			mainBtnLabel = fmt.Sprintf("Повтор через %d с", int(wait.Seconds())+1)
@@ -1753,12 +1809,28 @@ func (v *view) autoSetupCard(gtx C, compact, manualExpanded bool) D {
 		}
 
 		res := snap.Result
-		showPowerCTA := !snap.Running && res != nil && res.Success && st == stateOff
-		showConnCTA := !snap.Running && res != nil && res.NeedsCustomVPN && !showPowerCTA
+		showConflictCTA := !snap.Running && res != nil && res.Conflict != ""
+		showPowerCTA := !snap.Running && !showConflictCTA && res != nil && res.Success && st == stateOff
+		showConnCTA := !snap.Running && !showConflictCTA && res != nil && res.NeedsCustomVPN && !showPowerCTA
 
 		kids = append(kids, layout.Rigid(func(gtx C) D {
 			var btns []layout.FlexChild
-			if showPowerCTA {
+			switch {
+			case showConflictCTA:
+				closeLabel := conflictActionLabel(res.Conflict, true)
+				if v.conflictCleanupDone != nil {
+					closeLabel = "Закрываю…"
+				}
+				btns = append(btns,
+					layout.Rigid(func(gtx C) D {
+						return v.button(gtx, &v.autoCloseConflictBtn, closeLabel, true, !busy)
+					}),
+					hspace(10),
+					layout.Rigid(func(gtx C) D {
+						return v.button(gtx, &v.autoSkipConflictBtn, "Пропустить", false, !busy && wait <= 0)
+					}),
+				)
+			case showPowerCTA:
 				powerLabel := "Включить MatchRoute"
 				if v.autoActionDone != nil {
 					powerLabel = "Включаю…"
@@ -1768,24 +1840,50 @@ func (v *view) autoSetupCard(gtx C, compact, manualExpanded bool) D {
 						return v.button(gtx, &v.autoPowerBtn, powerLabel, true, !busy)
 					}),
 					hspace(10),
+					layout.Rigid(func(gtx C) D {
+						return v.button(gtx, &v.autoSetupBtn, mainBtnLabel, mainPrimary, mainEnabled)
+					}),
 				)
-			} else if showConnCTA {
+			case showConnCTA:
 				btns = append(btns,
 					layout.Rigid(func(gtx C) D {
 						return v.button(gtx, &v.autoOpenConnBtn, "Открыть «Подключения»", true, true)
 					}),
 					hspace(10),
+					layout.Rigid(func(gtx C) D {
+						return v.button(gtx, &v.autoSetupBtn, mainBtnLabel, mainPrimary, mainEnabled)
+					}),
 				)
+			default:
+				btns = append(btns, layout.Rigid(func(gtx C) D {
+					return v.button(gtx, &v.autoSetupBtn, mainBtnLabel, mainPrimary, mainEnabled)
+				}))
 			}
-			btns = append(btns, layout.Rigid(func(gtx C) D {
-				return v.button(gtx, &v.autoSetupBtn, mainBtnLabel, mainPrimary, mainEnabled)
-			}))
 			return layout.Flex{Alignment: layout.Middle}.Layout(gtx, btns...)
 		}))
 
-		if v.foreignTunnel != "" && !snap.Running && (res == nil || res.Conflict == "") {
-			kids = append(kids, vspace(8), layout.Rigid(v.label(12, colYellow,
-				fmt.Sprintf("Обнаружен конфликт (%s): выключите его перед проверкой.", v.foreignTunnel)).Layout))
+		if v.foreignTunnel != "" && !v.skipConflict && !snap.Running && !showConflictCTA {
+			kids = append(kids,
+				vspace(8),
+				layout.Rigid(v.label(12, colYellow,
+					fmt.Sprintf("Обнаружен конфликт (%s): закройте перед проверкой или пропустите.", v.foreignTunnel)).Layout),
+				vspace(6),
+				layout.Rigid(func(gtx C) D {
+					closeLabel := conflictActionLabel(v.foreignTunnel, false)
+					if v.conflictCleanupDone != nil {
+						closeLabel = "Закрываю…"
+					}
+					return layout.Flex{Alignment: layout.Middle}.Layout(gtx,
+						layout.Rigid(func(gtx C) D {
+							return v.smallButton(gtx, &v.autoCloseConflictBtn, closeLabel, !busy)
+						}),
+						hspace(8),
+						layout.Rigid(func(gtx C) D {
+							return v.smallButton(gtx, &v.autoSkipConflictBtn, "Пропустить", !busy)
+						}),
+					)
+				}),
+			)
 		}
 
 		if snap.Running {

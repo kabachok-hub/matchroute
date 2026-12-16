@@ -33,7 +33,7 @@ func TestAutoSetupUIStartSyncAndManualToggle(t *testing.T) {
 	})
 
 	chk := &checker{
-		autoFn: func(_ context.Context, cur settings, _ bool, progress autoSetupProgress) autoSetupOutcome {
+		autoFn: func(_ context.Context, cur settings, _ bool, _ bool, progress autoSetupProgress) autoSetupOutcome {
 			defer close(doneAuto)
 			progress("Этап 1/3 · Игра напрямую", "Тестовый замер линии")
 			<-unblock
@@ -125,34 +125,111 @@ func TestAutoSetupUIStartSyncAndManualToggle(t *testing.T) {
 		t.Fatal("expected manual checks toggle to open")
 	}
 
-	// Conflict abort path must NOT arm check cooldown so user can retry immediately.
-	chkNoCooldown := &checker{
-		autoFn: func(context.Context, settings, bool, autoSetupProgress) autoSetupOutcome {
+	// Conflict abort path must NOT arm check cooldown, and UI supports Close Conflict + Skip buttons.
+	closeCalled := false
+	skipObserved := false
+	chkConflict := &checker{
+		autoFn: func(_ context.Context, cur settings, _ bool, skip bool, _ autoSetupProgress) autoSetupOutcome {
+			skipObserved = skip
+			if !skip && !closeCalled {
+				return autoSetupOutcome{
+					beaconsHit: false,
+					res: &autoSetupResult{
+						Success:  false,
+						Conflict: "Zapret (winws.exe)",
+						Headline: "Закройте Zapret (winws.exe) перед автонастройкой",
+					},
+				}
+			}
 			return autoSetupOutcome{
 				beaconsHit: false,
 				res: &autoSetupResult{
-					Success:  false,
-					Conflict: "Zapret (winws.exe)",
-					Headline: "Закройте Zapret (winws.exe) перед автонастройкой",
+					Success:    true,
+					ReadyPct:   100,
+					ChosenMode: "direct",
+					Headline:   "Готовность: 100%",
 				},
 			}
 		},
 	}
 	ctl2 := newController(s)
 	ctl2.persist = func(settings) error { return nil }
-	if !chkNoCooldown.startAuto(ctl2) {
+	v2 := newView(ctl2, &pinger{}, chkConflict, nil, func() {})
+	v2.foreignTunnel = "Zapret (winws.exe)"
+	v2.closeConflictFn = func() conflictCleanupReport {
+		closeCalled = true
+		return conflictCleanupReport{Closed: []string{"Zapret (winws.exe)"}, Remaining: ""}
+	}
+
+	render2 := func() {
+		ops := new(op.Ops)
+		gtx := connectionTestContext(router, ops)
+		gtx.Constraints = layout.Exact(image.Pt(680, 900))
+		v2.mainTab(gtx)
+		router.Frame(ops)
+	}
+
+	if !chkConflict.startAuto(ctl2) {
 		t.Fatal("failed to start conflict check")
 	}
 	deadline = time.Now().Add(2 * time.Second)
 	for time.Now().Before(deadline) {
-		snap, wait := chkNoCooldown.autoState()
+		snap, wait := chkConflict.autoState()
 		if !snap.Running && snap.Result != nil {
 			if wait > 0 || !strings.Contains(snap.Result.Headline, "Zapret") {
 				t.Fatalf("unexpected conflict cooldown/result: wait=%v res=%+v", wait, snap.Result)
 			}
+			break
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+
+	// Render conflict screen and click "Пропустить" to run immediately with skipConflict=true.
+	render2()
+	v2.autoSkipConflictBtn.Click()
+	render2()
+	deadline = time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		render2()
+		snap, _ := chkConflict.autoState()
+		if !snap.Running && snap.Result != nil && snap.Result.Success {
+			break
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	if !skipObserved {
+		t.Fatal("expected Clicking Пропустить to re-run auto-setup with skipConflict=true")
+	}
+
+	// Also verify "Закрыть ... и продолжить" invokes cleanup and clears conflict state.
+	v3 := newView(ctl2, &pinger{}, chkConflict, nil, func() {})
+	v3.foreignTunnel = "Zapret (winws.exe)"
+	closeCalled = false
+	v3.closeConflictFn = func() conflictCleanupReport {
+		closeCalled = true
+		return conflictCleanupReport{Closed: []string{"Zapret (winws.exe)"}, Remaining: ""}
+	}
+	chkConflict.mu.Lock()
+	chkConflict.auto.Result = &autoSetupResult{Conflict: "Zapret (winws.exe)", Headline: "Закройте Zapret (winws.exe) перед автонастройкой"}
+	chkConflict.mu.Unlock()
+	render3 := func() {
+		ops := new(op.Ops)
+		gtx := connectionTestContext(router, ops)
+		gtx.Constraints = layout.Exact(image.Pt(680, 900))
+		v3.mainTab(gtx)
+		router.Frame(ops)
+	}
+	render3()
+	v3.autoCloseConflictBtn.Click()
+	render3()
+	deadline = time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		render3()
+		snap, _ := chkConflict.autoState()
+		if closeCalled && v3.foreignTunnel == "" && !snap.Running && snap.Result != nil && snap.Result.Success {
 			return
 		}
 		time.Sleep(5 * time.Millisecond)
 	}
-	t.Fatal("timeout waiting for conflict auto-setup")
+	t.Fatalf("expected autoCloseConflictBtn to clean up and auto-continue; closeCalled=%v foreign=%q", closeCalled, v3.foreignTunnel)
 }

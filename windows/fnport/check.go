@@ -91,7 +91,7 @@ type checker struct {
 	runFn    func(settings) *checkResult
 
 	auto   autoSetupSnapshot
-	autoFn func(context.Context, settings, bool, autoSetupProgress) autoSetupOutcome
+	autoFn func(context.Context, settings, bool, bool, autoSetupProgress) autoSetupOutcome
 }
 
 func (k *checker) state() (bool, []string, *checkResult, time.Duration) {
