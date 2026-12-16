@@ -412,10 +412,17 @@ func (p *prober) learn(results []int) {
 	}
 	p.fakeTries += tried
 	p.fakeGood += good
-	if p.fakeTries >= fakeTrial && p.fakeGood <= 1 && len(p.fakes) > 1 {
+	threshold := fakeTrial
+	if p.fakeGood == 0 && !time.Now().Before(p.searchAfter) && p.pendingTTL == nil {
+		// TTL search on the current fake already failed/exhausted recently; move to a spare faster.
+		threshold = fakeTrial / 2
+	}
+	if p.fakeTries >= threshold && p.fakeGood <= 1 && len(p.fakes) > 1 {
 		p.fmu.Lock()
 		old := p.fakes[p.fakeIdx].Name
 		p.fakeIdx = (p.fakeIdx + 1) % len(p.fakes)
+		p.pendingTTL = nil
+		p.searchAfter = time.Time{}
 		p.fmu.Unlock()
 		logf("фейк %s здесь не работает (%d из %d проб прошли), переключаюсь на %s",
 			old, p.fakeGood, p.fakeTries, p.fakes[p.fakeIdx].Name)

@@ -722,8 +722,9 @@ func (t *tcpRelay) blockedRecently(name string) bool {
 	return ok && time.Since(v.(time.Time)) < 10*time.Minute
 }
 
-// writeHelloDirect sends the TLS ClientHello directly, optionally splitting it across multiple
-// TCP segments (byte 2 and inside SNI when present) to bypass packet-boundary DPI inspection.
+// writeHelloDirect sends the TLS ClientHello directly. With splitTLS enabled,
+// a single TLS Handshake record is rewritten into two valid TLS records split inside the SNI
+// (plus TCP segmentation on the first header) to defeat both TCP and record-boundary DPI.
 func writeHelloDirect(c net.Conn, hello []byte, splitTLS bool, sni string) error {
 	if len(hello) == 0 {
 		return nil
@@ -735,13 +736,31 @@ func writeHelloDirect(c net.Conn, hello []byte, splitTLS bool, sni string) error
 	if tc, ok := c.(*net.TCPConn); ok {
 		_ = tc.SetNoDelay(true)
 	}
-	parts := [][]byte{hello[:2], hello[2:]}
+	cut := -1
 	if sni != "" {
-		if cut := bytes.Index(hello, []byte(sni)); cut > 2 {
-			mid := cut + len(sni)/2
-			if mid > 2 && mid < len(hello) {
-				parts = [][]byte{hello[:2], hello[2:mid], hello[mid:]}
+		if idx := bytes.Index(hello, []byte(sni)); idx >= 5 {
+			mid := idx + len(sni)/2
+			if mid > 5 && mid < len(hello) {
+				cut = mid
 			}
+		}
+	}
+	var parts [][]byte
+	if hello[0] == 22 && len(hello) > 9 && 5+(int(hello[3])<<8|int(hello[4])) == len(hello) {
+		if cut <= 5 || cut >= len(hello) {
+			cut = 5 + (len(hello)-5)/2
+		}
+		rec := func(body []byte) []byte {
+			return append([]byte{hello[0], hello[1], hello[2], byte(len(body) >> 8), byte(len(body))}, body...)
+		}
+		firstRec := rec(hello[5:cut])
+		secondRec := rec(hello[cut:])
+		parts = [][]byte{firstRec[:2], firstRec[2:], secondRec}
+	} else {
+		if cut > 2 {
+			parts = [][]byte{hello[:2], hello[2:cut], hello[cut:]}
+		} else {
+			parts = [][]byte{hello[:2], hello[2:]}
 		}
 	}
 	for i, part := range parts {

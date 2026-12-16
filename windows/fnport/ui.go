@@ -1063,7 +1063,7 @@ func (v *view) countersCard(gtx C) D {
 		return colText
 	}
 	return v.card(gtx, func(gtx C) D {
-		return layout.Flex{Axis: layout.Vertical}.Layout(gtx,
+		kids := []layout.FlexChild{
 			layout.Rigid(bold(v.label(14, colText, "За этот запуск")).Layout),
 			vspace(10),
 			layout.Rigid(func(gtx C) D {
@@ -1072,7 +1072,17 @@ func (v *view) countersCard(gtx C) D {
 					stat(fmt.Sprintf("%d / %d", s.Good, s.Tested), "годных портов / проверено", colText),
 					stat(fmt.Sprint(s.Frozen), "замёрзло", warnIf(s.Frozen)),
 					stat(fmt.Sprint(s.Remaps), "переводов на новый порт", warnIf(s.Remaps)))
-			}))
+			}),
+		}
+		if s.Tested >= 16 && s.Good == 0 && (s.Frozen > 0 || s.NoGood > 0) {
+			cs := v.ctl.settings().Connection
+			hint := "Прямые порты замораживаются (0 годных): запустите «Настройки → Проверка провайдера» или включите WARP / свой ВПН в «Подключениях»."
+			if cs.Enabled && (!cs.tunnelsAllIPv4() || cs.BypassGames) {
+				hint = "Прямые порты замораживаются (0 годных): запустите «Настройки → Проверка провайдера» или выберите профиль «Всё в ВПН + обход РФ» (без «Игры напрямую»)."
+			}
+			kids = append(kids, vspace(10), layout.Rigid(v.label(12, colYellow, hint).Layout))
+		}
+		return layout.Flex{Axis: layout.Vertical}.Layout(gtx, kids...)
 	})
 }
 

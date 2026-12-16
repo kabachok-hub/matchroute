@@ -390,8 +390,23 @@ func (b *winDNSBroker) refreshServiceRoutes(ctx context.Context, tunnelReady boo
 	if tunnelReady {
 		b.refreshDomains(ctx, b.router.domainNames())
 	}
-	if s.YouTube {
-		resolveGroup("extra", youtubeDomains, true)
+	if !s.AllIPv4 {
+		presetWarmups := []struct {
+			enabled bool
+			domains []string
+		}{
+			{s.YouTube, youtubeDomains},
+			{s.Telegram, telegramDomains[:min(5, len(telegramDomains))]},
+			{s.Twitch, twitchDomains[:min(4, len(twitchDomains))]},
+			{s.AI, aiDomains[:min(6, len(aiDomains))]},
+			{s.Steam, steamDomains[:min(4, len(steamDomains))]},
+			{s.Spotify, spotifyDomains[:min(4, len(spotifyDomains))]},
+		}
+		for _, p := range presetWarmups {
+			if p.enabled {
+				resolveGroup("extra", p.domains, true)
+			}
+		}
 	}
 	if !s.AllIPv4 && len(s.Games) > 0 {
 		if gd := gameDomains(s.Games); len(gd) > 0 {

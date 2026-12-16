@@ -2,8 +2,13 @@ package main
 
 import (
 	"context"
+	"crypto/ecdsa"
+	"crypto/elliptic"
+	"crypto/rand"
 	"crypto/tls"
+	"crypto/x509"
 	"io"
+	"math/big"
 	"net"
 	"net/netip"
 	"strings"
@@ -174,46 +179,179 @@ func TestTryDirect(t *testing.T) {
 }
 
 func TestWriteHelloDirectSplitsTLSRecord(t *testing.T) {
-	a, b := net.Pipe()
-	defer a.Close()
-	defer b.Close()
+	t.Run("tls record split inside SNI", func(t *testing.T) {
+		a, b := net.Pipe()
+		defer a.Close()
+		defer b.Close()
 
-	hello := append([]byte{22, 3, 1, 0, 40}, []byte("aaaaaaaabbbbwww.youtube.comcccccccdddddd")...)
-	var chunks [][]byte
-	done := make(chan struct{})
-	go func() {
-		defer close(done)
-		buf := make([]byte, 256)
-		for {
-			n, err := b.Read(buf)
-			if n > 0 {
-				chunks = append(chunks, append([]byte(nil), buf[:n]...))
+		hello := append([]byte{22, 3, 1, 0, 40}, []byte("aaaaaaaabbbbwww.youtube.comcccccccdddddd")...)
+		var chunks [][]byte
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			buf := make([]byte, 256)
+			for {
+				n, err := b.Read(buf)
+				if n > 0 {
+					chunks = append(chunks, append([]byte(nil), buf[:n]...))
+				}
+				if err != nil {
+					return
+				}
 			}
-			if err != nil {
+		}()
+
+		if err := writeHelloDirect(a, hello, true, "www.youtube.com"); err != nil {
+			t.Fatal(err)
+		}
+		a.Close()
+		<-done
+
+		if len(chunks) < 3 {
+			t.Fatalf("expected SNI-split ClientHello across >=3 writes, got %d", len(chunks))
+		}
+		if len(chunks[0]) != 2 {
+			t.Fatalf("first segment len = %d, want 2", len(chunks[0]))
+		}
+		var joined []byte
+		for _, ch := range chunks {
+			joined = append(joined, ch...)
+		}
+		if len(joined) != len(hello)+5 {
+			t.Fatalf("split record wire length = %d, want %d (two TLS records)", len(joined), len(hello)+5)
+		}
+		var payloads [][]byte
+		for off := 0; off < len(joined); {
+			if off+5 > len(joined) {
+				t.Fatalf("truncated TLS record header at %d", off)
+			}
+			if joined[off] != 22 || joined[off+1] != 3 || joined[off+2] != 1 {
+				t.Fatalf("unexpected TLS record header %v at %d", joined[off:off+5], off)
+			}
+			recLen := int(joined[off+3])<<8 | int(joined[off+4])
+			if recLen == 0 || off+5+recLen > len(joined) {
+				t.Fatalf("invalid TLS record len %d at %d", recLen, off)
+			}
+			payloads = append(payloads, joined[off+5:off+5+recLen])
+			off += 5 + recLen
+		}
+		if len(payloads) != 2 {
+			t.Fatalf("got %d TLS records, want 2", len(payloads))
+		}
+		if !strings.HasSuffix(string(payloads[0]), "www.you") || !strings.HasPrefix(string(payloads[1]), "tube.com") {
+			t.Fatalf("record split did not bisect SNI: rec1=%q rec2=%q", payloads[0], payloads[1])
+		}
+		if got := append(append([]byte(nil), payloads[0]...), payloads[1]...); string(got) != string(hello[5:]) {
+			t.Fatalf("reassembled TLS payload mismatch: got %q", got)
+		}
+	})
+
+	t.Run("non-record payload falls back to TCP split", func(t *testing.T) {
+		a, b := net.Pipe()
+		defer a.Close()
+		defer b.Close()
+
+		raw := []byte("plain-payload-www.youtube.com-tail")
+		var chunks [][]byte
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			buf := make([]byte, 256)
+			for {
+				n, err := b.Read(buf)
+				if n > 0 {
+					chunks = append(chunks, append([]byte(nil), buf[:n]...))
+				}
+				if err != nil {
+					return
+				}
+			}
+		}()
+
+		if err := writeHelloDirect(a, raw, true, "www.youtube.com"); err != nil {
+			t.Fatal(err)
+		}
+		a.Close()
+		<-done
+
+		if len(chunks) < 3 || len(chunks[0]) != 2 {
+			t.Fatalf("expected >=3 chunks with 2-byte head, got %d chunks", len(chunks))
+		}
+		var joined []byte
+		for _, ch := range chunks {
+			joined = append(joined, ch...)
+		}
+		if string(joined) != string(raw) {
+			t.Fatalf("TCP fallback bytes mismatch: got %q", joined)
+		}
+	})
+
+	t.Run("real TLS server accepts two-record ClientHello", func(t *testing.T) {
+		key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+		if err != nil {
+			t.Fatal(err)
+		}
+		tmpl := &x509.Certificate{
+			SerialNumber: big.NewInt(1),
+			DNSNames:     []string{"example.com"},
+			NotBefore:    time.Now().Add(-time.Hour),
+			NotAfter:     time.Now().Add(time.Hour),
+			KeyUsage:     x509.KeyUsageDigitalSignature,
+			ExtKeyUsage:  []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},
+		}
+		der, err := x509.CreateCertificate(rand.Reader, tmpl, tmpl, &key.PublicKey, key)
+		if err != nil {
+			t.Fatal(err)
+		}
+		serverCfg := &tls.Config{Certificates: []tls.Certificate{{Certificate: [][]byte{der}, PrivateKey: key}}}
+
+		cConn, sConn := net.Pipe()
+		defer cConn.Close()
+		defer sConn.Close()
+
+		errCh := make(chan error, 1)
+		go func() {
+			ts := tls.Server(sConn, serverCfg)
+			if err := ts.Handshake(); err != nil {
+				errCh <- err
 				return
 			}
+			_, err := ts.Write([]byte("ok"))
+			errCh <- err
+		}()
+
+		tc := tls.Client(&splitHelloTestConn{Conn: cConn, sni: "example.com"}, &tls.Config{
+			ServerName:         "example.com",
+			InsecureSkipVerify: true,
+		})
+		if err := tc.Handshake(); err != nil {
+			t.Fatalf("client handshake over split records failed: %v", err)
 		}
-	}()
+		buf := make([]byte, 2)
+		if _, err := io.ReadFull(tc, buf); err != nil || string(buf) != "ok" {
+			t.Fatalf("post-handshake read = (%q, %v), want ok", buf, err)
+		}
+		if err := <-errCh; err != nil {
+			t.Fatalf("server error: %v", err)
+		}
+	})
+}
 
-	if err := writeHelloDirect(a, hello, true, "www.youtube.com"); err != nil {
-		t.Fatal(err)
-	}
-	a.Close()
-	<-done
+type splitHelloTestConn struct {
+	net.Conn
+	sni      string
+	didHello bool
+}
 
-	if len(chunks) < 3 {
-		t.Fatalf("expected SNI-split ClientHello across >=3 writes, got %d", len(chunks))
+func (s *splitHelloTestConn) Write(p []byte) (int, error) {
+	if !s.didHello && len(p) > 0 && p[0] == 22 {
+		s.didHello = true
+		if err := writeHelloDirect(s.Conn, p, true, s.sni); err != nil {
+			return 0, err
+		}
+		return len(p), nil
 	}
-	if len(chunks[0]) != 2 {
-		t.Fatalf("first segment len = %d, want 2", len(chunks[0]))
-	}
-	var joined []byte
-	for _, ch := range chunks {
-		joined = append(joined, ch...)
-	}
-	if string(joined) != string(hello) {
-		t.Fatalf("reassembled hello mismatch: got %q", joined)
-	}
+	return s.Conn.Write(p)
 }
 
 // a stop inside a TLS record is a freeze, a stop between records is not

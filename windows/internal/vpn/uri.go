@@ -17,6 +17,8 @@ import (
 var CoreOutbounds = map[string]bool{
 	"vless":       true,
 	"hysteria2":   true,
+	"anytls":      true,
+	"tuic":        true,
 	"shadowsocks": true,
 	"trojan":      true,
 	"socks":       true,
@@ -46,6 +48,10 @@ func ProtocolLabel(proto string) string {
 		return "VLESS"
 	case "hysteria2":
 		return "Hysteria 2"
+	case "anytls":
+		return "AnyTLS"
+	case "tuic":
+		return "TUIC v5"
 	case "shadowsocks":
 		return "Shadowsocks"
 	case "trojan":
@@ -64,6 +70,10 @@ func ProtocolShortBadge(proto string) string {
 		return "VLESS"
 	case "hysteria2":
 		return "HY2"
+	case "anytls":
+		return "ANYTLS"
+	case "tuic":
+		return "TUIC"
 	case "shadowsocks":
 		return "SS"
 	case "trojan":
@@ -95,6 +105,10 @@ func DetectInputKind(text string) string {
 		return "vless"
 	case strings.HasPrefix(lower, "hy2://"), strings.HasPrefix(lower, "hysteria2://"):
 		return "hysteria2"
+	case strings.HasPrefix(lower, "anytls://"):
+		return "anytls"
+	case strings.HasPrefix(lower, "tuic://"):
+		return "tuic"
 	case strings.HasPrefix(lower, "ss://"):
 		return "shadowsocks"
 	case strings.HasPrefix(lower, "trojan://"):
@@ -157,7 +171,7 @@ func ValidateOutboundObject(obj map[string]any, iface string) (string, error) {
 	}
 	typ, _ := obj["type"].(string)
 	if !CoreOutbounds[typ] {
-		return "", errors.New("поддерживаются профили VLESS, Hysteria 2, Shadowsocks, Trojan и SOCKS5")
+		return "", errors.New("поддерживаются профили VLESS, Hysteria 2, AnyTLS, TUIC v5, Shadowsocks, Trojan и SOCKS5")
 	}
 	server, _ := obj["server"].(string)
 	if strings.TrimSpace(server) == "" {
@@ -222,6 +236,10 @@ func ImportProfile(text string, required bool) (raw json.RawMessage, protocol st
 		return parseVLESSURI(text)
 	case strings.HasPrefix(lower, "hy2://"), strings.HasPrefix(lower, "hysteria2://"):
 		return parseHysteria2URI(text)
+	case strings.HasPrefix(lower, "anytls://"):
+		return parseAnyTLSURI(text)
+	case strings.HasPrefix(lower, "tuic://"):
+		return parseTUICURI(text)
 	case strings.HasPrefix(lower, "ss://"):
 		return parseShadowsocksURI(text)
 	case strings.HasPrefix(lower, "trojan://"):
@@ -229,7 +247,7 @@ func ImportProfile(text string, required bool) (raw json.RawMessage, protocol st
 	case strings.HasPrefix(lower, "socks5://"), strings.HasPrefix(lower, "socks://"):
 		return parseSOCKSURI(text)
 	case strings.Contains(text, "://"):
-		return nil, "", "", errors.New("поддерживаются ссылки vless://, hy2://, ss://, trojan://, socks5:// и подписки https://")
+		return nil, "", "", errors.New("поддерживаются ссылки vless://, hy2://, anytls://, tuic://, ss://, trojan://, socks5:// и подписки https://")
 	default:
 		return parseSingleOutboundJSON(text)
 	}
@@ -310,6 +328,16 @@ func queryBool(q url.Values, keys ...string) bool {
 	return false
 }
 
+func splitCommaList(raw string) []string {
+	var list []string
+	for _, part := range strings.Split(raw, ",") {
+		if p := strings.TrimSpace(part); p != "" {
+			list = append(list, p)
+		}
+	}
+	return list
+}
+
 func buildTLSOptions(host string, q url.Values, defaultSec string) (map[string]any, error) {
 	sec := strings.ToLower(strings.TrimSpace(q.Get("security")))
 	if sec == "" {
@@ -331,16 +359,8 @@ func buildTLSOptions(host string, q url.Values, defaultSec string) (map[string]a
 			sni = host
 		}
 		tlsObj["server_name"] = sni
-		if alpn := q.Get("alpn"); alpn != "" {
-			var list []string
-			for _, part := range strings.Split(alpn, ",") {
-				if p := strings.TrimSpace(part); p != "" {
-					list = append(list, p)
-				}
-			}
-			if len(list) > 0 {
-				tlsObj["alpn"] = list
-			}
+		if list := splitCommaList(q.Get("alpn")); len(list) > 0 {
+			tlsObj["alpn"] = list
 		}
 		fp := strings.TrimSpace(q.Get("fp"))
 		if sec == "reality" && fp == "" {
@@ -360,8 +380,15 @@ func buildTLSOptions(host string, q url.Values, defaultSec string) (map[string]a
 				"short_id":   strings.TrimSpace(q.Get("sid")),
 			}
 		}
-		if queryBool(q, "allowInsecure", "insecure") {
+		if queryBool(q, "allowInsecure", "insecure", "allow_insecure") {
 			tlsObj["insecure"] = true
+		}
+		if queryBool(q, "fragment") {
+			tlsObj["fragment"] = true
+			tlsObj["fragment_fallback_delay"] = "500ms"
+		}
+		if queryBool(q, "record_fragment", "recordFragment") {
+			tlsObj["record_fragment"] = true
 		}
 		return tlsObj, nil
 	default:
@@ -460,10 +487,12 @@ func parseVLESSURI(text string) (json.RawMessage, string, string, error) {
 	}
 	allowedParams := map[string]bool{
 		"encryption": true, "security": true, "sni": true, "peer": true, "fp": true,
-		"pbk": true, "sid": true, "spx": true, "type": true, "host": true,
+		"pbk": true, "sid": true, "spx": true, "spiderX": true, "type": true, "host": true,
 		"path": true, "ed": true, "serviceName": true, "mode": true, "authority": true,
 		"alpn": true, "flow": true, "headerType": true, "allowInsecure": true,
-		"insecure": true, "packetEncoding": true, "packet_encoding": true,
+		"insecure": true, "allow_insecure": true, "packetEncoding": true, "packet_encoding": true,
+		"fragment": true, "record_fragment": true, "recordFragment": true,
+		"pqv": true, "extra": true, "ech": true,
 	}
 	for k, vals := range q {
 		if !allowedParams[k] || len(vals) != 1 {
@@ -793,6 +822,125 @@ func parseTrojanURI(text string) (json.RawMessage, string, string, error) {
 	return b, "trojan", unescapeFragment(u.Fragment), nil
 }
 
+func parseAnyTLSURI(text string) (json.RawMessage, string, string, error) {
+	fail := func() (json.RawMessage, string, string, error) {
+		return nil, "", "", errors.New("некорректная ссылка AnyTLS")
+	}
+	u, err := url.Parse(text)
+	if err != nil || u.User == nil {
+		return fail()
+	}
+	password := u.User.Username()
+	if pass, ok := u.User.Password(); ok {
+		password += ":" + pass
+	}
+	if password == "" {
+		return fail()
+	}
+	host, port, err := parseHostPort(u, 443)
+	if err != nil {
+		return fail()
+	}
+	q, err := url.ParseQuery(u.RawQuery)
+	if err != nil {
+		return fail()
+	}
+	tlsObj, err := buildTLSOptions(host, q, "tls")
+	if err != nil {
+		return fail()
+	}
+	if tlsObj == nil {
+		tlsObj = map[string]any{"enabled": true, "server_name": host}
+	}
+	out := map[string]any{
+		"type":        "anytls",
+		"server":      host,
+		"server_port": port,
+		"password":    password,
+		"tls":         tlsObj,
+	}
+	b, err := json.Marshal(out)
+	if err != nil {
+		return fail()
+	}
+	return b, "anytls", unescapeFragment(u.Fragment), nil
+}
+
+func parseTUICURI(text string) (json.RawMessage, string, string, error) {
+	fail := func() (json.RawMessage, string, string, error) {
+		return nil, "", "", errors.New("некорректная ссылка TUIC v5")
+	}
+	u, err := url.Parse(text)
+	if err != nil || u.User == nil {
+		return fail()
+	}
+	uuid := u.User.Username()
+	if uuid == "" {
+		return fail()
+	}
+	password, _ := u.User.Password()
+	host, port, err := parseHostPort(u, 443)
+	if err != nil {
+		return fail()
+	}
+	q, err := url.ParseQuery(u.RawQuery)
+	if err != nil {
+		return fail()
+	}
+	if password == "" {
+		password = q.Get("password")
+	}
+	tlsObj, err := buildTLSOptions(host, q, "tls")
+	if err != nil {
+		return fail()
+	}
+	if tlsObj == nil {
+		tlsObj = map[string]any{"enabled": true, "server_name": host}
+	}
+	if _, ok := tlsObj["alpn"]; !ok {
+		tlsObj["alpn"] = []string{"h3"}
+	}
+	cc := strings.ToLower(strings.TrimSpace(q.Get("congestion_control")))
+	if cc == "" {
+		cc = strings.ToLower(strings.TrimSpace(q.Get("congestion")))
+	}
+	switch cc {
+	case "", "bbr", "cubic", "new_reno":
+	default:
+		return fail()
+	}
+	udpMode := strings.ToLower(strings.TrimSpace(q.Get("udp_relay_mode")))
+	switch udpMode {
+	case "", "native", "quic":
+	default:
+		return fail()
+	}
+	out := map[string]any{
+		"type":        "tuic",
+		"server":      host,
+		"server_port": port,
+		"uuid":        uuid,
+		"tls":         tlsObj,
+	}
+	if password != "" {
+		out["password"] = password
+	}
+	if cc != "" {
+		out["congestion_control"] = cc
+	}
+	if udpMode != "" {
+		out["udp_relay_mode"] = udpMode
+	}
+	if queryBool(q, "zero_rtt_handshake", "zero_rtt") {
+		out["zero_rtt_handshake"] = true
+	}
+	b, err := json.Marshal(out)
+	if err != nil {
+		return fail()
+	}
+	return b, "tuic", unescapeFragment(u.Fragment), nil
+}
+
 func parseSOCKSURI(text string) (json.RawMessage, string, string, error) {
 	fail := func() (json.RawMessage, string, string, error) {
 		return nil, "", "", errors.New("некорректная ссылка SOCKS5")
@@ -906,7 +1054,7 @@ func ExtractServerEndpoint(protocol string, raw json.RawMessage, final string) (
 	if typ == "" {
 		typ = protocol
 	}
-	isUDP := typ == "hysteria2" || typ == "wireguard" || typ == "amneziawg"
+	isUDP := typ == "hysteria2" || typ == "tuic" || typ == "wireguard" || typ == "amneziawg"
 	if tr, isMap := target["transport"].(map[string]any); isMap {
 		if trType, _ := tr["type"].(string); trType == "quic" {
 			isUDP = true

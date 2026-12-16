@@ -1315,12 +1315,12 @@ func (v *view) vpnModePanel(gtx C) D {
 	}
 	text := strings.TrimSpace(cv.config.Text())
 	kind := vpn.DetectInputKind(text)
-	headerLabel := "Ссылка vless://, hy2://, ss://, trojan://, socks5:// или подписка https://"
+	headerLabel := "Ссылка vless://, hy2://, anytls://, tuic://, ss://, trojan://, socks5:// или подписка https://"
 	canSinglePing := false
 	switch kind {
 	case "subscription":
 		headerLabel = "Ссылка подписки"
-	case "vless", "hysteria2", "shadowsocks", "trojan", "socks":
+	case "vless", "hysteria2", "anytls", "tuic", "shadowsocks", "trojan", "socks":
 		headerLabel = "Профиль · " + vpn.ProtocolLabel(kind)
 		canSinglePing = true
 	case "json":
@@ -1370,7 +1370,7 @@ func (v *view) vpnModePanel(gtx C) D {
 		}),
 		vspace(6),
 		layout.Rigid(func(gtx C) D {
-			return v.field(gtx, &cv.config, "https://… или vless://… , hy2://… , ss://… , trojan://… , socks5://…", 1)
+			return v.field(gtx, &cv.config, "https://… или vless://, hy2://, anytls://, tuic://, ss://, trojan://, socks5://", 1)
 		}),
 	}
 

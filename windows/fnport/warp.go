@@ -50,13 +50,15 @@ type warpSettings struct {
 
 	// fnport's fake before the tunnel's first packet to an endpoint, at the fake's TTL: the TSPU
 	// freezes UDP to Cloudflare as to AWS, after the handshake and a few packets
-	fake          []byte
-	fakeTTL       int
-	preferredFake string     // configured fake name (used first for I1 fallback)
-	exclusive     bool       // custom AWG headers require exclusive use of process-global library state
-	servicesOff   bool       // tunnel for selected processes only; Epic rules disabled
-	ttlNow        func() int // the engine's TTL as it moves; nil = fakeTTL
-	ctx           context.Context
+	fake              []byte
+	fakeTTL           int
+	preferredFake     string // configured fake name (used first for I1 fallback)
+	maxProbeEndpoints int    // 0 = default 16 endpoints
+	onStage           func(string)
+	exclusive         bool       // custom AWG headers require exclusive use of process-global library state
+	servicesOff       bool       // tunnel for selected processes only; Epic rules disabled
+	ttlNow            func() int // the engine's TTL as it moves; nil = fakeTTL
+	ctx               context.Context
 }
 
 func (w warpSettings) effective() warpSettings {
@@ -604,6 +606,7 @@ func quicI1Candidates(preferred string) []quicFakeCandidate {
 
 type warpAttempt struct {
 	label string
+	stage string
 	ws    warpSettings
 }
 
@@ -616,20 +619,25 @@ func warpFallbackAttempts(ws warpSettings, cands []quicFakeCandidate) []warpAtte
 	seen := map[string]bool{
 		fmt.Sprintf("%d|%d|%d|%d|%s", base.MTU, base.Jc, base.Jmin, base.Jmax, base.I1): true,
 	}
-	add := func(label string, cand warpSettings) {
+	add := func(label, stage string, cand warpSettings) {
 		eff := cand.effective()
 		key := fmt.Sprintf("%d|%d|%d|%d|%s", eff.MTU, eff.Jc, eff.Jmin, eff.Jmax, eff.I1)
 		if seen[key] {
 			return
 		}
 		seen[key] = true
-		attempts = append(attempts, warpAttempt{label: label, ws: eff})
+		eff.maxProbeEndpoints = 8
+		attempts = append(attempts, warpAttempt{label: label, stage: stage, ws: eff})
 	}
 
 	if ws.I1 == "" && len(cands) > 0 {
 		tryWS := ws
 		tryWS.I1 = cands[0].i1
-		add(fmt.Sprintf("приманка QUIC %s перед рукопожатием", fakes.Label(cands[0].name)), tryWS)
+		add(
+			fmt.Sprintf("приманка QUIC %s перед рукопожатием", fakes.Label(cands[0].name)),
+			fmt.Sprintf("ищет выход (приманка QUIC %s)…", fakes.Label(cands[0].name)),
+			tryWS,
+		)
 	}
 
 	if !ws.StrongObfuscation || ws.MTU == 0 || ws.MTU > 1200 {
@@ -640,9 +648,17 @@ func warpFallbackAttempts(ws warpSettings, cands []quicFakeCandidate) []warpAtte
 		}
 		if adapt.I1 == "" && len(cands) > 0 {
 			adapt.I1 = cands[0].i1
-			add(fmt.Sprintf("усиленная маскировка + MTU %d + приманка QUIC %s", adapt.MTU, fakes.Label(cands[0].name)), adapt)
+			add(
+				fmt.Sprintf("усиленная маскировка + MTU %d + приманка QUIC %s", adapt.MTU, fakes.Label(cands[0].name)),
+				"ищет выход (усиленная маскировка + MTU 1200)…",
+				adapt,
+			)
 		} else {
-			add(fmt.Sprintf("усиленная маскировка + MTU %d", adapt.MTU), adapt)
+			add(
+				fmt.Sprintf("усиленная маскировка + MTU %d", adapt.MTU),
+				"ищет выход (усиленная маскировка + MTU 1200)…",
+				adapt,
+			)
 		}
 	}
 
@@ -654,7 +670,11 @@ func warpFallbackAttempts(ws warpSettings, cands []quicFakeCandidate) []warpAtte
 				tryWS.MTU = 1200
 			}
 			tryWS.I1 = c.i1
-			add(fmt.Sprintf("усиленная маскировка + MTU %d + приманка QUIC %s", tryWS.MTU, fakes.Label(c.name)), tryWS)
+			add(
+				fmt.Sprintf("усиленная маскировка + MTU %d + приманка QUIC %s", tryWS.MTU, fakes.Label(c.name)),
+				fmt.Sprintf("ищет выход (усиленная + QUIC %s)…", fakes.Label(c.name)),
+				tryWS,
+			)
 		}
 	}
 	return attempts
@@ -674,6 +694,9 @@ func startWarpWithPlan(ws warpSettings, connect func(warpSettings) (*warpTunnel,
 	for _, att := range warpFallbackAttempts(ws, quicI1Candidates(ws.preferredFake)) {
 		if ws.ctx != nil && ws.ctx.Err() != nil {
 			break
+		}
+		if ws.onStage != nil && att.stage != "" {
+			ws.onStage(att.stage)
 		}
 		logf("WARP: стандартная попытка не удалась, пробую (%s)", att.label)
 		w, err = connect(att.ws)
@@ -756,7 +779,7 @@ func startWarpWith(ws warpSettings) (*warpTunnel, error) {
 		ctx = context.Background()
 	}
 	ws = ws.effective()
-	return selectWarpExitWithOptions(ctx, warpEndpoints(ws.Endpoint), warpCompareWindow, ws.AllowNL,
+	return selectWarpExitWithLimit(ctx, warpEndpoints(ws.Endpoint), warpCompareWindow, ws.AllowNL, ws.maxProbeEndpoints,
 		func(ctx context.Context, ep string) (*warpTunnel, time.Duration, string, error) {
 			return probeEndpoint(ctx, ws, ep)
 		})
@@ -769,6 +792,14 @@ func selectWarpExit(ctx context.Context, endpoints []string, window time.Duratio
 
 func selectWarpExitWithOptions(ctx context.Context, endpoints []string, window time.Duration, allowNL bool,
 	probe func(context.Context, string) (*warpTunnel, time.Duration, string, error)) (*warpTunnel, error) {
+	return selectWarpExitWithLimit(ctx, endpoints, window, allowNL, 16, probe)
+}
+
+func selectWarpExitWithLimit(ctx context.Context, endpoints []string, window time.Duration, allowNL bool, maxEndpoints int,
+	probe func(context.Context, string) (*warpTunnel, time.Duration, string, error)) (*warpTunnel, error) {
+	if maxEndpoints <= 0 {
+		maxEndpoints = 16
+	}
 	probeCtx := ctx
 	var best *warpTunnel
 	var bestRTT time.Duration
@@ -777,7 +808,7 @@ func selectWarpExitWithOptions(ctx context.Context, endpoints []string, window t
 	preferred, excluded := 0, 0
 	eligibleSeen := false
 	for i, ep := range endpoints {
-		if probeCtx.Err() != nil || preferred >= 4 || i >= 16 {
+		if probeCtx.Err() != nil || preferred >= 4 || i >= maxEndpoints {
 			break
 		}
 		w, rtt, colo, setupErr := probe(probeCtx, ep)
@@ -1177,6 +1208,10 @@ func runWarp(ws warpSettings, t *tcpRelay) {
 func runWarpSession(ws warpSettings, t *tcpRelay,
 	lookup func(context.Context, string) []netip.Addr, connect func(warpSettings) (*warpTunnel, error)) {
 	ws.ctx = t.ctx
+	ws.onStage = func(stage string) {
+		t.state.Store(stage)
+		changes.Add(1)
+	}
 	names := ws.domains()
 	if ws.servicesOff {
 		names = nil

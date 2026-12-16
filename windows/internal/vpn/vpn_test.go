@@ -341,3 +341,85 @@ func TestExtractEndpointAndExitFormatting(t *testing.T) {
 		t.Fatalf("PingEndpoint failed: rtt=%v err=%v", rtt, err)
 	}
 }
+
+func TestV050ProtocolsAndTLSFragment(t *testing.T) {
+	// AnyTLS URI import + metadata + endpoint extraction
+	anyURI := "anytls://secretpass@any.example.com:8443?sni=any.example.com&fp=chrome&alpn=h2,http/1.1#NL%20AnyTLS"
+	if got := DetectInputKind(anyURI); got != "anytls" {
+		t.Fatalf("DetectInputKind(anytls) = %q, want anytls", got)
+	}
+	if ProtocolLabel("anytls") != "AnyTLS" || ProtocolShortBadge("anytls") != "ANYTLS" {
+		t.Fatalf("unexpected AnyTLS labels: %q / %q", ProtocolLabel("anytls"), ProtocolShortBadge("anytls"))
+	}
+	anyRaw, anyProto, anyName, err := ImportProfile(anyURI, true)
+	if err != nil || anyProto != "anytls" || anyName != "NL AnyTLS" {
+		t.Fatalf("ImportProfile(anytls) = (%q, %q, %v)", anyProto, anyName, err)
+	}
+	var anyObj map[string]any
+	if err := json.Unmarshal(anyRaw, &anyObj); err != nil {
+		t.Fatal(err)
+	}
+	if anyObj["type"] != "anytls" || anyObj["password"] != "secretpass" {
+		t.Fatalf("unexpected anytls outbound: %v", anyObj)
+	}
+	host, port, udpOnly, ok := ExtractServerEndpoint(anyProto, anyRaw, "")
+	if !ok || host != "any.example.com" || port != 8443 || udpOnly {
+		t.Fatalf("ExtractServerEndpoint(anytls) = (%v, %q, %d, %v)", ok, host, port, udpOnly)
+	}
+
+	// TUIC v5 URI import + metadata + udpOnly endpoint
+	tuicURI := "tuic://11111111-2222-3333-4444-555555555555:tuicpass@tuic.example.com:443?sni=tuic.example.com&congestion_control=bbr&udp_relay_mode=quic&zero_rtt_handshake=1&allow_insecure=1#FI%20TUIC"
+	if got := DetectInputKind(tuicURI); got != "tuic" {
+		t.Fatalf("DetectInputKind(tuic) = %q, want tuic", got)
+	}
+	if ProtocolLabel("tuic") != "TUIC v5" || ProtocolShortBadge("tuic") != "TUIC" {
+		t.Fatalf("unexpected TUIC labels: %q / %q", ProtocolLabel("tuic"), ProtocolShortBadge("tuic"))
+	}
+	tuicRaw, tuicProto, tuicName, err := ImportProfile(tuicURI, true)
+	if err != nil || tuicProto != "tuic" || tuicName != "FI TUIC" {
+		t.Fatalf("ImportProfile(tuic) = (%q, %q, %v)", tuicProto, tuicName, err)
+	}
+	var tuicObj map[string]any
+	if err := json.Unmarshal(tuicRaw, &tuicObj); err != nil {
+		t.Fatal(err)
+	}
+	if tuicObj["type"] != "tuic" || tuicObj["congestion_control"] != "bbr" || tuicObj["udp_relay_mode"] != "quic" || tuicObj["zero_rtt_handshake"] != true {
+		t.Fatalf("unexpected tuic outbound: %v", tuicObj)
+	}
+	tuicTLS, _ := tuicObj["tls"].(map[string]any)
+	alpn, _ := tuicTLS["alpn"].([]any)
+	if len(alpn) != 1 || alpn[0] != "h3" || tuicTLS["insecure"] != true {
+		t.Fatalf("unexpected tuic TLS config: %v", tuicTLS)
+	}
+	host, port, udpOnly, ok = ExtractServerEndpoint(tuicProto, tuicRaw, "")
+	if !ok || host != "tuic.example.com" || port != 443 || !udpOnly {
+		t.Fatalf("ExtractServerEndpoint(tuic) = (%v, %q, %d, %v)", ok, host, port, udpOnly)
+	}
+
+	// VLESS TLS fragment / record_fragment + modern client params (pqv/extra/spiderX)
+	vlessFragURI := "vless://11111111-2222-3333-4444-555555555555@cdn.example.com:443?security=tls&sni=cdn.example.com&fragment=1&record_fragment=1&pqv=mlkem&spiderX=%2F#Frag"
+	vlessRaw, _, _, err := ImportProfile(vlessFragURI, true)
+	if err != nil {
+		t.Fatalf("ImportProfile(vless+fragment) failed: %v", err)
+	}
+	var vlessObj map[string]any
+	if err := json.Unmarshal(vlessRaw, &vlessObj); err != nil {
+		t.Fatal(err)
+	}
+	vlessTLS, _ := vlessObj["tls"].(map[string]any)
+	if vlessTLS["fragment"] != true || vlessTLS["fragment_fallback_delay"] != "500ms" || vlessTLS["record_fragment"] != true {
+		t.Fatalf("expected fragment + record_fragment on VLESS TLS, got %v", vlessTLS)
+	}
+
+	// Unknown params still rejected
+	if _, _, _, err := ImportProfile("vless://11111111-2222-3333-4444-555555555555@cdn.example.com:443?security=tls&sni=cdn.example.com&fragment=1&record_fragment=1&secret=bad#Frag", true); err == nil {
+		t.Fatal("expected rejection of unknown query parameter on VLESS")
+	}
+
+	// Subscription containing AnyTLS + TUIC + VLESS
+	sub := base64.StdEncoding.EncodeToString([]byte(anyURI + "\n" + tuicURI + "\n" + vlessFragURI))
+	nodes, skipped, err := ParseSubscription([]byte(sub))
+	if err != nil || len(nodes) != 3 || skipped != 0 {
+		t.Fatalf("ParseSubscription(v0.5.0) = (%d nodes, %d skipped, %v)", len(nodes), skipped, err)
+	}
+}
