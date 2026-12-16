@@ -3,7 +3,9 @@ package main
 import (
 	"bytes"
 	"context"
+	"crypto/rand"
 	"crypto/tls"
+	"encoding/binary"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -14,6 +16,7 @@ import (
 	"net/netip"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -21,6 +24,7 @@ import (
 
 	"github.com/YUNGSLXRD/fnport/windows/internal/awgnet"
 	"github.com/YUNGSLXRD/fnport/windows/internal/fakes"
+	"github.com/YUNGSLXRD/fnport/windows/internal/qos"
 	"github.com/YUNGSLXRD/fnport/windows/internal/vpn"
 	"github.com/YUNGSLXRD/fnport/windows/internal/wnet"
 	"github.com/amnezia-vpn/amneziawg-go/v3/conn"
@@ -308,6 +312,9 @@ type warpTunnel struct {
 	exitInfo  atomic.Value // string from exit()
 	exitKV    atomic.Value // [3]string: colo, loc, ip
 	lastRTT   atomic.Int64
+	udpRTT    atomic.Int64
+	udpJitter atomic.Int64
+	udpLoss   atomic.Int64
 	probing   atomic.Bool
 	bind      *physBind
 	conns     atomic.Int64
@@ -426,20 +433,13 @@ func probeEndpoint(ctx context.Context, ws warpSettings, ep string) (*warpTunnel
 			w.close()
 			return nil, 0, observedColo, nil
 		}
-		var best time.Duration
-		for i := 0; i < 3; i++ {
-			t0 := time.Now()
-			c, err := w.dialContext(ctx, netip.MustParseAddrPort("1.1.1.1:443"))
-			if err != nil {
-				continue
-			}
-			if d := time.Since(t0); best == 0 || d < best {
-				best = d
-			}
-			c.Close()
-		}
+		medRTT, spread, fails := measureWarpTCPRTTs(ctx, w)
 		why := "соединения с 1.1.1.1 не открываются"
-		if best > 0 {
+		if medRTT > 0 {
+			w.udpJitter.Store(int64(spread))
+			if fails > 0 {
+				w.udpLoss.Store(int64(fails * 100 / 3))
+			}
 			if ex := w.exitContext(ctx); ex != "" {
 				w.exitInfo.Store(ex)
 			}
@@ -452,8 +452,9 @@ func probeEndpoint(ctx context.Context, ws warpSettings, ep string) (*warpTunnel
 					return nil, 0, colo, nil
 				}
 				if why = w.bulk(ctx); why == "" && ctx.Err() == nil {
+					w.measureUDPQuality(ctx)
 					w.endpoint.Store(ep)
-					return w, best, colo, nil
+					return w, medRTT, colo, nil
 				}
 			}
 		}
@@ -688,6 +689,29 @@ func startWarp(ws warpSettings) (*warpTunnel, error) {
 
 func startWarpWithPlan(ws warpSettings, connect func(warpSettings) (*warpTunnel, error)) (*warpTunnel, error) {
 	w, err := connect(ws)
+	if err == nil && w != nil && (ws.MTU == 0 || ws.MTU > 1200) && w.unstable() && (ws.ctx == nil || ws.ctx.Err() == nil) {
+		logf("WARP: у %s повышенный разброс/потери (скачки %d мс, потери %d%%, %.1f Мбит/с) — проверяю MTU 1200",
+			w.where(), time.Duration(w.udpJitter.Load()).Milliseconds(), w.udpLoss.Load(), w.download.mbps())
+		if ws.onStage != nil {
+			ws.onStage("проверяю стабильный MTU 1200…")
+		}
+		mtuWS := ws
+		mtuWS.StrongObfuscation = true
+		mtuWS.MTU = 1200
+		mtuWS.maxProbeEndpoints = 4
+		if ep := w.where(); ep != "" {
+			mtuWS.Endpoint = ep
+		}
+		if w2, err2 := connect(mtuWS); err2 == nil && w2 != nil {
+			if !w2.unstable() || w2.qualityScore() < w.qualityScore() {
+				logf("WARP: MTU 1200 стабильнее — переключаюсь на %s", w2.where())
+				w.close()
+				return w2, nil
+			}
+			w2.close()
+		}
+		return w, nil
+	}
 	if (err != errWarpNoExit && err != errWarpDownload) || (ws.ctx != nil && ws.ctx.Err() != nil) {
 		return w, err
 	}
@@ -749,6 +773,11 @@ func betterWarpExitMeasured(colo string, rtt time.Duration, mbps float64, bestCo
 }
 
 func betterWarpExitMeasuredWithOptions(colo string, rtt time.Duration, mbps float64, bestColo string, bestRTT time.Duration, bestMbps float64, allowNL bool) bool {
+	return betterWarpExitScored(colo, rtt, mbps, 0, 0, bestColo, bestRTT, bestMbps, 0, 0, allowNL)
+}
+
+func betterWarpExitScored(colo string, rtt time.Duration, mbps float64, jitter time.Duration, lossPct int64,
+	bestColo string, bestRTT time.Duration, bestMbps float64, bestJitter time.Duration, bestLoss int64, allowNL bool) bool {
 	tier := warpExitTierWithOptions(colo, allowNL)
 	if tier < 0 || rtt <= 0 {
 		return false
@@ -760,15 +789,159 @@ func betterWarpExitMeasuredWithOptions(colo string, rtt time.Duration, mbps floa
 	if bestTier < 0 || tier != bestTier {
 		return bestTier < 0 || tier < bestTier
 	}
-	// Within the same tier, prefer an unthrottled endpoint over a severely shaped (<5 Mbps) one
-	// if latency stays within +30 ms.
-	if bestMbps > 0 && bestMbps < 5.0 && mbps >= 8.0 && rtt <= bestRTT+30*time.Millisecond {
+	tol := 30 * time.Millisecond
+	candUnstable := jitter >= 90*time.Millisecond || lossPct >= 25
+	bestUnstable := bestJitter >= 90*time.Millisecond || bestLoss >= 25
+	if candUnstable || bestUnstable {
+		tol = 45 * time.Millisecond
+	}
+	candDegraded := (mbps > 0 && mbps < 5.0) || candUnstable
+	bestDegraded := (bestMbps > 0 && bestMbps < 5.0) || bestUnstable
+	if bestDegraded && !candDegraded && (mbps >= 8.0 || !bestUnstable || bestMbps <= 0) && rtt <= bestRTT+tol {
 		return true
 	}
-	if mbps > 0 && mbps < 5.0 && bestMbps >= 8.0 && bestRTT <= rtt+30*time.Millisecond {
+	if candDegraded && !bestDegraded && (bestMbps >= 8.0 || !candUnstable || mbps <= 0) && bestRTT <= rtt+tol {
 		return false
 	}
-	return rtt < bestRTT
+	if lossPct != bestLoss {
+		if lossPct < bestLoss && rtt <= bestRTT+45*time.Millisecond {
+			return true
+		}
+		if bestLoss < lossPct && bestRTT <= rtt+45*time.Millisecond {
+			return false
+		}
+	}
+	eff := func(base, j time.Duration) time.Duration {
+		if j >= 40*time.Millisecond {
+			return base + j/4
+		}
+		return base
+	}
+	return eff(rtt, jitter) < eff(bestRTT, bestJitter)
+}
+
+func measureWarpTCPRTTs(ctx context.Context, w *warpTunnel) (med, spread time.Duration, fails int) {
+	if w == nil {
+		return 0, 0, 3
+	}
+	rtts := make([]time.Duration, 0, 3)
+	for i := 0; i < 3; i++ {
+		if ctx.Err() != nil {
+			break
+		}
+		t0 := time.Now()
+		c, err := w.dialContext(ctx, netip.MustParseAddrPort("1.1.1.1:443"))
+		if err != nil {
+			fails++
+			continue
+		}
+		rtts = append(rtts, max(time.Since(t0), time.Millisecond))
+		c.Close()
+	}
+	if len(rtts) == 0 {
+		return 0, 0, fails
+	}
+	slices.Sort(rtts)
+	med = rtts[len(rtts)/2]
+	if len(rtts) == 2 {
+		med = (rtts[0] + rtts[1]) / 2
+	}
+	spread = rtts[len(rtts)-1] - rtts[0]
+	return med, spread, fails
+}
+
+func (w *warpTunnel) measureUDPQuality(parent context.Context) {
+	if w == nil || w.net == nil || len(beaconFallback) == 0 {
+		return
+	}
+	addr, err := netip.ParseAddr(beaconFallback[0])
+	if err != nil {
+		return
+	}
+	ctx, cancel := context.WithTimeout(parent, 700*time.Millisecond)
+	defer cancel()
+	dst := netip.AddrPortFrom(addr, qos.EchoPort)
+	c, err := w.net.DialUDP(dst)
+	if err != nil {
+		return
+	}
+	defer c.Close()
+	stop := context.AfterFunc(ctx, func() { _ = c.Close() })
+	defer stop()
+
+	const packets = 4
+	var tag [2]byte
+	_, _ = rand.Read(tag[:])
+	sent := make([]time.Time, packets)
+	seen := make([]bool, packets)
+	rtts := make([]time.Duration, 0, packets)
+	buf := make([]byte, 256)
+	for i := 0; i < packets; i++ {
+		if ctx.Err() != nil {
+			break
+		}
+		sent[i] = time.Now()
+		if _, err := c.Write(qos.Packet(tag, i)); err != nil {
+			break
+		}
+		wait := 25 * time.Millisecond
+		if i == packets-1 {
+			wait = 320 * time.Millisecond
+		}
+		deadline := sent[i].Add(wait)
+		if dl, ok := ctx.Deadline(); ok && deadline.After(dl) {
+			deadline = dl
+		}
+		_ = c.SetReadDeadline(deadline)
+		for {
+			n, err := c.Read(buf)
+			if err != nil {
+				break
+			}
+			if n < 4 || buf[0] != tag[0] || buf[1] != tag[1] {
+				continue
+			}
+			seq := int(binary.BigEndian.Uint16(buf[2:4]))
+			if seq >= 0 && seq <= i && !seen[seq] {
+				seen[seq] = true
+				rtts = append(rtts, max(time.Since(sent[seq]), time.Millisecond))
+			}
+		}
+	}
+	if len(rtts) == 0 {
+		return
+	}
+	slices.Sort(rtts)
+	med := rtts[len(rtts)/2]
+	if len(rtts) == 2 {
+		med = (rtts[0] + rtts[1]) / 2
+	}
+	spread := rtts[len(rtts)-1] - rtts[0]
+	lossPct := int64((packets - len(rtts)) * 100 / packets)
+	w.udpRTT.Store(int64(med))
+	w.udpLoss.Store(lossPct)
+	if prev := time.Duration(w.udpJitter.Load()); spread > prev {
+		w.udpJitter.Store(int64(spread))
+	}
+}
+
+func (w *warpTunnel) unstable() bool {
+	if w == nil {
+		return false
+	}
+	mbps := w.download.mbps()
+	return w.udpJitter.Load() >= int64(120*time.Millisecond) || w.udpLoss.Load() >= 25 || (mbps > 0 && mbps < 3.5)
+}
+
+func (w *warpTunnel) qualityScore() int64 {
+	if w == nil {
+		return 1 << 60
+	}
+	rtt := w.udpRTT.Load()
+	if rtt <= 0 {
+		rtt = w.lastRTT.Load()
+	}
+	return w.udpLoss.Load()*500 + time.Duration(w.udpJitter.Load()).Milliseconds()*2 + time.Duration(rtt).Milliseconds()
 }
 
 const warpCompareWindow = 5 * time.Second
@@ -847,8 +1020,17 @@ func selectWarpExitWithLimit(ctx context.Context, endpoints []string, window tim
 			where = colo
 		}
 		mbps := w.download.mbps()
-		logf("WARP: %s ведёт в %s (%s), %d мс; проверка загрузки %.1f Мбит/с (%d КБ)", ep, where, colo, rtt.Milliseconds(), mbps, w.download.Bytes>>10)
-		if betterWarpExitMeasuredWithOptions(colo, rtt, mbps, bestColo, bestRTT, bestMbps, allowNL) {
+		jitter := time.Duration(w.udpJitter.Load())
+		lossPct := w.udpLoss.Load()
+		logf("WARP: %s ведёт в %s (%s), %d мс (разброс %d мс, потери %d%%); загрузка %.1f Мбит/с (%d КБ)",
+			ep, where, colo, rtt.Milliseconds(), jitter.Milliseconds(), lossPct, mbps, w.download.Bytes>>10)
+		var bestJitter time.Duration
+		var bestLoss int64
+		if best != nil {
+			bestJitter = time.Duration(best.udpJitter.Load())
+			bestLoss = best.udpLoss.Load()
+		}
+		if betterWarpExitScored(colo, rtt, mbps, jitter, lossPct, bestColo, bestRTT, bestMbps, bestJitter, bestLoss, allowNL) {
 			if best != nil {
 				best.close()
 			}
@@ -972,8 +1154,13 @@ func (w *warpTunnel) where() string {
 }
 
 func (w *warpTunnel) close() {
+	if w == nil {
+		return
+	}
 	w.closeOnce.Do(func() {
-		w.dev.Close()
+		if w.dev != nil {
+			w.dev.Close()
+		}
 		if w.release != nil {
 			w.release()
 		}

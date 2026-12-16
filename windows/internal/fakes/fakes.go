@@ -22,7 +22,13 @@ type File struct {
 }
 
 // order of the package's fakes: the first one is the default
-var order = []string{"quic_initial_vk_com.bin", "quic_initial_gosuslugi_ru.bin", "quic_initial_ozon_ru.bin"}
+var order = []string{
+	"quic_initial_vk_com.bin",
+	"quic_initial_gosuslugi_ru.bin",
+	"quic_initial_ozon_ru.bin",
+	"quic_initial_rutube_ru.bin",
+	"quic_initial_yandex_ru.bin",
+}
 
 // Load: the package's own fakes, default first
 func Load() []File {
@@ -38,16 +44,17 @@ func Load() []File {
 // Default: the name of the default fake
 func Default() string { return order[0] }
 
-// Ensure makes dir and puts the package's fakes there if it has none
+// Ensure creates dir and writes any missing built-in fakes without overwriting user files.
 func Ensure(dir string) error {
-	if len(List(dir)) > 0 {
-		return nil
-	}
 	if err := os.MkdirAll(dir, 0o755); err != nil {
 		return err
 	}
 	for _, f := range Load() {
-		if err := os.WriteFile(filepath.Join(dir, f.Name), f.Data, 0o644); err != nil {
+		dst := filepath.Join(dir, f.Name)
+		if _, err := os.Stat(dst); err == nil {
+			continue
+		}
+		if err := os.WriteFile(dst, f.Data, 0o644); err != nil {
 			return err
 		}
 	}

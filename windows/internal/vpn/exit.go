@@ -277,6 +277,8 @@ type ExitReport struct {
 	Address     string
 	RTT         time.Duration
 	ServerPing  time.Duration
+	Jitter      time.Duration
+	LossPct     int
 }
 
 const (

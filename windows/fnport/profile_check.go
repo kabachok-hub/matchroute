@@ -189,7 +189,7 @@ func checkProfileCandidates(ctx context.Context, s settings, targets profileTarg
 		if ctx.Err() != nil {
 			break
 		}
-		failure, measuredPing := checkProfile(ctx, s, iface.Alias, candidate.conn, probes, targets.allIPv4)
+		failure, measuredPing := checkProfile(ctx, s, iface.Alias, candidate.conn, probes, targets.allIPv4 || targets.discord)
 		if failure == "" {
 			if measuredPing > 0 {
 				candidate.ping = measuredPing

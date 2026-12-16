@@ -488,6 +488,8 @@ func (c *controller) connectionExit() *vpn.ExitReport {
 					Country: country,
 					Address: ip,
 					RTT:     time.Duration(w.lastRTT.Load()),
+					Jitter:  time.Duration(w.udpJitter.Load()),
+					LossPct: int(w.udpLoss.Load()),
 				}
 			}
 		}
@@ -536,12 +538,18 @@ func (c *controller) probeConnectionNow() {
 			}()
 			ctx, cancel := context.WithTimeout(t.ctx, 6*time.Second)
 			defer cancel()
-			t0 := time.Now()
-			if conn, err := w.dialContext(ctx, netip.MustParseAddrPort("1.1.1.1:443")); err == nil {
-				w.lastRTT.Store(int64(time.Since(t0)))
-				_ = conn.Close()
+			if med, spread, fails := measureWarpTCPRTTs(ctx, w); med > 0 {
+				w.lastRTT.Store(int64(med))
+				w.udpJitter.Store(int64(spread))
+				w.udpLoss.Store(int64(fails * 100 / 3))
 			}
+			w.measureUDPQuality(ctx)
 			_ = w.exitContext(ctx)
+			if colo, _, _ := w.exitParts(); colo != "" {
+				logf("WARP проверен: выход %s, Cloudflare %d мс, разброс %d мс, потери %d%%",
+					vpn.ExitName(colo), time.Duration(w.lastRTT.Load()).Milliseconds(),
+					time.Duration(w.udpJitter.Load()).Milliseconds(), w.udpLoss.Load())
+			}
 		}()
 		return
 	}

@@ -195,7 +195,7 @@ func (b *winDNSBroker) answer(parent context.Context, wire []byte, caller dnsCal
 	cleanHost := strings.TrimSuffix(strings.ToLower(host), ".")
 	svc := b.service(host)
 	allIPv4 := b.router.settings.tunnelsAllIPv4()
-	localName := !strings.Contains(cleanHost, ".") || vpn.MatchDomain(cleanHost, []string{"local", "home.arpa"})
+	localName := !strings.Contains(cleanHost, ".") || vpn.MatchDomain(cleanHost, []string{"local", "home.arpa", "lan", "home", "corp", "intranet", "internal"})
 	bypassRU := allIPv4 && b.router.settings.BypassRU && svc == "" && caller != dnsSelected && isRussianDomain(cleanHost)
 	tunnelDNS := svc != "" || caller == dnsSelected || (allIPv4 && !localName && !bypassRU)
 	if tunnelDNS && (q[0].Type == dnsmessage.TypeAAAA || q[0].Type == dnsTypeHTTPS) {

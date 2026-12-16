@@ -184,6 +184,7 @@ type view struct {
 	profileCheck      profileCheckView
 	quickSetup        widget.Clickable
 	quickSetupRunning bool
+	quickSetupDone    chan quickSetupApplyResult
 	quickSetupMsg     string
 	quickSetupErr     bool
 	foreignTunnel     string
@@ -898,11 +899,30 @@ func (v *view) connectionMainCard(gtx C) D {
 					row = append(row, layout.Flexed(1, v.label(13, colText, loc).Layout))
 					if pingDur > 0 {
 						pCol, pTxt := vpnPingColor(pingDur)
+						if exit.LossPct >= 25 {
+							pTxt += fmt.Sprintf(" (потери %d%%)", exit.LossPct)
+							pCol = colRed
+						} else if exit.Jitter >= 90*time.Millisecond {
+							pTxt += fmt.Sprintf(" (+%d мс)", exit.Jitter.Milliseconds())
+							if pCol == colGreen {
+								pCol = colYellow
+							}
+						}
 						row = append(row, hspace(10), layout.Rigid(bold(v.label(13, pCol, pTxt)).Layout))
 					}
 					return layout.Flex{Alignment: layout.Middle}.Layout(gtx, row...)
 				}))
-				if pingDur >= 120*time.Millisecond {
+				if exit.LossPct >= 25 || exit.Jitter >= 90*time.Millisecond {
+					warnCol := colYellow
+					if exit.LossPct >= 50 || exit.Jitter >= 160*time.Millisecond {
+						warnCol = colRed
+					}
+					warnMsg := "Через ВПН нестабильный пинг или потери: нажмите «Сменить узел» или включите «MTU: 1200» в «Подключениях»."
+					if cs.tunnelsAllIPv4() && !cs.BypassGames {
+						warnMsg = "Через ВПН скачет пинг или теряются пакеты: нажмите «Сменить узел», включите «MTU: 1200» или проверьте «Игры напрямую → Fortnite»."
+					}
+					kids = append(kids, vspace(6), layout.Rigid(v.label(12, warnCol, warnMsg).Layout))
+				} else if pingDur >= 120*time.Millisecond {
 					warnCol := colYellow
 					if pingDur >= 160*time.Millisecond {
 						warnCol = colRed
@@ -1435,13 +1455,32 @@ func (v *view) settingsTab(gtx C) D {
 	running, lines, res, wait := v.check.state()
 	v.updateProfileCheck(gtx, running || v.checkDone != nil)
 	v.updatePresetActions(gtx)
-	if v.quickSetup.Clicked(gtx) && !running && wait <= 0 && v.checkDone == nil && !v.profileCheck.busy() && !v.quickSetupRunning {
+	if v.quickSetupDone != nil {
+		select {
+		case applyRes := <-v.quickSetupDone:
+			v.quickSetupDone = nil
+			v.quickSetupRunning = false
+			v.quickSetupMsg = applyRes.msg
+			v.quickSetupErr = applyRes.err
+			if applyRes.changed {
+				v.draftFor = 0
+				v.connections.loaded = false
+			}
+		default:
+		}
+	}
+	if v.quickSetup.Clicked(gtx) && !running && wait <= 0 && v.checkDone == nil && !v.profileCheck.busy() && !v.quickSetupRunning && v.quickSetupDone == nil {
 		v.startQuickSetup()
 	}
-	if v.quickSetupRunning && !v.profileCheck.busy() && !running && v.checkDone == nil {
-		v.quickSetupRunning = false
-		v.quickSetupMsg = "Готово: проверьте результат ниже и нажмите кнопку включения MatchRoute."
-		v.quickSetupErr = false
+	if v.quickSetupRunning && v.quickSetupDone == nil && !v.profileCheck.busy() && !running && v.checkDone == nil {
+		done := make(chan quickSetupApplyResult, 1)
+		v.quickSetupDone = done
+		v.quickSetupMsg = "Применяю оптимальные настройки по результатам проверки…"
+		ctl := v.ctl
+		go func() {
+			done <- finishQuickSetupDecision(ctl, res)
+			changes.Add(1)
+		}()
 	}
 	if v.runCheck.Clicked(gtx) && !running && wait <= 0 && v.checkDone == nil && !v.profileCheck.busy() && !v.quickSetupRunning {
 		v.foreignTunnel = activeNetworkConflict()
@@ -1646,6 +1685,53 @@ func (v *view) onQuickApplyDone(err error) {
 		v.quickSetupMsg = "Шаг 2/2: ВПН-профиль сохранён, проверяю провайдера и заморозку для игры…"
 	}
 	v.check.start(v.ctl.settings())
+}
+
+type quickSetupApplyResult struct {
+	msg     string
+	err     bool
+	changed bool
+}
+
+func finishQuickSetupDecision(ctl *controller, res *checkResult) quickSetupApplyResult {
+	if res == nil {
+		return quickSetupApplyResult{msg: "Готово: проверьте результат ниже и нажмите кнопку включения MatchRoute."}
+	}
+	if res.Recommend != nil {
+		rec := *res.Recommend
+		if err := ctl.update(func(cur *settings) error {
+			cur.Fake, cur.FakeTTL = rec.Fake, rec.FakeTTL
+			return nil
+		}); err != nil {
+			return quickSetupApplyResult{msg: "Проверка завершена, но применить фейк не удалось: " + err.Error(), err: true}
+		}
+		return quickSetupApplyResult{
+			msg:     fmt.Sprintf("Готово: применён рабочий обход (%s, TTL %d). Можно включать MatchRoute.", fakes.Label(rec.Fake), rec.FakeTTL),
+			changed: true,
+		}
+	}
+	cur := ctl.settings()
+	migrateLegacyWarp(&cur)
+	if res.Freeze == "yes" && cur.Connection.Enabled && cur.Connection.Protocol != "off" && !cur.Connection.AllIPv4 {
+		label := vpn.ProtocolLabel(cur.Connection.Protocol)
+		if err := ctl.update(func(s *settings) error {
+			migrateLegacyWarp(s)
+			s.Connection.AllIPv4 = true
+			s.Connection.BypassRU = true
+			s.Connection.BypassGames = false
+			s.Connection.BlockQUIC = true
+			s.Connection.Epic = true
+			s.Connection.EpicAlways = true
+			return nil
+		}); err != nil {
+			return quickSetupApplyResult{msg: "Прямой UDP заблокирован, переключить на ВПН не удалось: " + err.Error(), err: true}
+		}
+		return quickSetupApplyResult{
+			msg:     fmt.Sprintf("Готово: прямой UDP замораживается — включён режим «Всё в ВПН + обход РФ» через %s (российские сайты напрямую).", label),
+			changed: true,
+		}
+	}
+	return quickSetupApplyResult{msg: "Готово: проверка завершена, можно включать MatchRoute."}
 }
 
 func (v *view) quickSetupCard(gtx C, checkBusy bool, wait time.Duration) D {

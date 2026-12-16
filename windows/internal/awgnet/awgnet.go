@@ -44,7 +44,7 @@ func New(addr netip.Addr, mtu int) (tun.Device, *Net, error) {
 		HandleLocal:        true,
 	})
 	n := &Net{ep: channel.New(1024, uint32(mtu), ""), stack: s, events: make(chan tun.Event, 10),
-		incoming: make(chan *buffer.View), closed: make(chan struct{}), mtu: mtu}
+		incoming: make(chan *buffer.View, 256), closed: make(chan struct{}), mtu: mtu}
 	sack := tcpip.TCPSACKEnabled(true)
 	s.SetTransportProtocolOption(tcp.ProtocolNumber, &sack)
 	n.notify = n.ep.AddNotify(n)
@@ -142,6 +142,15 @@ func (d *device) Close() error {
 		d.ep.Close()
 		// the stack's connections end: a reader or writer on them gets an error, not a wait
 		d.stack.Close()
+	drain:
+		for {
+			select {
+			case v := <-d.incoming:
+				v.Release()
+			default:
+				break drain
+			}
+		}
 		close(d.events)
 	})
 	return nil

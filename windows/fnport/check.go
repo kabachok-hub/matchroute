@@ -480,7 +480,7 @@ func (k *checker) run(cur settings) *checkResult {
 		order = []string{fakes.Default()}
 	}
 	for _, f := range all {
-		if f.Name != order[0] && len(order) < 3 {
+		if f.Name != order[0] && len(order) < 4 {
 			order = append(order, f.Name)
 		}
 	}
