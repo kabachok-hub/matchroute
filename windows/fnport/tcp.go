@@ -151,11 +151,12 @@ func (t *tcpRelay) accept(r *tcp.ForwarderRequest) {
 		if t.connection.leases != nil {
 			svc = t.connection.leases.ServiceOf(dst.Addr())
 		}
-		if svc == "direct_ru" {
-			throughTunnel = false
-		} else if dst.Port() == 443 {
+		if dst.Port() == 443 {
 			t.acceptAllIPv4BypassRU(r, dst, svc)
 			return
+		}
+		if svc == "direct_ru" {
+			throughTunnel = false
 		}
 	}
 
@@ -204,10 +205,16 @@ func (t *tcpRelay) acceptAllIPv4BypassRU(r *tcp.ForwarderRequest, dst netip.Addr
 	sni := sniOf(hello)
 
 	throughTunnel := true
-	if t.connection != nil && t.connection.settings.shouldBypassRU(sni) {
-		throughTunnel = false
-		if existingSvc == "" && t.connection.leases != nil {
-			t.connection.leases.AddStatic("direct_ru", []netip.Addr{dst.Addr()}, 10*time.Minute)
+	if t.connection != nil {
+		if sni != "" {
+			if t.connection.settings.shouldBypassRU(sni) {
+				throughTunnel = false
+				if existingSvc == "" && t.connection.leases != nil {
+					t.connection.leases.AddStatic("direct_ru", []netip.Addr{dst.Addr()}, 10*time.Minute)
+				}
+			}
+		} else if existingSvc == "direct_ru" {
+			throughTunnel = false
 		}
 	}
 

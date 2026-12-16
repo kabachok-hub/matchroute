@@ -116,7 +116,7 @@ func (c *LeaseCache) Learn(service string, wire []byte, now time.Time) []netip.A
 			continue
 		}
 		c.rows[key] = AddressLease{IP: ip, Service: service, Until: until}
-		c.byIP[ip] = c.rows[key]
+		c.preferByIP(ip, c.rows[key], now)
 		c.dirty = true
 		added = append(added, ip)
 	}
@@ -154,11 +154,21 @@ func (c *LeaseCache) AddStatic(service string, ips []netip.Addr, ttl time.Durati
 			continue
 		}
 		c.rows[key] = AddressLease{IP: ip, Service: service, Until: until}
-		c.byIP[ip] = c.rows[key]
+		c.preferByIP(ip, c.rows[key], now)
 		c.dirty = true
 		added = append(added, ip)
 	}
 	return added
+}
+
+// preferByIP avoids downgrading an active explicit tunnel service to direct_ru on a shared CDN IP.
+func (c *LeaseCache) preferByIP(ip netip.Addr, lease AddressLease, now time.Time) {
+	if cur, ok := c.byIP[ip]; ok && cur.Until.After(now) && cur.Service != lease.Service {
+		if lease.Service == "direct_ru" {
+			return
+		}
+	}
+	c.byIP[ip] = lease
 }
 
 // ServiceOf returns a live service for ip, or "" if no lease remains.
@@ -230,7 +240,7 @@ func (c *LeaseCache) pruneLocked(now time.Time, keep func(string) bool) {
 	// entry must not make all other live entries for that IP invisible.
 	if repair {
 		for _, l := range c.rows {
-			if _, ok := c.byIP[l.IP]; !ok {
+			if cur, ok := c.byIP[l.IP]; !ok || (cur.Service == "direct_ru" && l.Service != "direct_ru") {
 				c.byIP[l.IP] = l
 			}
 		}

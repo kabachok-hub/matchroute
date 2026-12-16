@@ -199,6 +199,7 @@ type view struct {
 	autoActionErr        bool
 	lastAutoGen          uint64
 	foreignTunnel        string
+	foreignInitDone      chan string
 	presetExport         widget.Clickable
 	presetImport         widget.Clickable
 	presetDone           chan presetActionResult
@@ -1362,13 +1363,7 @@ func warnLine(l string) bool {
 func (v *view) takeDraft() {
 	s := v.ctl.settings()
 	v.adapters = wnet.Interfaces()
-	v.foreignTunnel = ""
-	for _, i := range v.adapters {
-		if i.Tunnel && !wnet.IsAppAdapter(i.Alias) {
-			v.foreignTunnel = i.Alias
-			break
-		}
-	}
+	v.foreignTunnel = activeNetworkConflict()
 	v.autoAdapter = "Автоматически"
 	if info, err := physical(""); err == nil {
 		v.autoAdapter = fmt.Sprintf("Автоматически (сейчас «%s»)", info.Alias)
@@ -1647,6 +1642,16 @@ func (v *view) autoBusy() bool {
 }
 
 func (v *view) syncAutoSetup(gtx C) {
+	if v.foreignInitDone != nil {
+		select {
+		case conflict := <-v.foreignInitDone:
+			v.foreignInitDone = nil
+			if v.foreignTunnel == "" {
+				v.foreignTunnel = conflict
+			}
+		default:
+		}
+	}
 	if v.conflictCleanupDone != nil {
 		select {
 		case res := <-v.conflictCleanupDone:
@@ -1661,12 +1666,19 @@ func (v *view) syncAutoSetup(gtx C) {
 				} else {
 					v.autoActionMsg = "Конфликтующие программы закрыты."
 				}
-				if res.autoStart {
-					v.check.startAutoWithOptions(v.ctl, false)
+				if res.autoStart && !v.check.startAutoWithOptions(v.ctl, false) {
+					_, waitNow := v.check.autoState()
+					if waitNow > 0 {
+						v.autoActionMsg += fmt.Sprintf(" Повторная проверка будет доступна через %d с.", int(waitNow.Seconds())+1)
+					}
 				}
 			} else {
 				v.autoActionErr = true
-				v.autoActionMsg = fmt.Sprintf("Не удалось закрыть автоматически (%s). Закройте вручную или нажмите «Пропустить».", res.report.Remaining)
+				hint := fmt.Sprintf("Не удалось закрыть автоматически (%s). Закройте вручную или нажмите «Пропустить».", res.report.Remaining)
+				if res.report.Err != nil {
+					hint = fmt.Sprintf("Не удалось закрыть (%s): %s. Закройте вручную или нажмите «Пропустить».", res.report.Remaining, res.report.Err.Error())
+				}
+				v.autoActionMsg = hint
 			}
 		default:
 		}
@@ -1721,9 +1733,12 @@ func (v *view) syncAutoSetup(gtx C) {
 	if v.autoSkipConflictBtn.Clicked(gtx) && !busy {
 		v.skipConflict = true
 		v.autoActionErr = false
-		if snap.Result != nil && snap.Result.Conflict != "" && wait <= 0 {
-			v.autoActionMsg = ""
-			v.check.startAutoWithOptions(v.ctl, true)
+		if snap.Result != nil && snap.Result.Conflict != "" {
+			if wait <= 0 && v.check.startAutoWithOptions(v.ctl, true) {
+				v.autoActionMsg = ""
+			} else if wait > 0 {
+				v.autoActionMsg = fmt.Sprintf("Конфликт пропущен. Повтор проверки будет доступен через %d с.", int(wait.Seconds())+1)
+			}
 		} else {
 			v.autoActionMsg = "Предупреждение о конфликте пропущено."
 		}
@@ -1827,7 +1842,7 @@ func (v *view) autoSetupCard(gtx C, compact, manualExpanded bool) D {
 					}),
 					hspace(10),
 					layout.Rigid(func(gtx C) D {
-						return v.button(gtx, &v.autoSkipConflictBtn, "Пропустить", false, !busy && wait <= 0)
+						return v.button(gtx, &v.autoSkipConflictBtn, "Пропустить", false, !busy)
 					}),
 				)
 			case showPowerCTA:

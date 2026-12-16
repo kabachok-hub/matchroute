@@ -38,3 +38,20 @@ func TestLeaseLookupRejectsExpiredIPWithoutRefresh(t *testing.T) {
 		t.Fatal("expired DNS policy matched before the next refresh")
 	}
 }
+
+func TestLeaseCacheDoesNotDowngradeExplicitServiceToDirectRU(t *testing.T) {
+	shared := netip.MustParseAddr("104.18.32.115")
+	var c LeaseCache
+	c.AddStatic("epic", []netip.Addr{shared}, time.Hour)
+	c.AddStatic("direct_ru", []netip.Addr{shared}, time.Hour)
+	if got := c.ServiceOf(shared); got != "epic" {
+		t.Fatalf("shared CDN IP downgraded from epic to %q", got)
+	}
+
+	other := netip.MustParseAddr("172.67.1.2")
+	c.AddStatic("direct_ru", []netip.Addr{other}, time.Hour)
+	c.AddStatic("discord", []netip.Addr{other}, time.Hour)
+	if got := c.ServiceOf(other); got != "discord" {
+		t.Fatalf("explicit service did not override direct_ru, got %q", got)
+	}
+}

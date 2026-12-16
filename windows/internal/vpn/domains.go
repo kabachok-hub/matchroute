@@ -47,6 +47,8 @@ var EpicDomains = []string{
 	"unrealengine.com",
 	"fortnite.com",
 	"easyanticheat.net",
+	"eac-cdn.com",
+	"easy.ac",
 	"hcaptcha.com",
 	"epicgames-download1.akamaized.net",
 	"egdownload.fastly-edge.com",

@@ -456,3 +456,25 @@ func TestAutoSetupSkipConflictAndProcessGuards(t *testing.T) {
 		t.Fatalf("unexpected conflictActionLabel for proxy: %q", got)
 	}
 }
+
+func TestPrioritizeAutoCandidatesAndAdaptiveWarpPropagation(t *testing.T) {
+	cands := []profileCheckCandidate{
+		{label: "🇷🇺 Москва 1", ping: 10 * time.Millisecond, conn: connectionSettings{Protocol: "vless"}},
+		{label: "🇷🇺 Санкт-Петербург", ping: 12 * time.Millisecond, conn: connectionSettings{Protocol: "vless"}},
+		{label: "Russia VIP", ping: 14 * time.Millisecond, conn: connectionSettings{Protocol: "vless"}},
+		{label: "Инфо о подписке (Россия)", ping: 16 * time.Millisecond, conn: connectionSettings{Protocol: "vless"}},
+		{label: "🇷🇺 -> 🇩🇪 Relay", ping: 28 * time.Millisecond, conn: connectionSettings{Protocol: "vless"}},
+		{label: "🇩🇪 Франкфурт", ping: 48 * time.Millisecond, conn: connectionSettings{Protocol: "vless"}},
+		{label: "WARP", conn: connectionSettings{Protocol: "warp"}},
+	}
+	ordered := prioritizeAutoCandidates(cands)
+	if len(ordered) != 3 || ordered[0].label != "🇷🇺 -> 🇩🇪 Relay" || ordered[1].label != "🇩🇪 Франкфурт" || ordered[2].label != "WARP" {
+		t.Fatalf("unexpected candidate ordering (RU dummy/exit nodes must not crowd out EU/relay nodes): %+v", ordered)
+	}
+
+	ws := warpSettings{}
+	applyAdaptiveWarp(&ws, vpnEvalResult{AdaptiveMTU: 1200, AdaptiveStrong: true, AdaptiveI1: "<b 0xdeadbeef>"})
+	if ws.MTU != 1200 || !ws.StrongObfuscation || ws.I1 != "<b 0xdeadbeef>" {
+		t.Fatalf("expected all adaptive WARP parameters to propagate, got %+v", ws)
+	}
+}

@@ -96,7 +96,7 @@ func (w warpSettings) ready() bool { return w.PrivateKey != "" && w.Address != "
 var warpDomains = []string{
 	"fortnite-vod.akamaized.net", "fortnite-storage-live.s3.amazonaws.com",
 	"epicgames.com", "epicgames.dev", "epicgames.net", "epicgamescdn.com", "unrealengine.com", "fortnite.com",
-	"easyanticheat.net", "hcaptcha.com", "epicgames-download1.akamaized.net", "egdownload.fastly-edge.com",
+	"easyanticheat.net", "eac-cdn.com", "easy.ac", "hcaptcha.com", "epicgames-download1.akamaized.net", "egdownload.fastly-edge.com",
 	"account-public-service-prod.ol.epicgames.com", "account-public-service-prod03.ol.epicgames.com",
 	"launcherwaitingroom-public-service-prod06.ol.epicgames.com", "launcher-public-service-prod06.ol.epicgames.com",
 	"www.epicgames.com", "launcher-website-prod07.ol.epicgames.com", "tracking.epicgames.com",

@@ -110,6 +110,7 @@ type vpnEvalResult struct {
 	ConnectErr     string
 	AdaptiveMTU    int
 	AdaptiveStrong bool
+	AdaptiveI1     string
 }
 
 func (r vpnEvalResult) EffectivePingMs() int {
@@ -424,11 +425,8 @@ func runAutoSetup(ctx context.Context, k *checker, cur settings, wasOn bool, dep
 			}
 			progress("Этап 3/3 · Подбор ВПН", fmt.Sprintf("Проверяю «%s» (%d из %d): сервисы, пинг и игровой UDP…", cand.label, i+1, len(cands)))
 			eval := deps.evalVPN(ctx, work, ifaceInfo.Alias, cand, beacons, directSvc)
-			if cand.conn.Protocol == "warp" && eval.AdaptiveMTU == 1200 {
-				work.Warp.MTU = 1200
-			}
-			if cand.conn.Protocol == "warp" && eval.AdaptiveStrong {
-				work.Warp.StrongObfuscation = true
+			if cand.conn.Protocol == "warp" {
+				applyAdaptiveWarp(&work.Warp, eval)
 			}
 			if bestVPN == nil || betterVPNEval(eval, *bestVPN) {
 				cp := eval
@@ -451,6 +449,7 @@ func runAutoSetup(ctx context.Context, k *checker, cur settings, wasOn bool, dep
 					deps.saveWarp(ws)
 				}
 				eval := deps.evalVPN(ctx, work, ifaceInfo.Alias, profileCheckCandidate{label: "WARP", conn: connectionSettings{Protocol: "warp", Enabled: true}}, beacons, directSvc)
+				applyAdaptiveWarp(&work.Warp, eval)
 				if bestVPN == nil || betterVPNEval(eval, *bestVPN) {
 					cp := eval
 					bestVPN = &cp
@@ -512,30 +511,73 @@ func measureDirectBeaconsPing(beacons []netip.Addr, pingFn func(netip.Addr) time
 	return bestMs
 }
 
+func applyAdaptiveWarp(dst *warpSettings, eval vpnEvalResult) {
+	if dst == nil {
+		return
+	}
+	if eval.AdaptiveMTU == 1200 {
+		dst.MTU = 1200
+	}
+	if eval.AdaptiveStrong {
+		dst.StrongObfuscation = true
+	}
+	if eval.AdaptiveI1 != "" {
+		dst.I1 = eval.AdaptiveI1
+	}
+}
+
+func looksRussianExitLabel(label string) bool {
+	s := strings.ToLower(strings.TrimSpace(label))
+	if s == "" {
+		return false
+	}
+	// Relay nodes ("RU -> DE") can still exit outside Russia.
+	if strings.Contains(label, "->") || strings.Contains(label, "→") {
+		return false
+	}
+	if strings.Contains(label, "🇷🇺") {
+		return true
+	}
+	for _, kw := range []string{"росси", "russia", "москв", "moscow", "петербург", "спб", "spb", "екатеринбург", "новосибирск", "казань"} {
+		if strings.Contains(s, kw) {
+			return true
+		}
+	}
+	return false
+}
+
 func prioritizeAutoCandidates(cands []profileCheckCandidate) []profileCheckCandidate {
 	if len(cands) == 0 {
 		return nil
 	}
-	var reachable, warpList, unreachable []profileCheckCandidate
+	var preferredReachable, ruReachable, warpList, unreachable []profileCheckCandidate
 	for _, c := range cands {
 		switch {
 		case c.conn.Protocol == "warp":
 			warpList = append(warpList, c)
 		case c.ping > 0:
-			reachable = append(reachable, c)
+			if looksRussianExitLabel(c.label) {
+				ruReachable = append(ruReachable, c)
+			} else {
+				preferredReachable = append(preferredReachable, c)
+			}
 		default:
 			unreachable = append(unreachable, c)
 		}
 	}
 	var out []profileCheckCandidate
-	fastCustom := min(4, len(reachable))
-	out = append(out, reachable[:fastCustom]...)
+	fastCustom := min(6, len(preferredReachable))
+	out = append(out, preferredReachable[:fastCustom]...)
 	out = append(out, warpList...)
-	if len(out) < 5 && len(reachable) > fastCustom {
-		rem := min(5-len(out), len(reachable)-fastCustom)
-		out = append(out, reachable[fastCustom:fastCustom+rem]...)
+	if len(preferredReachable) > fastCustom {
+		rem := min(2, len(preferredReachable)-fastCustom)
+		out = append(out, preferredReachable[fastCustom:fastCustom+rem]...)
 	}
-	if len(reachable) == 0 && len(out) < 4 {
+	if len(preferredReachable) == 0 && len(ruReachable) > 0 {
+		rem := min(2, len(ruReachable))
+		out = append(out, ruReachable[:rem]...)
+	}
+	if len(out) == 0 || (len(preferredReachable) == 0 && len(ruReachable) == 0 && len(warpList) == 0) {
 		rem := min(2, len(unreachable))
 		out = append(out, unreachable[:rem]...)
 	}
@@ -740,16 +782,17 @@ func evaluateVPNCandidate(parent context.Context, s settings, iface string, cand
 	if measuredPing > 0 {
 		out.HandshakePing = measuredPing
 	}
-	if router.native != nil && router.native.net != nil && router.native.bind != nil {
-		// Record whether WARP auto-escalation switched to MTU 1200.
-		if s.Warp.MTU != 1200 && router.native.udpLoss.Load() == 0 && router.native.udpJitter.Load() > 0 && router.native.udpJitter.Load() < int64(90*time.Millisecond) {
-			if prev, ok := loadWarpAdaptiveFrom(warpAdaptivePath(), networkKey()); ok {
-				if prev.MTU == 1200 {
-					out.AdaptiveMTU = 1200
-				}
-				if prev.StrongObfuscation {
-					out.AdaptiveStrong = true
-				}
+	if cand.conn.Protocol == "warp" && router.native != nil && router.native.net != nil && router.native.bind != nil {
+		// Propagate proven adaptive WARP settings (MTU/strong obfuscation/I1 decoy) so normal starts reuse them immediately.
+		if prev, ok := loadWarpAdaptiveFrom(warpAdaptivePath(), networkKey()); ok {
+			if s.Warp.MTU == 0 && prev.MTU == 1200 {
+				out.AdaptiveMTU = 1200
+			}
+			if !s.Warp.StrongObfuscation && prev.StrongObfuscation {
+				out.AdaptiveStrong = true
+			}
+			if s.Warp.I1 == "" && prev.I1 != "" {
+				out.AdaptiveI1 = prev.I1
 			}
 		}
 	}

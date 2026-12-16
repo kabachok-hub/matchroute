@@ -355,19 +355,42 @@ func (b *winDNSBroker) refreshServiceRoutes(ctx context.Context, tunnelReady boo
 	b.retryHostRoutes(ctx)
 	s := b.router.settings
 	resolveGroup := func(svc string, domains []string, useTunnelDoH bool) int {
-		addedCount := 0
-		for _, host := range domains {
+		type lookupRes struct {
+			ips []netip.Addr
+		}
+		results := make([]lookupRes, len(domains))
+		var wg sync.WaitGroup
+		sem := make(chan struct{}, 6)
+		for idx, host := range domains {
 			if ctx.Err() != nil {
-				return addedCount
+				break
 			}
-			var ips []netip.Addr
-			if useTunnelDoH && tunnelReady {
-				ips = append(ips, b.dohPrimary.LookupA(ctx, host)...)
+			wg.Add(1)
+			go func(i int, h string) {
+				defer wg.Done()
+				select {
+				case sem <- struct{}{}:
+				case <-ctx.Done():
+					return
+				}
+				defer func() { <-sem }()
+				var ips []netip.Addr
+				if useTunnelDoH && tunnelReady {
+					ips = append(ips, b.dohPrimary.LookupA(ctx, h)...)
+				}
+				if !useTunnelDoH || len(ips) == 0 {
+					ips = append(ips, lookupAllContext(ctx, h)...)
+				}
+				results[i] = lookupRes{ips: ips}
+			}(idx, host)
+		}
+		wg.Wait()
+		addedCount := 0
+		for _, r := range results {
+			if len(r.ips) == 0 || ctx.Err() != nil {
+				continue
 			}
-			if !useTunnelDoH || len(ips) == 0 {
-				ips = append(ips, lookupAllContext(ctx, host)...)
-			}
-			newIPs := b.leases.AddStatic(svc, ips, 15*time.Minute)
+			newIPs := b.leases.AddStatic(svc, r.ips, 15*time.Minute)
 			addedCount += b.installIPs(newIPs)
 		}
 		return addedCount
@@ -379,7 +402,7 @@ func (b *winDNSBroker) refreshServiceRoutes(ctx context.Context, tunnelReady boo
 		resolveGroup("epic", vpn.IslandWarmup(), true)
 	}
 	if s.Epic {
-		if n := resolveGroup("epic", vpn.EpicDomains, false); n > 0 && tunnelReady {
+		if n := resolveGroup("epic", vpn.EpicDomains, s.EpicAlways && tunnelReady); n > 0 && tunnelReady {
 			logf("Подключения: у сервисов Epic %d новых адресов направлены в адаптер", n)
 		}
 	}

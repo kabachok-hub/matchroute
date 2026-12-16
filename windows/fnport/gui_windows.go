@@ -48,6 +48,12 @@ func (g *gui) show() {
 		return
 	}
 	win := &window{g: g, w: new(app.Window), v: newView(g.ctl, &g.ping, &g.check, openPath, func() { g.quitApp() })}
+	ch := make(chan string, 1)
+	win.v.foreignInitDone = ch
+	go func() {
+		ch <- activeNetworkConflict()
+		changes.Add(1)
+	}()
 	task, err := installedStartupTask()
 	if err != nil {
 		win.v.startupHint = err.Error()

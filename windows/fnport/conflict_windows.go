@@ -3,6 +3,7 @@
 package main
 
 import (
+	"errors"
 	"os"
 	"path/filepath"
 	"strings"
@@ -23,33 +24,60 @@ var conflictingBypassProcesses = map[string]string{
 	"goodbyedpi.exe": "GoodbyeDPI (goodbyedpi.exe)",
 	"byedpi.exe":     "ByeDPI (byedpi.exe)",
 	"ciadpi.exe":     "ByeDPI (ciadpi.exe)",
+	"spoofdpi.exe":   "SpoofDPI (spoofdpi.exe)",
 }
 
 var conflictingVPNProcesses = map[string]struct {
 	label string
 	gui   bool
 }{
-	"cloudflare warp.exe":    {"Cloudflare WARP", true},
-	"warp-svc.exe":           {"Cloudflare WARP (служба)", false},
-	"amneziavpn.exe":         {"AmneziaVPN", true},
-	"amneziavpn-service.exe": {"AmneziaVPN (служба)", false},
-	"amneziawg.exe":          {"AmneziaWG", true},
-	"wireguard.exe":          {"WireGuard", true},
-	"openvpn-gui.exe":        {"OpenVPN GUI", true},
-	"openvpn.exe":            {"OpenVPN", false},
-	"openvpnserv.exe":        {"OpenVPN (служба)", false},
-	"wiresock-client.exe":    {"WireSock", true},
-	"wiresock.exe":           {"WireSock", true},
-	"hiddify.exe":            {"Hiddify", true},
-	"hiddifycli.exe":         {"Hiddify", false},
-	"nekoray.exe":            {"NekoRay", true},
-	"nekobox.exe":            {"NekoBox", true},
-	"nekobox_core.exe":       {"NekoBox", false},
-	"v2rayn.exe":             {"v2rayN", true},
-	"clash verge.exe":        {"Clash Verge", true},
-	"clash-verge.exe":        {"Clash Verge", true},
-	"mihomo.exe":             {"Mihomo", false},
-	"tun2socks.exe":          {"tun2socks", false},
+	"cloudflare warp.exe":      {"Cloudflare WARP", true},
+	"warp-svc.exe":             {"Cloudflare WARP (служба)", false},
+	"amneziavpn.exe":           {"AmneziaVPN", true},
+	"amneziavpn-service.exe":   {"AmneziaVPN (служба)", false},
+	"amneziawg.exe":            {"AmneziaWG", true},
+	"wireguard.exe":            {"WireGuard", true},
+	"openvpn-gui.exe":          {"OpenVPN GUI", true},
+	"openvpn.exe":              {"OpenVPN", false},
+	"openvpnserv.exe":          {"OpenVPN (служба)", false},
+	"wiresock-client.exe":      {"WireSock", true},
+	"wiresock.exe":             {"WireSock", true},
+	"hiddify.exe":              {"Hiddify", true},
+	"hiddifycli.exe":           {"Hiddify", false},
+	"hiddifyservice.exe":       {"Hiddify (служба)", false},
+	"nekoray.exe":              {"NekoRay", true},
+	"nekoray_core.exe":         {"NekoRay", false},
+	"nekobox.exe":              {"NekoBox", true},
+	"nekobox_core.exe":         {"NekoBox", false},
+	"v2rayn.exe":               {"v2rayN", true},
+	"xray.exe":                 {"Xray", false},
+	"v2ray.exe":                {"V2Ray", false},
+	"sing-box.exe":             {"sing-box", false},
+	"clash verge.exe":          {"Clash Verge", true},
+	"clash-verge.exe":          {"Clash Verge", true},
+	"clash.exe":                {"Clash", false},
+	"clash-meta.exe":           {"Clash Meta", false},
+	"mihomo.exe":               {"Mihomo", false},
+	"mihomo-windows-amd64.exe": {"Mihomo", false},
+	"flclash.exe":              {"FlClash", true},
+	"flclashcore.exe":          {"FlClash", false},
+	"throne.exe":               {"Throne", true},
+	"happ.exe":                 {"Happ", true},
+	"happ-desktop.exe":         {"Happ", true},
+	"outline.exe":              {"Outline", true},
+	"planetvpn.exe":            {"Planet VPN", true},
+	"protonvpn.exe":            {"Proton VPN", true},
+	"protonvpn.client.exe":     {"Proton VPN", true},
+	"mullvad-gui.exe":          {"Mullvad VPN", true},
+	"mullvad-daemon.exe":       {"Mullvad VPN (служба)", false},
+	"adguardvpn.exe":           {"AdGuard VPN", true},
+	"windscribe.exe":           {"Windscribe", true},
+	"exitlag.exe":              {"ExitLag", true},
+	"radminvpn.exe":            {"Radmin VPN", true},
+	"rvcontrolsvc.exe":         {"Radmin VPN (служба)", false},
+	"zerotier_desktop_ui.exe":  {"ZeroTier", true},
+	"zerotier-one_x64.exe":     {"ZeroTier (служба)", false},
+	"tun2socks.exe":            {"tun2socks", false},
 }
 
 var (
@@ -84,7 +112,7 @@ func closeDetectedConflicts() conflictCleanupReport {
 	proxyActive := activeSystemProxyConflict() != ""
 
 	bypassStopped := false
-	for _, svcName := range []string{"zapret", "zapret1", "zapret2", "GoodbyeDPI"} {
+	for _, svcName := range []string{"zapret", "zapret1", "zapret2", "winws", "GoodbyeDPI", "ByeDPI"} {
 		if stopWindowsService(svcName) {
 			bypassStopped = true
 			addClosed("служба " + svcName)
@@ -100,6 +128,15 @@ func closeDetectedConflicts() conflictCleanupReport {
 			"OpenVPNServiceInteractive",
 			"wiresock-client-service",
 			"ProtonVPN Service",
+			"ProtonVPN WireGuard",
+			"OutlineService",
+			"PlanetVPNService",
+			"MullvadVPN",
+			"AdGuard VPN Service",
+			"WindscribeService",
+			"ExitLagService",
+			"RvControlSvc",
+			"ZeroTierOneService",
 			"WireGuardTunnel$" + foreignTunnel,
 			"AmneziaWG$" + foreignTunnel,
 		}
@@ -134,9 +171,8 @@ func closeDetectedConflicts() conflictCleanupReport {
 
 	if len(guiTargets) > 0 {
 		pidSet := make(map[uint32]bool, len(guiTargets))
-		for pid, label := range guiTargets {
+		for pid := range guiTargets {
 			pidSet[pid] = true
-			addClosed(label)
 		}
 		postCloseToPIDs(pidSet)
 		deadline := time.Now().Add(700 * time.Millisecond)
@@ -153,8 +189,10 @@ func closeDetectedConflicts() conflictCleanupReport {
 			}
 			time.Sleep(100 * time.Millisecond)
 		}
-		for pid := range guiTargets {
-			_ = terminateProcessByPID(pid)
+		for pid, label := range guiTargets {
+			if !processStillAlive(pid) || terminateProcessByPID(pid) {
+				addClosed(label)
+			}
 		}
 	}
 
@@ -181,7 +219,11 @@ func closeDetectedConflicts() conflictCleanupReport {
 
 	remaining := activeNetworkConflict()
 	if remaining != "" {
-		deadline := time.Now().Add(2500 * time.Millisecond)
+		waitDur := 2500 * time.Millisecond
+		if len(closed) > 0 {
+			waitDur = 3500 * time.Millisecond
+		}
+		deadline := time.Now().Add(waitDur)
 		for time.Now().Before(deadline) {
 			time.Sleep(250 * time.Millisecond)
 			if remaining = activeNetworkConflict(); remaining == "" {
@@ -189,10 +231,14 @@ func closeDetectedConflicts() conflictCleanupReport {
 			}
 		}
 	}
+	var retErr error
+	if remaining != "" && !wnet.IsElevated() {
+		retErr = errors.New("нужны права администратора для остановки службы")
+	}
 	if len(closed) > 0 {
 		logf("автонастройка: остановлены конфликты (%s)", strings.Join(closed, ", "))
 	}
-	return conflictCleanupReport{Closed: closed, Remaining: remaining}
+	return conflictCleanupReport{Closed: closed, Remaining: remaining, Err: retErr}
 }
 
 func postCloseToPIDs(pids map[uint32]bool) {
