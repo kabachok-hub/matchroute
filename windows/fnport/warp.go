@@ -602,21 +602,86 @@ func quicI1Candidates(preferred string) []quicFakeCandidate {
 	return out
 }
 
-// startWarp: as it is first, then, if no endpoint answers, with the QUIC decoy before the handshake
+type warpAttempt struct {
+	label string
+	ws    warpSettings
+}
+
+func warpFallbackAttempts(ws warpSettings, cands []quicFakeCandidate) []warpAttempt {
+	if ws.ctx != nil && ws.ctx.Err() != nil {
+		return nil
+	}
+	var attempts []warpAttempt
+	base := ws.effective()
+	seen := map[string]bool{
+		fmt.Sprintf("%d|%d|%d|%d|%s", base.MTU, base.Jc, base.Jmin, base.Jmax, base.I1): true,
+	}
+	add := func(label string, cand warpSettings) {
+		eff := cand.effective()
+		key := fmt.Sprintf("%d|%d|%d|%d|%s", eff.MTU, eff.Jc, eff.Jmin, eff.Jmax, eff.I1)
+		if seen[key] {
+			return
+		}
+		seen[key] = true
+		attempts = append(attempts, warpAttempt{label: label, ws: eff})
+	}
+
+	if ws.I1 == "" && len(cands) > 0 {
+		tryWS := ws
+		tryWS.I1 = cands[0].i1
+		add(fmt.Sprintf("приманка QUIC %s перед рукопожатием", fakes.Label(cands[0].name)), tryWS)
+	}
+
+	if !ws.StrongObfuscation || ws.MTU == 0 || ws.MTU > 1200 {
+		adapt := ws
+		adapt.StrongObfuscation = true
+		if adapt.MTU == 0 || adapt.MTU > 1200 {
+			adapt.MTU = 1200
+		}
+		if adapt.I1 == "" && len(cands) > 0 {
+			adapt.I1 = cands[0].i1
+			add(fmt.Sprintf("усиленная маскировка + MTU %d + приманка QUIC %s", adapt.MTU, fakes.Label(cands[0].name)), adapt)
+		} else {
+			add(fmt.Sprintf("усиленная маскировка + MTU %d", adapt.MTU), adapt)
+		}
+	}
+
+	if ws.I1 == "" && len(cands) > 1 {
+		for _, c := range cands[1:] {
+			tryWS := ws
+			tryWS.StrongObfuscation = true
+			if tryWS.MTU == 0 || tryWS.MTU > 1200 {
+				tryWS.MTU = 1200
+			}
+			tryWS.I1 = c.i1
+			add(fmt.Sprintf("усиленная маскировка + MTU %d + приманка QUIC %s", tryWS.MTU, fakes.Label(c.name)), tryWS)
+		}
+	}
+	return attempts
+}
+
+// startWarp tries the configured profile first, then automatically escalates through QUIC I1 decoys
+// and adaptive anti-DPI settings (strong obfuscation + MTU 1200) if endpoints fail handshake or HTTPS checks.
 func startWarp(ws warpSettings) (*warpTunnel, error) {
-	w, err := startWarpWith(ws)
-	if (err != errWarpNoExit && err != errWarpDownload) || ws.I1 != "" || ws.ctx != nil && ws.ctx.Err() != nil {
+	return startWarpWithPlan(ws, startWarpWith)
+}
+
+func startWarpWithPlan(ws warpSettings, connect func(warpSettings) (*warpTunnel, error)) (*warpTunnel, error) {
+	w, err := connect(ws)
+	if (err != errWarpNoExit && err != errWarpDownload) || (ws.ctx != nil && ws.ctx.Err() != nil) {
 		return w, err
 	}
-	for _, cand := range quicI1Candidates(ws.preferredFake) {
+	for _, att := range warpFallbackAttempts(ws, quicI1Candidates(ws.preferredFake)) {
 		if ws.ctx != nil && ws.ctx.Err() != nil {
 			break
 		}
-		tryWS := ws
-		tryWS.I1 = cand.i1
-		logf("WARP: ни один адрес не ответил, пробую с приманкой QUIC %s перед рукопожатием", fakes.Label(cand.name))
-		w, err = startWarpWith(tryWS)
-		if err == nil || errors.Is(err, errWarpExitRegion) || (ws.ctx != nil && ws.ctx.Err() != nil) {
+		logf("WARP: стандартная попытка не удалась, пробую (%s)", att.label)
+		w, err = connect(att.ws)
+		if err == nil {
+			logf("WARP: сработал автоподбор (%s)", att.label)
+			return w, nil
+		}
+		if errors.Is(err, errWarpExitRegion) || (err != errWarpNoExit && err != errWarpDownload) || (ws.ctx != nil && ws.ctx.Err() != nil) {
 			return w, err
 		}
 	}

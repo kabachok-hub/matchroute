@@ -240,3 +240,56 @@ func TestWarpRouteVisibleToUDPBeforeEndOfWarmup(t *testing.T) {
 	}
 	runWarpSession(warpSettings{Always: true, Domains: []string{"epicgames.com", "fortnite.com"}}, relay, lookup, connect)
 }
+
+func TestStartWarpAdaptiveFallbackEscalatesToStrongObfuscationAndMTU1200(t *testing.T) {
+	if err := fakes.Ensure(fakesDir()); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(fakesDir()) })
+
+	var tried []warpSettings
+	wantTunnel := &warpTunnel{}
+	got, err := startWarpWithPlan(warpSettings{Jc: 4, Jmin: 40, Jmax: 70}, func(ws warpSettings) (*warpTunnel, error) {
+		tried = append(tried, ws)
+		eff := ws.effective()
+		if eff.StrongObfuscation && eff.MTU == 1200 && eff.I1 != "" {
+			return wantTunnel, nil
+		}
+		return nil, errWarpNoExit
+	})
+	if err != nil || got != wantTunnel {
+		t.Fatalf("startWarpWithPlan failed: got=%v err=%v", got, err)
+	}
+	if len(tried) != 3 {
+		t.Fatalf("expected 3 attempts (base -> I1 -> strong+MTU1200+I1), got %d", len(tried))
+	}
+	if tried[0].I1 != "" || tried[1].I1 == "" || tried[1].StrongObfuscation {
+		t.Fatalf("unexpected escalation sequence in first 2 steps: %+v", tried[:2])
+	}
+	if !tried[2].StrongObfuscation || tried[2].Jc != 7 || tried[2].Jmin != 64 || tried[2].Jmax != 128 || tried[2].MTU != 1200 || tried[2].I1 == "" {
+		t.Fatalf("adaptive step did not apply strong obfuscation + MTU 1200 + I1: %+v", tried[2])
+	}
+
+	// Custom I1 configs must preserve I1 while still escalating to strong obfuscation + MTU 1200 on failure.
+	var customTried []warpSettings
+	_, _ = startWarpWithPlan(warpSettings{Jc: 4, Jmin: 40, Jmax: 70, I1: "<b 0x01>"}, func(ws warpSettings) (*warpTunnel, error) {
+		customTried = append(customTried, ws)
+		return nil, errWarpDownload
+	})
+	if len(customTried) != 2 || customTried[1].I1 != "<b 0x01>" || !customTried[1].StrongObfuscation || customTried[1].MTU != 1200 {
+		t.Fatalf("custom I1 adaptive escalation mismatch: %+v", customTried)
+	}
+
+	// Non-recoverable errors like errWarpExitRegion must stop immediately without cascading.
+	calls := 0
+	_, err = startWarpWithPlan(warpSettings{Jc: 4, Jmin: 40, Jmax: 70}, func(ws warpSettings) (*warpTunnel, error) {
+		calls++
+		if calls == 1 {
+			return nil, errWarpNoExit
+		}
+		return nil, errWarpExitRegion
+	})
+	if !errors.Is(err, errWarpExitRegion) || calls != 2 {
+		t.Fatalf("expected stop on errWarpExitRegion at attempt 2, got calls=%d err=%v", calls, err)
+	}
+}
