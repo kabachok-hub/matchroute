@@ -107,7 +107,7 @@ MatchRoute помогает обойти заморозки игрового UDP
 Для локальной сборки на Windows x64 нужны PowerShell 7, Go 1.25+ и NSIS 3.13:
 
 ```powershell
-pwsh -File windows/build-matchroute.ps1 -Version v0.5.2
+pwsh -File windows/build-matchroute.ps1 -Version v0.5.3
 ```
 
 Скрипт проверяет хеши сторонних архивов, собирает `sing-box` из зафиксированной ревизии, прогоняет модульные тесты (`./fnport`) и создаёт установщик и `SHA256SUMS.txt` в каталоге вывода (`windows/dist` по умолчанию). Теги `matchroute-v*` и ручной запуск **MatchRoute Windows installer** собирают релиз через GitHub Actions.

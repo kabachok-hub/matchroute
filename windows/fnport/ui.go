@@ -1472,6 +1472,9 @@ func (v *view) settingsTab(gtx C) D {
 	if v.quickSetup.Clicked(gtx) && !running && wait <= 0 && v.checkDone == nil && !v.profileCheck.busy() && !v.quickSetupRunning && v.quickSetupDone == nil {
 		v.startQuickSetup()
 	}
+	// Re-read check state so Step 2 started on this frame by startQuickSetup/updateProfileCheck
+	// does not trigger premature completion against a stale running=false / res=nil snapshot.
+	running, lines, res, wait = v.check.state()
 	if v.quickSetupRunning && v.quickSetupDone == nil && !v.profileCheck.busy() && !running && v.checkDone == nil {
 		done := make(chan quickSetupApplyResult, 1)
 		v.quickSetupDone = done
@@ -1652,11 +1655,19 @@ func (v *view) startQuickSetup() {
 	}
 	if len(profileCheckCandidatesWithContext(context.Background(), v.ctl.settings(), false)) == 0 {
 		v.quickSetupMsg = "Шаг 1 пропущен (нет сохранённых ВПН-профилей). Шаг 2: проверяю провайдера для игры…"
-		v.check.start(v.ctl.settings())
+		v.startQuickSetupCheck()
 		return
 	}
 	v.quickSetupMsg = "Шаг 1/2: подбираю самый быстрый ВПН-профиль для сервисов…"
 	v.startProfileCheck(targets)
+}
+
+func (v *view) startQuickSetupCheck() {
+	if !v.check.start(v.ctl.settings()) {
+		v.quickSetupRunning = false
+		v.quickSetupErr = true
+		v.quickSetupMsg = "Шаг 1/2 завершён, но проверка провайдера сейчас на паузе. Попробуйте через пару минут."
+	}
 }
 
 func (v *view) onQuickProfileDone(result profileCheckResult) {
@@ -1675,7 +1686,7 @@ func (v *view) onQuickProfileDone(result profileCheckResult) {
 	} else {
 		v.quickSetupMsg = "Шаг 1/2: подходящий ВПН не найден. Шаг 2/2: проверяю провайдера для прямой игры…"
 	}
-	v.check.start(v.ctl.settings())
+	v.startQuickSetupCheck()
 }
 
 func (v *view) onQuickApplyDone(err error) {
@@ -1684,7 +1695,7 @@ func (v *view) onQuickApplyDone(err error) {
 	} else {
 		v.quickSetupMsg = "Шаг 2/2: ВПН-профиль сохранён, проверяю провайдера и заморозку для игры…"
 	}
-	v.check.start(v.ctl.settings())
+	v.startQuickSetupCheck()
 }
 
 type quickSetupApplyResult struct {
@@ -1737,7 +1748,7 @@ func finishQuickSetupDecision(ctl *controller, res *checkResult) quickSetupApply
 func (v *view) quickSetupCard(gtx C, checkBusy bool, wait time.Duration) D {
 	return v.card(gtx, func(gtx C) D {
 		kids := v.sectionTitle("Быстрая настройка", "В один клик подбирает самый быстрый рабочий ВПН для сервисов и сразу проверяет провайдера для игры.")
-		busy := v.quickSetupRunning || v.profileCheck.busy() || checkBusy
+		busy := v.quickSetupRunning || v.quickSetupDone != nil || v.profileCheck.busy() || checkBusy
 		label := "Подобрать ВПН и проверить провайдера"
 		enabled := !busy && wait <= 0
 		if v.quickSetupRunning {

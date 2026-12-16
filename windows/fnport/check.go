@@ -87,6 +87,7 @@ type checker struct {
 	finished time.Time
 	tunnel   func() *warpTunnel // the running WARP tunnel, nil when there is none
 	own      *warpTunnel        // one brought up for the check
+	runFn    func(settings) *checkResult
 }
 
 func (k *checker) state() (bool, []string, *checkResult, time.Duration) {
@@ -118,7 +119,12 @@ func (k *checker) start(cur settings) bool {
 	k.mu.Unlock()
 	changes.Add(1)
 	go func() {
-		r := k.run(cur)
+		var r *checkResult
+		if k.runFn != nil {
+			r = k.runFn(cur)
+		} else {
+			r = k.run(cur)
+		}
 		k.mu.Lock()
 		k.running, k.result, k.finished = false, r, time.Now()
 		k.mu.Unlock()
