@@ -429,7 +429,7 @@ func probeEndpoint(ctx context.Context, ws warpSettings, ep string) (*warpTunnel
 			}
 			return nil, 0, observedColo, errWarpDevice
 		}
-		if !w.setEndpoint(ep) || !w.worksContext(ctx) {
+		if !w.setEndpoint(ep) || !w.worksContextFast(ctx) {
 			w.close()
 			return nil, 0, observedColo, nil
 		}
@@ -681,9 +681,26 @@ func warpFallbackAttempts(ws warpSettings, cands []quicFakeCandidate) []warpAtte
 	return attempts
 }
 
-// startWarp tries the configured profile first, then automatically escalates through QUIC I1 decoys
-// and adaptive anti-DPI settings (strong obfuscation + MTU 1200) if endpoints fail handshake or HTTPS checks.
+// build adaptive fallback attempts first if we already proved this network needs them,
+// avoiding minutes of failed standard attempts on every reconnect or quick-setup check.
+// Only real startWarp() consults disk memory so unit tests of startWarpWithPlan stay deterministic.
 func startWarp(ws warpSettings) (*warpTunnel, error) {
+	if !ws.StrongObfuscation && ws.MTU == 0 && ws.I1 == "" {
+		if v, ok := loadWarpAdaptiveFrom(warpAdaptivePath(), networkKey()); ok {
+			fastWS := ws
+			fastWS.StrongObfuscation = v.StrongObfuscation
+			if v.MTU != 0 {
+				fastWS.MTU = v.MTU
+			}
+			fastWS.I1 = v.I1
+			if fastWS.maxProbeEndpoints == 0 {
+				fastWS.maxProbeEndpoints = 5
+			}
+			if w, err := startWarpWith(fastWS); err == nil && w != nil {
+				return w, nil
+			}
+		}
+	}
 	return startWarpWithPlan(ws, startWarpWith)
 }
 
@@ -705,11 +722,15 @@ func startWarpWithPlan(ws warpSettings, connect func(warpSettings) (*warpTunnel,
 		if w2, err2 := connect(mtuWS); err2 == nil && w2 != nil {
 			if !w2.unstable() || w2.qualityScore() < w.qualityScore() {
 				logf("WARP: MTU 1200 стабильнее — переключаюсь на %s", w2.where())
+				rememberAdaptiveMode(mtuWS)
 				w.close()
 				return w2, nil
 			}
 			w2.close()
 		}
+		return w, nil
+	}
+	if err == nil && w != nil {
 		return w, nil
 	}
 	if (err != errWarpNoExit && err != errWarpDownload) || (ws.ctx != nil && ws.ctx.Err() != nil) {
@@ -726,6 +747,7 @@ func startWarpWithPlan(ws warpSettings, connect func(warpSettings) (*warpTunnel,
 		w, err = connect(att.ws)
 		if err == nil {
 			logf("WARP: сработал автоподбор (%s)", att.label)
+			rememberAdaptiveMode(att.ws)
 			return w, nil
 		}
 		if errors.Is(err, errWarpExitRegion) || (err != errWarpNoExit && err != errWarpDownload) || (ws.ctx != nil && ws.ctx.Err() != nil) {
@@ -952,7 +974,12 @@ func startWarpWith(ws warpSettings) (*warpTunnel, error) {
 		ctx = context.Background()
 	}
 	ws = ws.effective()
-	return selectWarpExitWithLimit(ctx, warpEndpoints(ws.Endpoint), warpCompareWindow, ws.AllowNL, ws.maxProbeEndpoints,
+	maxEps := ws.maxProbeEndpoints
+	if maxEps <= 0 {
+		// First 8 endpoints already cover all 5 fallback UDP ports across all 5 Cloudflare subnets.
+		maxEps = 8
+	}
+	return selectWarpExitWithLimit(ctx, warpEndpoints(ws.Endpoint), warpCompareWindow, ws.AllowNL, maxEps,
 		func(ctx context.Context, ep string) (*warpTunnel, time.Duration, string, error) {
 			return probeEndpoint(ctx, ws, ep)
 		})
@@ -1130,7 +1157,15 @@ func (w *warpTunnel) works() bool {
 }
 
 func (w *warpTunnel) worksContext(ctx context.Context) bool {
-	c, err := w.dialContext(ctx, netip.MustParseAddrPort("1.1.1.1:443"))
+	return w.worksContextTimeout(ctx, 6*time.Second)
+}
+
+func (w *warpTunnel) worksContextFast(ctx context.Context) bool {
+	return w.worksContextTimeout(ctx, 2500*time.Millisecond)
+}
+
+func (w *warpTunnel) worksContextTimeout(ctx context.Context, timeout time.Duration) bool {
+	c, err := w.dialTimeout(ctx, netip.MustParseAddrPort("1.1.1.1:443"), timeout)
 	if err != nil {
 		return false
 	}
@@ -1143,7 +1178,14 @@ func (w *warpTunnel) dial(dst netip.AddrPort) (net.Conn, error) {
 }
 
 func (w *warpTunnel) dialContext(parent context.Context, dst netip.AddrPort) (net.Conn, error) {
-	ctx, cancel := context.WithTimeout(parent, 6*time.Second)
+	return w.dialTimeout(parent, dst, 6*time.Second)
+}
+
+func (w *warpTunnel) dialTimeout(parent context.Context, dst netip.AddrPort, timeout time.Duration) (net.Conn, error) {
+	if w == nil || w.net == nil {
+		return nil, net.ErrClosed
+	}
+	ctx, cancel := context.WithTimeout(parent, timeout)
 	defer cancel()
 	return w.net.DialTCP(ctx, dst)
 }
@@ -1696,6 +1738,62 @@ func lastEndpoint() string {
 
 // rememberEndpoint: w's endpoint, when its exit is abroad and not severely throttled
 // (a Russian exit or <4 Mbps shaped endpoint is not worth trying first on the next start)
+func warpAdaptivePath() string {
+	return filepath.Join(filepath.Dir(warpStatePath()), "warp-adaptive.json")
+}
+
+type rememberedWarpAdaptive struct {
+	StrongObfuscation bool      `json:"strong_obfuscation,omitempty"`
+	MTU               int       `json:"mtu,omitempty"`
+	I1                string    `json:"i1,omitempty"`
+	UpdatedAt         time.Time `json:"updated_at"`
+}
+
+func loadWarpAdaptiveFrom(path, netKey string) (rememberedWarpAdaptive, bool) {
+	if path == "" || netKey == "" {
+		return rememberedWarpAdaptive{}, false
+	}
+	m := map[string]rememberedWarpAdaptive{}
+	b, err := os.ReadFile(path)
+	if err != nil || json.Unmarshal(b, &m) != nil {
+		return rememberedWarpAdaptive{}, false
+	}
+	v, ok := m[netKey]
+	if !ok || time.Since(v.UpdatedAt) > 7*24*time.Hour {
+		return rememberedWarpAdaptive{}, false
+	}
+	return v, true
+}
+
+func saveWarpAdaptiveTo(path, netKey string, ws warpSettings) {
+	if path == "" || netKey == "" || (!ws.StrongObfuscation && ws.MTU != 1200 && ws.I1 == "") {
+		return
+	}
+	m := map[string]rememberedWarpAdaptive{}
+	if b, err := os.ReadFile(path); err == nil {
+		_ = json.Unmarshal(b, &m)
+	}
+	now := time.Now()
+	for k, v := range m {
+		if now.Sub(v.UpdatedAt) > 7*24*time.Hour {
+			delete(m, k)
+		}
+	}
+	m[netKey] = rememberedWarpAdaptive{
+		StrongObfuscation: ws.StrongObfuscation,
+		MTU:               ws.MTU,
+		I1:                ws.I1,
+		UpdatedAt:         now,
+	}
+	if b, err := json.Marshal(m); err == nil {
+		_ = os.WriteFile(path, b, 0o644)
+	}
+}
+
+func rememberAdaptiveMode(ws warpSettings) {
+	saveWarpAdaptiveTo(warpAdaptivePath(), networkKey(), ws)
+}
+
 func rememberEndpoint(w *warpTunnel) {
 	k, ep := networkKey(), w.where()
 	if colo, _, _ := w.exitParts(); k == "" || ep == "" || coloCountry[colo] == "RU" {

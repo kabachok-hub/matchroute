@@ -215,7 +215,11 @@ func checkProfileCandidates(ctx context.Context, s settings, targets profileTarg
 }
 
 func checkProfile(parent context.Context, s settings, iface string, candidate connectionSettings, probes []profileProbe, checkUDP bool) (string, time.Duration) {
-	ctx, cancel := context.WithTimeout(parent, 35*time.Second)
+	timeout := 45 * time.Second
+	if candidate.Protocol == "warp" {
+		timeout = 75 * time.Second
+	}
+	ctx, cancel := context.WithTimeout(parent, timeout)
 	defer cancel()
 	router := &connectionRouter{settings: candidate, tcp: &tcpRelay{ctx: ctx}}
 	var err error
@@ -223,6 +227,7 @@ func checkProfile(parent context.Context, s settings, iface string, candidate co
 	case "warp":
 		warp := s.Warp.withFake(s)
 		warp.ctx = ctx
+		warp.maxProbeEndpoints = 5
 		router.native, err = startWarp(warp)
 	case "amneziawg":
 		router.native, err = nativeAWGConfig(candidate.Config, s, nil)

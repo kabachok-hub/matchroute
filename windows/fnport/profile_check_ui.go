@@ -37,7 +37,7 @@ func (v *view) startProfileCheck(targets profileTargets) {
 	done, snapshot := make(chan profileCheckResult, 1), v.ctl.settings()
 	p.done = done
 	go func() {
-		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
+		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Minute)
 		defer cancel()
 		done <- checkProfileCandidates(ctx, snapshot, targets)
 		changes.Add(1)
@@ -116,11 +116,17 @@ func (v *view) profileCheckCard(gtx C, otherCheck bool) D {
 			return v.button(gtx, &p.run, "Подобрать профиль", true, !p.busy() && !otherCheck && !v.quickSetupRunning && p.targets() != (profileTargets{}))
 		}))
 		if p.message != "" {
+			msg := p.message
 			color := colMuted
 			if p.messageError {
-				color = colRed
+				if v.quickSetupRunning {
+					color = colYellow
+					msg = "Шаг 1/2: не удалось подобрать рабочий ВПН — сейчас идёт шаг 2/2 (проверка провайдера для прямой игры)…"
+				} else {
+					color = colRed
+				}
 			}
-			kids = append(kids, vspace(8), layout.Rigid(v.label(13, color, p.message).Layout))
+			kids = append(kids, vspace(8), layout.Rigid(v.label(13, color, msg).Layout))
 		}
 		if p.result != nil && p.result.profile != nil && p.result.targets == p.targets() {
 			kids = append(kids, vspace(8), layout.Rigid(func(gtx C) D {

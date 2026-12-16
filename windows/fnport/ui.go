@@ -1759,6 +1759,19 @@ func (v *view) quickSetupCard(gtx C, checkBusy bool, wait time.Duration) D {
 			}
 			kids = append(kids, vspace(8), layout.Rigid(v.label(13, c, v.quickSetupMsg).Layout))
 		}
+		if v.quickSetupRunning && checkBusy {
+			_, checkLines, _, _ := v.check.state()
+			if len(checkLines) > 0 {
+				show := checkLines
+				if len(show) > 2 {
+					show = show[len(show)-2:]
+				}
+				for _, l := range show {
+					l := l
+					kids = append(kids, vspace(2), layout.Rigid(mono(v.label(12, colMuted, strings.TrimSpace(l))).Layout))
+				}
+			}
+		}
 		return layout.Flex{Axis: layout.Vertical}.Layout(gtx, kids...)
 	})
 }
