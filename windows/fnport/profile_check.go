@@ -54,7 +54,13 @@ func profileCheckCandidates(s settings) []profileCheckCandidate {
 }
 
 func profileCheckCandidatesWithContext(ctx context.Context, s settings, probePings bool) []profileCheckCandidate {
-	const limit = 6
+	return collectProfileCandidates(ctx, s, probePings, 6, true)
+}
+
+// collectProfileCandidates builds and optionally ping-ranks VPN/WARP candidates.
+// When warpWeighted is true, WARP uses a synthetic 80 ms rank so fast custom nodes run first;
+// when false, reachable custom nodes under 140 ms always precede WARP.
+func collectProfileCandidates(ctx context.Context, s settings, probePings bool, limit int, warpWeighted bool) []profileCheckCandidate {
 	var rawList []profileCheckCandidate
 	seen := func(conn connectionSettings) bool {
 		for _, c := range rawList {
@@ -99,7 +105,7 @@ func profileCheckCandidatesWithContext(ctx context.Context, s settings, probePin
 	}
 	if probePings {
 		var wg sync.WaitGroup
-		sem := make(chan struct{}, 6)
+		sem := make(chan struct{}, 8)
 		for i := range rawList {
 			if rawList[i].conn.Protocol == "warp" {
 				continue
@@ -117,15 +123,17 @@ func profileCheckCandidatesWithContext(ctx context.Context, s settings, probePin
 
 	sort.SliceStable(rawList, func(i, j int) bool {
 		pi, pj := rawList[i].ping, rawList[j].ping
-		// Keep WARP near the front when compared against slow (>120ms) or unreachable nodes,
-		// while letting fast low-ping servers run first.
+		warpRank := 80 * time.Millisecond
+		if !warpWeighted {
+			warpRank = 140 * time.Millisecond
+		}
 		ri := pi
 		if rawList[i].conn.Protocol == "warp" {
-			ri = 80 * time.Millisecond
+			ri = warpRank
 		}
 		rj := pj
 		if rawList[j].conn.Protocol == "warp" {
-			rj = 80 * time.Millisecond
+			rj = warpRank
 		}
 		switch {
 		case ri > 0 && rj > 0:
@@ -138,7 +146,7 @@ func profileCheckCandidatesWithContext(ctx context.Context, s settings, probePin
 			return false
 		}
 	})
-	if len(rawList) > limit {
+	if limit > 0 && len(rawList) > limit {
 		rawList = rawList[:limit]
 	}
 	return rawList
@@ -214,20 +222,14 @@ func checkProfileCandidates(ctx context.Context, s settings, targets profileTarg
 	return result
 }
 
-func checkProfile(parent context.Context, s settings, iface string, candidate connectionSettings, probes []profileProbe, checkUDP bool) (string, time.Duration) {
-	timeout := 45 * time.Second
-	if candidate.Protocol == "warp" {
-		timeout = 75 * time.Second
-	}
-	ctx, cancel := context.WithTimeout(parent, timeout)
-	defer cancel()
+func openCandidateRouter(ctx context.Context, s settings, iface string, candidate connectionSettings, maxWarpEndpoints int) (*connectionRouter, time.Duration, func(), string) {
 	router := &connectionRouter{settings: candidate, tcp: &tcpRelay{ctx: ctx}}
 	var err error
 	switch candidate.Protocol {
 	case "warp":
 		warp := s.Warp.withFake(s)
 		warp.ctx = ctx
-		warp.maxProbeEndpoints = 5
+		warp.maxProbeEndpoints = maxWarpEndpoints
 		router.native, err = startWarp(warp)
 	case "amneziawg":
 		router.native, err = nativeAWGConfig(candidate.Config, s, nil)
@@ -241,20 +243,28 @@ func checkProfile(parent context.Context, s settings, iface string, candidate co
 	if err != nil {
 		if candidate.Protocol == "warp" {
 			if errors.Is(err, errWarpExitRegion) {
-				return "нет разрешённого выхода WARP", 0
+				return nil, 0, func() {}, "нет разрешённого выхода WARP"
 			}
-			return "WARP не подключился (возможно, провайдер блокирует UDP)", 0
+			return nil, 0, func() {}, "WARP не подключился (возможно, провайдер блокирует UDP)"
 		}
-		return "профиль не подключился", 0
+		return nil, 0, func() {}, "профиль не подключился"
 	}
 	var measuredPing time.Duration
 	if router.native != nil {
 		measuredPing = time.Duration(router.native.lastRTT.Load())
-		defer router.native.close()
 	}
-	if tr := router.transport.Load(); tr != nil {
-		defer tr.close()
+	cleanup := func() {
+		if router.native != nil {
+			router.native.close()
+		}
+		if tr := router.transport.Load(); tr != nil {
+			tr.close()
+		}
 	}
+	return router, measuredPing, cleanup, ""
+}
+
+func runRouterHTTPProbes(ctx context.Context, router *connectionRouter, probes []profileProbe) string {
 	broker := newWinDNSBroker(router, nil, nil)
 	defer broker.closeIdle()
 	tr := &http.Transport{DialContext: func(ctx context.Context, _, addr string) (net.Conn, error) {
@@ -282,8 +292,26 @@ func checkProfile(parent context.Context, s settings, iface string, candidate co
 	}}
 	for _, probe := range probes {
 		if !probe.check(ctx, client) {
-			return probe.service + " не прошёл проверку HTTPS", measuredPing
+			return probe.service
 		}
+	}
+	return ""
+}
+
+func checkProfile(parent context.Context, s settings, iface string, candidate connectionSettings, probes []profileProbe, checkUDP bool) (string, time.Duration) {
+	timeout := 45 * time.Second
+	if candidate.Protocol == "warp" {
+		timeout = 75 * time.Second
+	}
+	ctx, cancel := context.WithTimeout(parent, timeout)
+	defer cancel()
+	router, measuredPing, cleanup, failMsg := openCandidateRouter(ctx, s, iface, candidate, 5)
+	if failMsg != "" {
+		return failMsg, 0
+	}
+	defer cleanup()
+	if failed := runRouterHTTPProbes(ctx, router, probes); failed != "" {
+		return failed + " не прошёл проверку HTTPS", measuredPing
 	}
 	if checkUDP && !checkProfileUDP(ctx, router) {
 		return "не прошла проверка UDP", measuredPing

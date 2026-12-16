@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"fmt"
 	"math/rand/v2"
 	"net"
@@ -88,6 +89,9 @@ type checker struct {
 	tunnel   func() *warpTunnel // the running WARP tunnel, nil when there is none
 	own      *warpTunnel        // one brought up for the check
 	runFn    func(settings) *checkResult
+
+	auto   autoSetupSnapshot
+	autoFn func(context.Context, settings, bool, autoSetupProgress) autoSetupOutcome
 }
 
 func (k *checker) state() (bool, []string, *checkResult, time.Duration) {
@@ -98,6 +102,16 @@ func (k *checker) state() (bool, []string, *checkResult, time.Duration) {
 		wait = checkCooldown - time.Since(k.finished)
 	}
 	return k.running, append([]string(nil), k.lines...), k.result, wait
+}
+
+func (k *checker) autoState() (autoSetupSnapshot, time.Duration) {
+	k.mu.Lock()
+	defer k.mu.Unlock()
+	wait := time.Duration(0)
+	if !k.finished.IsZero() {
+		wait = checkCooldown - time.Since(k.finished)
+	}
+	return k.auto.clone(), wait
 }
 
 func (k *checker) say(format string, a ...any) {
@@ -111,7 +125,7 @@ func (k *checker) say(format string, a ...any) {
 // start runs a check in the background; false while one runs or right after one
 func (k *checker) start(cur settings) bool {
 	k.mu.Lock()
-	if k.running || (!k.finished.IsZero() && time.Since(k.finished) < checkCooldown) {
+	if k.running || k.auto.Running || (!k.finished.IsZero() && time.Since(k.finished) < checkCooldown) {
 		k.mu.Unlock()
 		return false
 	}
@@ -126,7 +140,10 @@ func (k *checker) start(cur settings) bool {
 			r = k.run(cur)
 		}
 		k.mu.Lock()
-		k.running, k.result, k.finished = false, r, time.Now()
+		k.running, k.result = false, r
+		if r != nil && (len(r.Control) > 0 || (r.ForeignVPN == "" && r.AdapterWarning == "")) {
+			k.finished = time.Now()
+		}
 		k.mu.Unlock()
 		changes.Add(1)
 	}()

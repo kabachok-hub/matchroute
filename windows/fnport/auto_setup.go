@@ -1,0 +1,1186 @@
+package main
+
+import (
+	"context"
+	"crypto/rand"
+	"encoding/binary"
+	"errors"
+	"fmt"
+	"io"
+	"net"
+	"net/http"
+	"net/netip"
+	"sort"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/YUNGSLXRD/fnport/windows/internal/fakes"
+	"github.com/YUNGSLXRD/fnport/windows/internal/geo"
+	"github.com/YUNGSLXRD/fnport/windows/internal/qos"
+	"github.com/YUNGSLXRD/fnport/windows/internal/vpn"
+	"github.com/YUNGSLXRD/fnport/windows/internal/wnet"
+)
+
+type autoSetupProgress func(stage, detail string)
+
+type autoSetupSnapshot struct {
+	Gen       uint64
+	Running   bool
+	Stage     string
+	StageText string
+	Lines     []string
+	Result    *autoSetupResult
+}
+
+func (s autoSetupSnapshot) clone() autoSetupSnapshot {
+	out := s
+	out.Lines = append([]string(nil), s.Lines...)
+	if s.Result != nil {
+		cp := *s.Result
+		cp.SummaryLines = append([]string(nil), s.Result.SummaryLines...)
+		cp.BlockedServices = append([]string(nil), s.Result.BlockedServices...)
+		out.Result = &cp
+	}
+	return out
+}
+
+type autoSetupResult struct {
+	Success          bool
+	Conflict         string
+	Err              string
+	ReadyPct         int
+	DirectGamePct    int
+	DirectPingMs     int
+	DirectServicesOK bool
+	BlockedServices  []string
+
+	ChosenMode      string // "direct", "hybrid", "vpn_all", "partial_direct", "blocked"
+	VPNUsed         bool
+	VPNLabel        string
+	VPNProtocol     string
+	VPNPingMs       int
+	VPNUDPPct       int
+	VPNLossPct      int
+	VPNJitterMs     int
+	VPNServicesOK   bool
+	Headline        string
+	SummaryLines    []string
+	ActionHint      string
+	OfferGameVPN    bool
+	OfferDirectGame bool
+	NeedsCustomVPN  bool
+	AutoStarted     bool
+	WinningFake     string
+	WinningTTL      int
+}
+
+type autoSetupOutcome struct {
+	res          *autoSetupResult
+	provider     *checkResult
+	nextSettings *settings
+	beaconsHit   bool
+}
+
+type directServicesReport struct {
+	EpicOK    bool
+	YouTubeOK bool
+	DiscordOK bool
+	Blocked   []string
+}
+
+type tunnelUDPReport struct {
+	OK         bool
+	Got        int
+	Sent       int
+	Cutoff     int
+	MedianRTT  time.Duration
+	Jitter     time.Duration
+	LossPct    int
+	DNSUDPOnly bool
+}
+
+type vpnEvalResult struct {
+	Candidate      profileCheckCandidate
+	HandshakePing  time.Duration
+	AllServicesOK  bool
+	RequiredOK     bool
+	FailedService  string
+	UDP            tunnelUDPReport
+	ConnectErr     string
+	AdaptiveMTU    int
+	AdaptiveStrong bool
+}
+
+func (r vpnEvalResult) EffectivePingMs() int {
+	if r.UDP.MedianRTT > 0 {
+		return max(1, int(r.UDP.MedianRTT.Milliseconds()))
+	}
+	if r.HandshakePing > 0 {
+		return max(1, int(r.HandshakePing.Milliseconds()))
+	}
+	if r.Candidate.ping > 0 {
+		return max(1, int(r.Candidate.ping.Milliseconds()))
+	}
+	return 0
+}
+
+type autoSetupDeps struct {
+	conflict       func() string
+	adapterInfo    func(string) (wnet.IfaceInfo, error)
+	beacons        func() []netip.Addr
+	pingBeacon     func(netip.Addr) time.Duration
+	runProvider    func(settings) *checkResult
+	directServices func(context.Context, []epicResult) directServicesReport
+	registerWarp   func(warpSettings) (warpSettings, error)
+	saveWarp       func(warpSettings)
+	listCandidates func(context.Context, settings) []profileCheckCandidate
+	evalVPN        func(context.Context, settings, string, profileCheckCandidate, []netip.Addr, directServicesReport) vpnEvalResult
+	stopEngine     func()
+	startEngine    func() error
+}
+
+func defaultAutoSetupDeps(k *checker, ctl *controller) autoSetupDeps {
+	return autoSetupDeps{
+		conflict:    activeNetworkConflict,
+		adapterInfo: usePhysical,
+		beacons:     resolveBeacons,
+		pingBeacon: func(b netip.Addr) time.Duration {
+			return qos.Ping(b, 5)
+		},
+		runProvider: func(s settings) *checkResult {
+			return k.run(s)
+		},
+		directServices: checkDirectServices,
+		registerWarp:   registerWarp,
+		saveWarp: func(ws warpSettings) {
+			if ctl != nil {
+				_ = ctl.update(func(cur *settings) error {
+					cur.Warp = ws
+					cur.Warp.Enabled = false
+					return nil
+				})
+			}
+		},
+		listCandidates: func(ctx context.Context, s settings) []profileCheckCandidate {
+			return collectProfileCandidates(ctx, s, true, 0, false)
+		},
+		evalVPN: evaluateVPNCandidate,
+		stopEngine: func() {
+			if ctl != nil {
+				ctl.stop()
+			}
+		},
+		startEngine: func() error {
+			if ctl == nil {
+				return nil
+			}
+			ctl.start()
+			st, why := ctl.state()
+			if st != stateOn {
+				if why == "" {
+					why = "не удалось запустить MatchRoute"
+				}
+				return errors.New(why)
+			}
+			return nil
+		},
+	}
+}
+
+func (k *checker) startAuto(ctl *controller) bool {
+	k.mu.Lock()
+	if k.running || k.auto.Running || (!k.finished.IsZero() && time.Since(k.finished) < checkCooldown) {
+		k.mu.Unlock()
+		return false
+	}
+	st, _ := ctl.state()
+	wasOn := st == stateOn || st == stateStarting
+	cur := ctl.settings()
+	k.auto.Gen++
+	k.auto.Running = true
+	k.auto.Stage = "Подготовка"
+	k.auto.StageText = "Проверяю конфликты и подготавливаю замер…"
+	k.auto.Lines = nil
+	k.auto.Result = nil
+	k.lines = nil
+	autoFn := k.autoFn
+	k.mu.Unlock()
+	changes.Add(1)
+
+	go func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 6*time.Minute)
+		defer cancel()
+
+		progress := func(stage, detail string) {
+			k.mu.Lock()
+			k.auto.Stage = stage
+			if detail != "" {
+				k.auto.StageText = detail
+				k.auto.Lines = append(k.auto.Lines, detail)
+				if len(k.auto.Lines) > 5 {
+					k.auto.Lines = append([]string(nil), k.auto.Lines[len(k.auto.Lines)-5:]...)
+				}
+			}
+			k.auto.Gen++
+			k.mu.Unlock()
+			logf("автонастройка: %s — %s", stage, detail)
+			changes.Add(1)
+		}
+
+		var out autoSetupOutcome
+		if autoFn != nil {
+			out = autoFn(ctx, cur, wasOn, progress)
+		} else {
+			out = runAutoSetup(ctx, k, cur, wasOn, defaultAutoSetupDeps(k, ctl), progress)
+		}
+
+		if out.nextSettings != nil {
+			progress("Сохранение", "Применяю оптимальные настройки…")
+			next := *out.nextSettings
+			if err := ctl.update(func(s *settings) error {
+				applyAutoSetupTarget(s, next)
+				return nil
+			}); err != nil {
+				if out.res == nil {
+					out.res = &autoSetupResult{}
+				}
+				out.res.Success = false
+				out.res.Err = "Не удалось сохранить настройки: " + err.Error()
+				out.res.Headline = "Ошибка сохранения настроек"
+			} else if wasOn && out.res != nil && out.res.Success {
+				progress("Запуск", "Включаю MatchRoute с обновлёнными настройками…")
+				ctl.start()
+				if sNow, why := ctl.state(); sNow == stateOn {
+					out.res.AutoStarted = true
+				} else if why != "" {
+					out.res.ActionHint = "Настройки сохранены, но перезапуск не удался: " + why
+				}
+			} else if wasOn && out.res != nil && !out.res.Success {
+				out.res.ActionHint = strings.TrimSpace(out.res.ActionHint + " MatchRoute сейчас выключен после проверки.")
+			}
+		} else if wasOn && out.res != nil && !out.res.Success {
+			out.res.ActionHint = strings.TrimSpace(out.res.ActionHint + " MatchRoute сейчас выключен после проверки.")
+		}
+
+		k.mu.Lock()
+		k.auto.Running = false
+		k.auto.Stage = "Готово"
+		if out.res != nil {
+			k.auto.StageText = out.res.Headline
+			k.auto.Result = out.res
+		}
+		if out.provider != nil {
+			k.result = out.provider
+		}
+		if out.beaconsHit {
+			k.finished = time.Now()
+		}
+		k.auto.Gen++
+		k.mu.Unlock()
+		changes.Add(1)
+	}()
+	return true
+}
+
+func applyAutoSetupTarget(dst *settings, next settings) {
+	dst.Fake = next.Fake
+	dst.FakeTTL = next.FakeTTL
+	dst.Warp = next.Warp
+	dst.Warp.Enabled = false
+	dst.Connection.Enabled = next.Connection.Enabled
+	dst.Connection.Protocol = next.Connection.Protocol
+	dst.Connection.Config = next.Connection.Config
+	dst.Connection.SourceText = next.Connection.SourceText
+	dst.Connection.Final = next.Connection.Final
+	dst.Connection.Subscription = cloneSubscription(next.Connection.Subscription)
+	dst.Connection.AllIPv4 = next.Connection.AllIPv4
+	dst.Connection.BypassRU = next.Connection.BypassRU
+	dst.Connection.BypassGames = next.Connection.BypassGames
+	if len(next.Connection.BypassGameIDs) > 0 {
+		dst.Connection.BypassGameIDs = append([]string(nil), next.Connection.BypassGameIDs...)
+	}
+	dst.Connection.Epic = next.Connection.Epic
+	dst.Connection.EpicAlways = next.Connection.EpicAlways
+	dst.Connection.YouTube = next.Connection.YouTube
+	dst.Connection.Discord = next.Connection.Discord
+	dst.Connection.BlockQUIC = next.Connection.BlockQUIC
+	dst.Connection.DirectSplitTLS = next.Connection.DirectSplitTLS
+}
+
+func runAutoSetup(ctx context.Context, k *checker, cur settings, wasOn bool, deps autoSetupDeps, progress autoSetupProgress) autoSetupOutcome {
+	migrateLegacyWarp(&cur)
+	if conflict := deps.conflict(); conflict != "" {
+		msg := fmt.Sprintf("Закройте %s перед автонастройкой", conflict)
+		return autoSetupOutcome{
+			res: &autoSetupResult{
+				Success:      false,
+				Conflict:     conflict,
+				Headline:     msg,
+				SummaryLines: []string{"Сторонний обход или ВПН искажает замеры провайдера и конфликтует с адаптером MatchRoute."},
+				ActionHint:   "Выключите конфликтующую программу через трей или снимите системный прокси Windows, затем нажмите «Подобрать настройку» снова.",
+			},
+		}
+	}
+
+	if wasOn {
+		progress("Подготовка", "Временно отключаю MatchRoute для чистой проверки линии без ВПН…")
+		deps.stopEngine()
+	}
+
+	ifaceInfo, err := deps.adapterInfo(cur.Adapter)
+	if err != nil {
+		return autoSetupOutcome{
+			res: &autoSetupResult{
+				Success:      false,
+				Err:          err.Error(),
+				Headline:     "Не найден сетевой адаптер",
+				SummaryLines: []string{err.Error()},
+				ActionHint:   "Проверьте подключение к интернету или выберите адаптер вручную в «Настройках».",
+			},
+		}
+	}
+
+	// Measure direct European Epic ping before full provider check while line is untouched.
+	progress("Прямой пинг", "Измеряю базовую задержку до серверов Epic в Европе…")
+	var beacons []netip.Addr
+	if k != nil {
+		k.beacons.Lock()
+	}
+	beacons = deps.beacons()
+	directPingMs := measureDirectBeaconsPing(beacons, deps.pingBeacon)
+	if k != nil {
+		k.beacons.Unlock()
+	}
+
+	// Stage 1: Check provider on raw physical line WITHOUT premature WARP boot.
+	progress("Этап 1/3 · Игра напрямую", "Проверяю роутер (NAT), заморозку игрового UDP и подбираю фейк с TTL…")
+	directSnap := cur
+	directSnap.Connection.Enabled = false
+	directSnap.Warp.Enabled = false
+	prov := deps.runProvider(directSnap)
+	beaconsHit := prov != nil && len(prov.Control) > 0
+	directGamePct, directGameNote := scoreDirectGame(prov)
+
+	bestFake, bestTTL := cur.Fake, cur.FakeTTL
+	if prov != nil && prov.Recommend != nil {
+		bestFake, bestTTL = prov.Recommend.Fake, prov.Recommend.FakeTTL
+	}
+	if bestTTL < 1 {
+		bestTTL = defaultSettings().FakeTTL
+	}
+
+	// Stage 2: Check whether services (Epic HTTPS, YouTube, Discord) open directly without VPN.
+	progress("Этап 2/3 · Сервисы без ВПН", "Проверяю, открываются ли напрямую Epic, YouTube и Discord…")
+	var epicDirect []epicResult
+	if prov != nil {
+		epicDirect = prov.Epic
+	}
+	directSvc := deps.directServices(ctx, epicDirect)
+
+	// Stage 3: Escalate to VPN when direct game fails (<70%) OR any service is blocked directly.
+	work := cur
+	work.Fake, work.FakeTTL = bestFake, bestTTL
+	var bestVPN *vpnEvalResult
+	var warpRegErr error
+
+	needVPN := directGamePct < 70 || len(directSvc.Blocked) > 0
+	if needVPN && ctx.Err() == nil {
+		cands := deps.listCandidates(ctx, work)
+		if len(cands) == 0 && !work.Warp.ready() && deps.registerWarp != nil {
+			progress("Этап 3/3 · Ключ WARP", "Готовых профилей нет — автоматически регистрирую бесплатный ключ WARP…")
+			ws, rerr := deps.registerWarp(work.Warp)
+			if rerr == nil && ws.ready() {
+				ws.Enabled = false
+				work.Warp = ws
+				if deps.saveWarp != nil {
+					deps.saveWarp(ws)
+				}
+				cands = deps.listCandidates(ctx, work)
+			} else {
+				warpRegErr = rerr
+			}
+		}
+
+		cands = prioritizeAutoCandidates(cands)
+		for i, cand := range cands {
+			if ctx.Err() != nil {
+				break
+			}
+			progress("Этап 3/3 · Подбор ВПН", fmt.Sprintf("Проверяю «%s» (%d из %d): сервисы, пинг и игровой UDP…", cand.label, i+1, len(cands)))
+			eval := deps.evalVPN(ctx, work, ifaceInfo.Alias, cand, beacons, directSvc)
+			if cand.conn.Protocol == "warp" && eval.AdaptiveMTU == 1200 {
+				work.Warp.MTU = 1200
+			}
+			if cand.conn.Protocol == "warp" && eval.AdaptiveStrong {
+				work.Warp.StrongObfuscation = true
+			}
+			if bestVPN == nil || betterVPNEval(eval, *bestVPN) {
+				cp := eval
+				bestVPN = &cp
+			}
+			if bestVPN != nil && bestVPN.AllServicesOK && bestVPN.UDP.OK && bestVPN.UDP.LossPct == 0 &&
+				bestVPN.UDP.MedianRTT > 0 && bestVPN.UDP.MedianRTT <= 90*time.Millisecond && bestVPN.UDP.Jitter < 50*time.Millisecond {
+				break
+			}
+		}
+
+		// If saved profiles could not open required services and WARP is not registered yet, auto-register WARP as rescue fallback.
+		if (bestVPN == nil || !bestVPN.RequiredOK) && !work.Warp.ready() && warpRegErr == nil && deps.registerWarp != nil && ctx.Err() == nil {
+			progress("Этап 3/3 · Резервный WARP", "Сохранённые профили не подошли — пробую бесплатный ключ WARP…")
+			ws, rerr := deps.registerWarp(work.Warp)
+			if rerr == nil && ws.ready() {
+				ws.Enabled = false
+				work.Warp = ws
+				if deps.saveWarp != nil {
+					deps.saveWarp(ws)
+				}
+				eval := deps.evalVPN(ctx, work, ifaceInfo.Alias, profileCheckCandidate{label: "WARP", conn: connectionSettings{Protocol: "warp", Enabled: true}}, beacons, directSvc)
+				if bestVPN == nil || betterVPNEval(eval, *bestVPN) {
+					cp := eval
+					bestVPN = &cp
+				}
+			} else {
+				warpRegErr = rerr
+			}
+		}
+	}
+
+	res, nextSet := decideAutoSetupPlan(work, directPingMs, prov, directGamePct, directGameNote, directSvc, bestVPN, warpRegErr)
+	return autoSetupOutcome{
+		res:          res,
+		provider:     prov,
+		nextSettings: nextSet,
+		beaconsHit:   beaconsHit,
+	}
+}
+
+func measureDirectBeaconsPing(beacons []netip.Addr, pingFn func(netip.Addr) time.Duration) int {
+	if len(beacons) == 0 || pingFn == nil {
+		return 0
+	}
+	type cityRTT struct {
+		city string
+		ms   int
+	}
+	ch := make(chan cityRTT, len(beacons))
+	for _, b := range beacons {
+		go func(addr netip.Addr) {
+			d := pingFn(addr)
+			ms := 0
+			if d > 0 {
+				ms = max(1, int(d.Milliseconds()))
+			}
+			ch <- cityRTT{city: geo.City(addr), ms: ms}
+		}(b)
+	}
+	bestMs := 0
+	frankfurtMs := 0
+	for range beacons {
+		r := <-ch
+		if r.ms <= 0 {
+			continue
+		}
+		if r.city == "frankfurt" && (frankfurtMs == 0 || r.ms < frankfurtMs) {
+			frankfurtMs = r.ms
+		}
+		if bestMs == 0 || r.ms < bestMs {
+			bestMs = r.ms
+		}
+	}
+	if frankfurtMs > 0 {
+		return frankfurtMs
+	}
+	return bestMs
+}
+
+func prioritizeAutoCandidates(cands []profileCheckCandidate) []profileCheckCandidate {
+	if len(cands) == 0 {
+		return nil
+	}
+	var reachable, warpList, unreachable []profileCheckCandidate
+	for _, c := range cands {
+		switch {
+		case c.conn.Protocol == "warp":
+			warpList = append(warpList, c)
+		case c.ping > 0:
+			reachable = append(reachable, c)
+		default:
+			unreachable = append(unreachable, c)
+		}
+	}
+	var out []profileCheckCandidate
+	fastCustom := min(4, len(reachable))
+	out = append(out, reachable[:fastCustom]...)
+	out = append(out, warpList...)
+	if len(out) < 5 && len(reachable) > fastCustom {
+		rem := min(5-len(out), len(reachable)-fastCustom)
+		out = append(out, reachable[fastCustom:fastCustom+rem]...)
+	}
+	if len(reachable) == 0 && len(out) < 4 {
+		rem := min(2, len(unreachable))
+		out = append(out, unreachable[:rem]...)
+	}
+	return out
+}
+
+func scoreDirectGame(r *checkResult) (int, string) {
+	if r == nil || r.Freeze == "no_reply" {
+		return 0, "маяки Epic напрямую не отвечают"
+	}
+	switch r.Freeze {
+	case "unclear":
+		if r.PortKept == "yes" {
+			return 40, "ответов маяков недостаточно, но роутер держит порт"
+		}
+		return 20, "ответов маяков недостаточно и поведение NAT неясно"
+	case "no":
+		pct := 100
+		reasons := []string{"заморозки на маяках нет"}
+		switch r.PortKept {
+		case "no":
+			pct -= 25
+			reasons = append(reasons, "роутер/провайдер меняет порт")
+		case "unknown":
+			pct -= 15
+			reasons = append(reasons, "сохранение порта не подтверждено")
+		default:
+			reasons = append(reasons, "порт сохраняется")
+		}
+		if r.Loss >= 20 {
+			pct -= 25
+			reasons = append(reasons, fmt.Sprintf("потери %d%%", r.Loss))
+		} else if r.Loss > 0 {
+			pct -= 10
+		}
+		if r.Fake == "kills" && r.Recommend == nil {
+			pct -= 30
+			reasons = append(reasons, "текущий фейк мешает потокам")
+		}
+		return max(10, min(100, pct)), strings.Join(reasons, ", ")
+	case "yes":
+		switch r.Fake {
+		case "works":
+			pct := 100
+			reasons := []string{"фейк снимает заморозку (2 полные серии)"}
+			switch r.PortKept {
+			case "no":
+				pct -= 25
+				reasons = append(reasons, "но роутер/NAT меняет порт")
+			case "unknown":
+				pct -= 10
+			}
+			if r.Loss >= 20 {
+				pct -= 20
+				reasons = append(reasons, fmt.Sprintf("потери %d%%", r.Loss))
+			} else if r.Loss > 0 {
+				pct -= 10
+			}
+			return max(15, min(100, pct)), strings.Join(reasons, ", ")
+		case "partial":
+			pct := 70
+			reasons := []string{"часть проб с фейком прошла"}
+			if r.PortKept == "no" {
+				pct -= 30
+				reasons = append(reasons, "порт меняется")
+			} else if r.Loss >= 20 {
+				pct -= 15
+			}
+			return max(15, pct), strings.Join(reasons, ", ")
+		case "kills", "fails":
+			if r.PortKept == "yes" {
+				return 35, "фейк не снял заморозку, но роутер держит порт (возможен перебор портов)"
+			}
+			return 10, "заморозка не снимается и порт меняется — напрямую вероятен отказ"
+		default:
+			if r.PortKept == "yes" {
+				return 45, "поведение фейка неясно, но роутер держит порт"
+			}
+			return 25, "поведение фейка неясно"
+		}
+	default:
+		return 25, "результат прямой проверки неполный"
+	}
+}
+
+func resolveDirectServiceIP(ctx context.Context, host string) netip.Addr {
+	if ip := publicLookup(host); ip.IsValid() {
+		return ip
+	}
+	cctx, cancel := context.WithTimeout(ctx, 2500*time.Millisecond)
+	defer cancel()
+	ips, _ := net.DefaultResolver.LookupNetIP(cctx, "ip4", host)
+	for _, ip := range ips {
+		if ip = ip.Unmap(); vpn.IsRoutableIPv4(ip) && !geo.IsFakeIP(ip) {
+			return ip
+		}
+	}
+	return netip.Addr{}
+}
+
+func probeDirectHTTPS(ctx context.Context, host, path string, allowEpic bool) bool {
+	ip := resolveDirectServiceIP(ctx, host)
+	if !ip.IsValid() {
+		return false
+	}
+	tr := &http.Transport{DialContext: func(dctx context.Context, _, _ string) (net.Conn, error) {
+		cctx, cancel := context.WithTimeout(dctx, 3500*time.Millisecond)
+		defer cancel()
+		return wnet.DialTCP(cctx, netip.AddrPortFrom(ip, 443))
+	}}
+	defer tr.CloseIdleConnections()
+	cl := &http.Client{Transport: tr, Timeout: 6 * time.Second, CheckRedirect: func(*http.Request, []*http.Request) error {
+		return http.ErrUseLastResponse
+	}}
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, "https://"+host+path, nil)
+	if err != nil {
+		return false
+	}
+	req.Header.Set("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64)")
+	resp, err := cl.Do(req)
+	if err != nil {
+		return false
+	}
+	defer resp.Body.Close()
+	status := resp.StatusCode
+	if status < 200 || status >= 300 {
+		if !allowEpic || (status != http.StatusBadRequest && status != http.StatusUnauthorized && status != http.StatusNotFound) {
+			return false
+		}
+	}
+	_, err = io.Copy(io.Discard, io.LimitReader(resp.Body, 128<<10))
+	return err == nil
+}
+
+func checkDirectServices(parent context.Context, epicResults []epicResult) directServicesReport {
+	ctx, cancel := context.WithTimeout(parent, 12*time.Second)
+	defer cancel()
+
+	var (
+		wg        sync.WaitGroup
+		epicOK    = len(epicResults) > 0 && len(epicBlocked(epicResults)) == 0
+		youtubeOK bool
+		discordOK bool
+	)
+	if len(epicResults) == 0 {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			epicOK = probeDirectHTTPS(ctx, "account-public-service-prod.ol.epicgames.com", "/account/api/oauth/verify", true) &&
+				probeDirectHTTPS(ctx, "fortnite-matchmaking-public-service-live-eu.ol.epicgames.com", "/", true)
+		}()
+	}
+	wg.Add(2)
+	go func() {
+		defer wg.Done()
+		youtubeOK = probeDirectHTTPS(ctx, "www.youtube.com", "/robots.txt", false) &&
+			probeDirectHTTPS(ctx, "i.ytimg.com", "/vi/jNQXAC9IVRw/hqdefault.jpg", false)
+	}()
+	go func() {
+		defer wg.Done()
+		discordOK = probeDirectHTTPS(ctx, "discord.com", "/api/v10/gateway", false)
+	}()
+	wg.Wait()
+
+	var blocked []string
+	if !epicOK {
+		if list := epicBlocked(epicResults); len(list) > 0 {
+			blocked = append(blocked, "Epic ("+strings.Join(list, ", ")+")")
+		} else {
+			blocked = append(blocked, "Epic")
+		}
+	}
+	if !youtubeOK {
+		blocked = append(blocked, "YouTube")
+	}
+	if !discordOK {
+		blocked = append(blocked, "Discord")
+	}
+	return directServicesReport{
+		EpicOK:    epicOK,
+		YouTubeOK: youtubeOK,
+		DiscordOK: discordOK,
+		Blocked:   blocked,
+	}
+}
+
+func evaluateVPNCandidate(parent context.Context, s settings, iface string, cand profileCheckCandidate, beacons []netip.Addr, directSvc directServicesReport) vpnEvalResult {
+	out := vpnEvalResult{Candidate: cand, HandshakePing: cand.ping}
+	timeout := 45 * time.Second
+	if cand.conn.Protocol == "warp" {
+		timeout = 75 * time.Second
+	}
+	ctx, cancel := context.WithTimeout(parent, timeout)
+	defer cancel()
+
+	router, measuredPing, cleanup, failMsg := openCandidateRouter(ctx, s, iface, cand.conn, 5)
+	if failMsg != "" {
+		out.ConnectErr = failMsg
+		return out
+	}
+	defer cleanup()
+	if measuredPing > 0 {
+		out.HandshakePing = measuredPing
+	}
+	if router.native != nil && router.native.net != nil && router.native.bind != nil {
+		// Record whether WARP auto-escalation switched to MTU 1200.
+		if s.Warp.MTU != 1200 && router.native.udpLoss.Load() == 0 && router.native.udpJitter.Load() > 0 && router.native.udpJitter.Load() < int64(90*time.Millisecond) {
+			if prev, ok := loadWarpAdaptiveFrom(warpAdaptivePath(), networkKey()); ok {
+				if prev.MTU == 1200 {
+					out.AdaptiveMTU = 1200
+				}
+				if prev.StrongObfuscation {
+					out.AdaptiveStrong = true
+				}
+			}
+		}
+	}
+
+	requiredProbes := []profileProbe{
+		{"Fortnite", "https://fortnite-matchmaking-public-service-live-eu.ol.epicgames.com/", true},
+		{"Epic вход", "https://account-public-service-prod.ol.epicgames.com/account/api/oauth/verify", true},
+	}
+	if !directSvc.YouTubeOK {
+		requiredProbes = append(requiredProbes,
+			profileProbe{"YouTube", "https://www.youtube.com/robots.txt", false},
+			profileProbe{"YouTube CDN", "https://i.ytimg.com/vi/jNQXAC9IVRw/hqdefault.jpg", false},
+		)
+	}
+	if !directSvc.DiscordOK {
+		requiredProbes = append(requiredProbes, profileProbe{"Discord", "https://discord.com/api/v10/gateway", false})
+	}
+
+	if failed := runRouterHTTPProbes(ctx, router, requiredProbes); failed != "" {
+		out.FailedService = failed
+		return out
+	}
+	out.RequiredOK = true
+
+	var optionalProbes []profileProbe
+	if directSvc.YouTubeOK {
+		optionalProbes = append(optionalProbes, profileProbe{"YouTube", "https://www.youtube.com/robots.txt", false})
+	}
+	if directSvc.DiscordOK {
+		optionalProbes = append(optionalProbes, profileProbe{"Discord", "https://discord.com/api/v10/gateway", false})
+	}
+	out.AllServicesOK = len(optionalProbes) == 0 || runRouterHTTPProbes(ctx, router, optionalProbes) == ""
+	out.UDP = probeTunnelGameUDP(ctx, router, beacons)
+	return out
+}
+
+func probeTunnelGameUDP(parent context.Context, router *connectionRouter, beacons []netip.Addr) tunnelUDPReport {
+	if router == nil {
+		return tunnelUDPReport{}
+	}
+	if len(beacons) == 0 {
+		for _, ip := range beaconFallback {
+			if addr, err := netip.ParseAddr(ip); err == nil {
+				beacons = append(beacons, addr)
+			}
+		}
+	}
+	best := tunnelUDPReport{}
+	limit := min(2, len(beacons))
+	for i := 0; i < limit; i++ {
+		rep := probeTunnelUDPBeacon(parent, router, beacons[i])
+		if rep.Got > best.Got || (rep.Got == best.Got && rep.MedianRTT > 0 && (best.MedianRTT == 0 || rep.MedianRTT < best.MedianRTT)) {
+			best = rep
+		}
+		if rep.OK {
+			return rep
+		}
+	}
+	if best.Got == 0 {
+		best.DNSUDPOnly = checkProfileUDP(parent, router)
+	}
+	return best
+}
+
+func probeTunnelUDPBeacon(parent context.Context, router *connectionRouter, beacon netip.Addr) tunnelUDPReport {
+	ctx, cancel := context.WithTimeout(parent, 5*time.Second)
+	defer cancel()
+
+	dialCtx, dialCancel := context.WithTimeout(ctx, 2500*time.Millisecond)
+	conn, err := router.dial(dialCtx, netip.AddrPortFrom(beacon, qos.EchoPort), true)
+	dialCancel()
+	if err != nil {
+		return tunnelUDPReport{}
+	}
+	defer conn.Close()
+	return probeUDPConn(ctx, conn)
+}
+
+func probeUDPConn(ctx context.Context, conn net.Conn) tunnelUDPReport {
+	const (
+		totalPkts = qos.Pkts
+		pktGap    = 25 * time.Millisecond
+		tailWait  = 450 * time.Millisecond
+	)
+	stopWatch := context.AfterFunc(ctx, func() { _ = conn.Close() })
+	defer stopWatch()
+
+	var tag [2]byte
+	_, _ = rand.Read(tag[:])
+	sentAt := make([]time.Time, totalPkts)
+	rtts := make([]time.Duration, 0, totalPkts)
+	var echoes qos.Echoes
+	var mu sync.Mutex
+	doneRead := make(chan struct{})
+
+	go func() {
+		defer close(doneRead)
+		buf := make([]byte, 2048)
+		for {
+			n, rerr := conn.Read(buf)
+			if rerr != nil {
+				return
+			}
+			now := time.Now()
+			mu.Lock()
+			echoes.Record(tag, buf[:n])
+			if n >= 4 && buf[0] == tag[0] && buf[1] == tag[1] {
+				seq := int(binary.BigEndian.Uint16(buf[2:4]))
+				if seq < totalPkts && !sentAt[seq].IsZero() {
+					rtts = append(rtts, max(time.Millisecond, now.Sub(sentAt[seq])))
+				}
+			}
+			mu.Unlock()
+		}
+	}()
+
+sendLoop:
+	for seq := 0; seq < totalPkts; seq++ {
+		if ctx.Err() != nil {
+			break
+		}
+		if seq > 0 {
+			select {
+			case <-ctx.Done():
+				break sendLoop
+			case <-time.After(pktGap):
+			}
+		}
+		mu.Lock()
+		sentAt[seq] = time.Now()
+		mu.Unlock()
+		if _, werr := conn.Write(qos.Packet(tag, seq)); werr != nil {
+			break
+		}
+	}
+	_ = conn.SetReadDeadline(time.Now().Add(tailWait))
+	<-doneRead
+
+	mu.Lock()
+	raw := echoes.Result()
+	last := echoes.Last()
+	samples := append([]time.Duration(nil), rtts...)
+	mu.Unlock()
+
+	got := qos.Got(raw)
+	lossPct := (totalPkts - got) * 100 / totalPkts
+	cutoff := 0
+	if got < qos.PassMin && last > 0 && got == last {
+		cutoff = last
+	}
+	var median, jitter time.Duration
+	if len(samples) > 0 {
+		sort.Slice(samples, func(i, j int) bool { return samples[i] < samples[j] })
+		median = samples[len(samples)/2]
+		hi := samples[len(samples)-1]
+		if len(samples) >= 5 {
+			hi = samples[len(samples)-2]
+		}
+		if hi > median {
+			jitter = hi - median
+		}
+	}
+	return tunnelUDPReport{
+		OK:        qos.Passed(raw) && cutoff == 0,
+		Got:       got,
+		Sent:      totalPkts,
+		Cutoff:    cutoff,
+		MedianRTT: median,
+		Jitter:    jitter,
+		LossPct:   lossPct,
+	}
+}
+
+func betterVPNEval(a, b vpnEvalResult) bool {
+	if a.RequiredOK != b.RequiredOK {
+		return a.RequiredOK
+	}
+	if a.AllServicesOK != b.AllServicesOK {
+		return a.AllServicesOK
+	}
+	if a.UDP.OK != b.UDP.OK {
+		return a.UDP.OK
+	}
+	if a.UDP.DNSUDPOnly != b.UDP.DNSUDPOnly && !a.UDP.OK {
+		return a.UDP.DNSUDPOnly
+	}
+	if a.UDP.Got != b.UDP.Got && (a.UDP.LossPct > 5 || b.UDP.LossPct > 5) {
+		return a.UDP.Got > b.UDP.Got
+	}
+	pa := a.EffectivePingMs() + int(a.UDP.Jitter.Milliseconds()/2)
+	pb := b.EffectivePingMs() + int(b.UDP.Jitter.Milliseconds()/2)
+	if a.Candidate.conn.Protocol == "warp" {
+		pa += 15
+	}
+	if b.Candidate.conn.Protocol == "warp" {
+		pb += 15
+	}
+	if pa > 0 && pb > 0 {
+		return pa < pb
+	}
+	return pa > 0
+}
+
+func decideAutoSetupPlan(base settings, directPingMs int, prov *checkResult, directGamePct int, directGameNote string, directSvc directServicesReport, vpnBest *vpnEvalResult, warpRegErr error) (*autoSetupResult, *settings) {
+	next := base
+	next.Warp.Enabled = false
+	res := &autoSetupResult{
+		DirectGamePct:    directGamePct,
+		DirectPingMs:     directPingMs,
+		DirectServicesOK: len(directSvc.Blocked) == 0,
+		BlockedServices:  append([]string(nil), directSvc.Blocked...),
+		WinningFake:      base.Fake,
+		WinningTTL:       base.FakeTTL,
+	}
+
+	fakeDesc := "без фейка"
+	if base.Fake != "" {
+		fakeDesc = fmt.Sprintf("%s, TTL %d", fakes.Label(base.Fake), base.FakeTTL)
+	}
+	pingLine := "Прямой пинг до Epic (Европа): не отвечает"
+	if directPingMs > 0 {
+		pingLine = fmt.Sprintf("Прямой пинг до Epic (Европа): %d мс", directPingMs)
+	}
+	res.SummaryLines = append(res.SummaryLines, pingLine)
+	res.SummaryLines = append(res.SummaryLines, fmt.Sprintf("Игра напрямую: %d%% (%s · %s)", directGamePct, directGameNote, fakeDesc))
+	if len(directSvc.Blocked) == 0 {
+		res.SummaryLines = append(res.SummaryLines, "Сервисы без ВПН: Epic, YouTube и Discord открываются напрямую.")
+	} else {
+		res.SummaryLines = append(res.SummaryLines, "Сервисы без ВПН не открылись: "+strings.Join(directSvc.Blocked, ", ")+".")
+	}
+
+	// Case 1: Direct game >= 70% AND all services open cleanly without VPN.
+	if directGamePct >= 70 && len(directSvc.Blocked) == 0 {
+		next.Connection.Enabled = false
+		if next.Connection.Protocol == "" {
+			next.Connection.Protocol = "off"
+		}
+		res.Success = true
+		res.ChosenMode = "direct"
+		res.ReadyPct = directGamePct
+		res.Headline = fmt.Sprintf("Готовность: %d%% — прямой режим без ВПН (минимальный пинг)", directGamePct)
+		res.SummaryLines = append(res.SummaryLines, "Режим: прямая игра без ВПН («"+fakeDesc+"»).")
+		if directGamePct < 90 {
+			res.ActionHint = "Роутер или провайдер меняет порт — если в матч не пустит, добавьте ВПН в «Подключениях»."
+		} else {
+			res.ActionHint = "Нажмите «Включить MatchRoute» и заходите в игру."
+		}
+		return res, &next
+	}
+
+	applyVPN := func(v vpnEvalResult, allIPv4 bool) {
+		res.VPNUsed = true
+		res.VPNLabel = v.Candidate.label
+		res.VPNProtocol = v.Candidate.conn.Protocol
+		res.VPNPingMs = v.EffectivePingMs()
+		if v.UDP.Sent > 0 {
+			res.VPNUDPPct = v.UDP.Got * 100 / v.UDP.Sent
+		}
+		res.VPNLossPct = v.UDP.LossPct
+		res.VPNJitterMs = int(v.UDP.Jitter.Milliseconds())
+		res.VPNServicesOK = v.RequiredOK
+
+		next.Connection.Enabled = true
+		next.Connection.Protocol = v.Candidate.conn.Protocol
+		next.Connection.Config = v.Candidate.conn.Config
+		next.Connection.Final = v.Candidate.conn.Final
+		next.Connection.SourceText = v.Candidate.conn.SourceText
+		if v.Candidate.conn.Subscription != nil {
+			next.Connection.Subscription = cloneSubscription(v.Candidate.conn.Subscription)
+		}
+		next.Connection.BlockQUIC = true
+		next.Connection.Epic = true
+
+		if allIPv4 {
+			next.Connection.AllIPv4 = true
+			next.Connection.BypassRU = true
+			next.Connection.BypassGames = false
+			next.Connection.EpicAlways = true
+			if len(next.Connection.BypassGameIDs) == 0 {
+				next.Connection.BypassGameIDs = []string{"fortnite"}
+			}
+		} else {
+			next.Connection.AllIPv4 = false
+			next.Connection.BypassGames = false
+			next.Connection.DirectSplitTLS = true
+			next.Connection.EpicAlways = !directSvc.EpicOK
+			next.Connection.YouTube = !directSvc.YouTubeOK || next.Connection.YouTube
+			next.Connection.Discord = !directSvc.DiscordOK || (v.UDP.OK || v.UDP.DNSUDPOnly) || next.Connection.Discord
+		}
+	}
+
+	vpnSummaryLine := func(v vpnEvalResult) string {
+		pStr := "пинг не измерен"
+		if ms := v.EffectivePingMs(); ms > 0 {
+			pStr = fmt.Sprintf("пинг до Epic ~%d мс", ms)
+		}
+		udpStr := "UDP проверен"
+		if v.UDP.Sent > 0 {
+			udpStr = fmt.Sprintf("UDP %d/%d", v.UDP.Got, v.UDP.Sent)
+			if v.UDP.LossPct > 0 {
+				udpStr += fmt.Sprintf(", потери %d%%", v.UDP.LossPct)
+			}
+			if v.UDP.Jitter >= 40*time.Millisecond {
+				udpStr += fmt.Sprintf(", скачки +%d мс", v.UDP.Jitter.Milliseconds())
+			}
+		} else if !v.UDP.OK && !v.UDP.DNSUDPOnly {
+			udpStr = "UDP не прошёл"
+		}
+		return fmt.Sprintf("Проверен ВПН «%s»: %s (%s).", v.Candidate.label, pStr, udpStr)
+	}
+
+	vpnUsable := vpnBest != nil && (vpnBest.RequiredOK || vpnBest.UDP.OK)
+
+	// Case 2 & 3: VPN evaluated and works for services.
+	if vpnUsable {
+		vpnIsFastAndClean := vpnBest.UDP.OK && vpnBest.UDP.LossPct <= 5 && vpnBest.UDP.Jitter < 60*time.Millisecond &&
+			vpnBest.EffectivePingMs() > 0 && vpnBest.EffectivePingMs() <= 105 &&
+			(directPingMs == 0 || vpnBest.EffectivePingMs() <= directPingMs+25)
+
+		// Decide whether Fortnite game traffic itself should go direct (hybrid) or through VPN (vpn_all).
+		useAllIPv4 := directGamePct < 70 || (directGamePct < 90 && vpnIsFastAndClean)
+
+		if !useAllIPv4 {
+			applyVPN(*vpnBest, false)
+			res.Success = true
+			res.ChosenMode = "hybrid"
+			res.ReadyPct = directGamePct
+			if directGamePct < 90 && vpnBest.UDP.OK {
+				res.OfferGameVPN = true
+			} else if vpnBest.UDP.OK {
+				res.OfferGameVPN = true
+			}
+			res.SummaryLines = append(res.SummaryLines, vpnSummaryLine(*vpnBest))
+			res.SummaryLines = append(res.SummaryLines, fmt.Sprintf("Режим: игра напрямую (%d мс, %s), а Epic/YouTube/Discord — через «%s».",
+				max(1, directPingMs), fakeDesc, vpnBest.Candidate.label))
+			if directPingMs == 0 {
+				res.SummaryLines[len(res.SummaryLines)-1] = fmt.Sprintf("Режим: игра напрямую (%s), а Epic/YouTube/Discord — через «%s».", fakeDesc, vpnBest.Candidate.label)
+			}
+			res.Headline = fmt.Sprintf("Готовность: %d%% — игра напрямую, сервисы через %s", res.ReadyPct, vpnBest.Candidate.label)
+			if directGamePct < 90 {
+				res.ActionHint = "Если на этом провайдере не пустит в матч — нажмите ниже «Переключить игру в ВПН»."
+			} else {
+				res.ActionHint = "Настройки применены с минимальным пингом. Нажмите «Включить MatchRoute»."
+			}
+			return res, &next
+		}
+
+		// Use AllIPv4 + BypassRU ("Всё в ВПН + обход РФ").
+		applyVPN(*vpnBest, true)
+		vpnScore := 0
+		if vpnBest.UDP.OK && vpnBest.RequiredOK {
+			vpnScore = max(75, 100-min(25, vpnBest.UDP.LossPct*2))
+		} else if vpnBest.UDP.Got > 0 || vpnBest.UDP.DNSUDPOnly {
+			vpnScore = 65
+		} else {
+			vpnScore = 40
+		}
+		res.Success = vpnScore >= 50
+		res.ChosenMode = "vpn_all"
+		res.ReadyPct = vpnScore
+		res.OfferDirectGame = directGamePct >= 40
+		res.SummaryLines = append(res.SummaryLines, vpnSummaryLine(*vpnBest))
+		res.SummaryLines = append(res.SummaryLines, fmt.Sprintf("Режим: «Всё в ВПН + обход РФ» через «%s» (.ru, банки и VK открываются напрямую).", vpnBest.Candidate.label))
+		if !res.Success {
+			res.Headline = fmt.Sprintf("Готовность: %d%% — выбран «%s», но игровой UDP не подтверждён", res.ReadyPct, vpnBest.Candidate.label)
+			res.ActionHint = "Этот ВПН пропускает сайты, но режет игровой UDP. Попробуйте другой сервер или добавьте VLESS/AmneziaWG."
+			res.NeedsCustomVPN = true
+		} else {
+			res.Headline = fmt.Sprintf("Готовность: %d%% — всё настроено через %s", res.ReadyPct, vpnBest.Candidate.label)
+			if vpnBest.UDP.LossPct >= 15 || res.VPNPingMs >= 130 {
+				res.ActionHint = "ВПН работает, но задержка повышена. Если у вас есть свой быстрый ключ VLESS/AWG — добавьте его в «Подключениях»."
+			} else {
+				res.ActionHint = "Российские сайты пойдут напрямую, игра и сервисы — через ВПН. Нажмите «Включить MatchRoute»."
+			}
+		}
+		return res, &next
+	}
+
+	// Case 4: Direct game >= 70%, services blocked, AND no VPN connected.
+	if directGamePct >= 70 {
+		next.Connection.Enabled = false
+		res.Success = true
+		res.ChosenMode = "partial_direct"
+		res.ReadyPct = min(directGamePct, 75)
+		res.NeedsCustomVPN = true
+		whyVPN := "подходящий ВПН не найден"
+		if warpRegErr != nil {
+			whyVPN = "провайдер блокирует получение ключа WARP"
+		} else if vpnBest != nil && vpnBest.ConnectErr != "" {
+			whyVPN = vpnBest.ConnectErr
+		}
+		res.SummaryLines = append(res.SummaryLines, "ВПН для сервисов не подключился: "+whyVPN+".")
+		res.Headline = fmt.Sprintf("Готовность: %d%% — игра напрямую настроена, но сервисы заблокированы", res.ReadyPct)
+		res.ActionHint = "Матчи напрямую могут работать, но для Epic/YouTube/Discord добавьте свой ключ VLESS или AmneziaWG во вкладке «Подключения»."
+		return res, &next
+	}
+
+	// Case 5: Neither direct game nor any VPN passed.
+	res.Success = false
+	res.ChosenMode = "blocked"
+	res.ReadyPct = directGamePct
+	res.NeedsCustomVPN = true
+	var nextPtr *settings
+	if prov != nil && prov.Recommend != nil {
+		// Preserve recommended direct Fake/TTL when found even if VPN is still needed.
+		next.Fake, next.FakeTTL = prov.Recommend.Fake, prov.Recommend.FakeTTL
+		nextPtr = &next
+		res.SummaryLines = append(res.SummaryLines, "Сохранён рекомендуемый обход ("+fakeDesc+"), но без ВПН игра/сервисы не проходят.")
+	}
+	if warpRegErr != nil {
+		res.SummaryLines = append(res.SummaryLines, "Автоматически получить ключ WARP не удалось (провайдер блокирует API Cloudflare).")
+	} else if vpnBest != nil && vpnBest.ConnectErr != "" {
+		res.SummaryLines = append(res.SummaryLines, "Проверенный ВПН не подключился: "+vpnBest.ConnectErr+".")
+	} else if vpnBest != nil && vpnBest.FailedService != "" {
+		res.SummaryLines = append(res.SummaryLines, fmt.Sprintf("ВПН «%s» не открыл %s.", vpnBest.Candidate.label, vpnBest.FailedService))
+	}
+	res.Headline = fmt.Sprintf("Готовность: %d%% — прямой путь и WARP блокируются провайдером", res.ReadyPct)
+	res.ActionHint = "Добавьте рабочий ключ VLESS, Hysteria 2 или AmneziaWG во вкладке «Подключения» и нажмите «Подобрать настройку» снова."
+	return res, nextPtr
+}
+
+func switchAutoSetupGameRoute(ctl *controller, gameThroughVPN bool, fake string, fakeTTL int) error {
+	if ctl == nil {
+		return errors.New("контроллер недоступен")
+	}
+	err := ctl.update(func(s *settings) error {
+		migrateLegacyWarp(s)
+		if !s.Connection.Enabled || s.Connection.Protocol == "" || s.Connection.Protocol == "off" {
+			return errors.New("сначала выберите WARP или свой ВПН во вкладке «Подключения»")
+		}
+		if fakeTTL >= 1 {
+			s.Fake = fake
+			s.FakeTTL = fakeTTL
+		}
+		s.Connection.BlockQUIC = true
+		s.Connection.Epic = true
+		if gameThroughVPN {
+			s.Connection.AllIPv4 = true
+			s.Connection.BypassRU = true
+			s.Connection.BypassGames = false
+			s.Connection.EpicAlways = true
+		} else {
+			s.Connection.AllIPv4 = false
+			s.Connection.BypassGames = false
+			s.Connection.DirectSplitTLS = true
+			s.Connection.YouTube = true
+			s.Connection.Discord = true
+		}
+		return nil
+	})
+	return err
+}

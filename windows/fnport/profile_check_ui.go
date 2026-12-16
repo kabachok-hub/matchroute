@@ -51,9 +51,6 @@ func (v *view) updateProfileCheck(gtx C, otherCheck bool) {
 		p.done = nil
 		p.result, p.message = &result, result.message
 		p.messageError = result.profile == nil
-		if v.quickSetupRunning {
-			v.onQuickProfileDone(result)
-		}
 	default:
 	}
 	select {
@@ -65,16 +62,13 @@ func (v *view) updateProfileCheck(gtx C, otherCheck bool) {
 			p.message = err.Error()
 		}
 		v.connections.loaded = false
-		if v.quickSetupRunning {
-			v.onQuickApplyDone(err)
-		}
 	default:
 	}
 	targets := p.targets()
-	if p.run.Clicked(gtx) && !p.busy() && !otherCheck && !v.quickSetupRunning && targets != (profileTargets{}) {
+	if p.run.Clicked(gtx) && !p.busy() && !otherCheck && targets != (profileTargets{}) {
 		v.startProfileCheck(targets)
 	}
-	if p.apply.Clicked(gtx) && !p.busy() && !otherCheck && !v.quickSetupRunning && p.result != nil && p.result.profile != nil && p.result.targets == targets {
+	if p.apply.Clicked(gtx) && !p.busy() && !otherCheck && p.result != nil && p.result.profile != nil && p.result.targets == targets {
 		result, done := p.result, make(chan error, 1)
 		p.applied = done
 		go func() {
@@ -89,7 +83,7 @@ func (v *view) profileCheckCard(gtx C, otherCheck bool) D {
 	return v.card(gtx, func(gtx C) D {
 		kids := v.sectionTitle("Подбор ВПН для сервисов", "Сначала оценивает пинг серверов подписки и WARP, затем проверяет до шести вариантов.")
 		kids = append(kids, layout.Rigid(func(gtx C) D {
-			if otherCheck || p.busy() || v.quickSetupRunning {
+			if otherCheck || p.busy() {
 				gtx = gtx.Disabled()
 			}
 			return layout.Flex{Axis: layout.Vertical}.Layout(gtx,
@@ -113,24 +107,18 @@ func (v *view) profileCheckCard(gtx C, otherCheck bool) D {
 			)
 		}))
 		kids = append(kids, vspace(8), layout.Rigid(func(gtx C) D {
-			return v.button(gtx, &p.run, "Подобрать профиль", true, !p.busy() && !otherCheck && !v.quickSetupRunning && p.targets() != (profileTargets{}))
+			return v.button(gtx, &p.run, "Подобрать профиль", true, !p.busy() && !otherCheck && p.targets() != (profileTargets{}))
 		}))
 		if p.message != "" {
-			msg := p.message
 			color := colMuted
 			if p.messageError {
-				if v.quickSetupRunning {
-					color = colYellow
-					msg = "Шаг 1/2: не удалось подобрать рабочий ВПН — сейчас идёт шаг 2/2 (проверка провайдера для прямой игры)…"
-				} else {
-					color = colRed
-				}
+				color = colRed
 			}
-			kids = append(kids, vspace(8), layout.Rigid(v.label(13, color, msg).Layout))
+			kids = append(kids, vspace(8), layout.Rigid(v.label(13, color, p.message).Layout))
 		}
 		if p.result != nil && p.result.profile != nil && p.result.targets == p.targets() {
 			kids = append(kids, vspace(8), layout.Rigid(func(gtx C) D {
-				return v.button(gtx, &p.apply, "Применить профиль", false, !p.busy() && !otherCheck && !v.quickSetupRunning)
+				return v.button(gtx, &p.apply, "Применить профиль", false, !p.busy() && !otherCheck)
 			}))
 		}
 		return layout.Flex{Axis: layout.Vertical}.Layout(gtx, kids...)
