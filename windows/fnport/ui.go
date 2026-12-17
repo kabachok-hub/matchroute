@@ -184,6 +184,9 @@ type view struct {
 	profileCheck                      profileCheckView
 	autoSetupBtn                      widget.Clickable
 	autoPowerBtn                      widget.Clickable
+	routeNames                        [3]widget.Editor
+	routeEditing                      [3]*routeProfile
+	routeLast                         widget.Clickable
 	routeSave, routeLoad, routeDelete [3]widget.Clickable
 	routeUndo, routeAlternate         widget.Clickable
 	autoDetails                       widget.Clickable
@@ -801,6 +804,8 @@ func (v *view) mainColumn(gtx C, st state, titleC color.NRGBA, heading, s, sub s
 				)
 			})
 		}),
+		vspace(14),
+		layout.Rigid(v.matchNoticeCard),
 		vspace(14),
 		layout.Rigid(func(gtx C) D {
 			return v.autoSetupCard(gtx, true, false)
@@ -1496,6 +1501,9 @@ func (v *view) settingsTab(gtx C) D {
 	}
 	if v.copyReport.Clicked(gtx) && v.reportDone == nil {
 		now, report := time.Now(), v.ctl.report(res)
+		if event := v.ctl.matchState(); event.phase != waitingMatch {
+			report += event.description() + "\n"
+		}
 		if r := autoSnap.Result; r != nil {
 			report += fmt.Sprintf("\nАвтонастройка · режим %s · оценка %d%% · проверено узлов %d · прошли %d · UDP %d/%d · только DNS %t · потери %d%% · скачки %d мс\n", r.ChosenMode, r.ReadyPct, r.TestedNodes, r.GameNodes, r.GameGot, r.GameSent, r.DNSOnly, r.VPNLossPct, r.VPNJitterMs)
 		}
@@ -1743,7 +1751,7 @@ func (v *view) syncAutoSetup(gtx C) {
 	if v.routeActions(gtx, snap.Result, busy) {
 		return
 	}
-	if v.autoSetupBtn.Clicked(gtx) && !busy && wait <= 0 {
+	if v.autoSetupBtn.Clicked(gtx) && !busy && (wait <= 0 || v.ctl.matchState().repair) {
 		v.showAutoDetails = false
 		v.foreignTunnel = activeNetworkConflict()
 		v.reportMsg, v.checkMsg, v.autoActionMsg, v.autoActionErr = "", "", "", false
@@ -1853,8 +1861,16 @@ func (v *view) autoSetupCard(gtx C, compact, manualExpanded bool) D {
 	st, _ := v.ctl.state()
 
 	hint := "Сначала проверим игру напрямую. Если понадобится, подберём ВПН, в том числе для всего IPv4 с исключениями."
+	match := v.ctl.matchState()
 	if st == stateOn {
-		hint = "Повторная настройка временно прервёт соединение. Запускайте её после матча."
+		hint = match.description()
+		if compact {
+			hint = ""
+		}
+	}
+	if match.repair {
+		wait = 0
+		hint = strings.TrimSpace(hint + " Проверка прервёт соединение.")
 	}
 	if snap.Running {
 		hint = "Проверка идёт автоматически. На сложной сети она может занять около 12 минут."
@@ -1877,7 +1893,14 @@ func (v *view) autoSetupCard(gtx C, compact, manualExpanded bool) D {
 			mainBtnLabel = "Настроить заново"
 		}
 
+		if match.repair && !snap.Running && !busy {
+			mainBtnLabel = "Решить проблему"
+			mainPrimary = true
+		}
 		res := snap.Result
+		if (match.phase == failedMatch || match.repair) && res != nil && res.Conflict == "" {
+			res = nil
+		}
 		showConflictCTA := !snap.Running && res != nil && res.Conflict != ""
 		if v.proxyChanged {
 			kids = append(kids, vspace(6), layout.Rigid(func(gtx C) D {
@@ -2047,7 +2070,7 @@ func (v *view) autoSetupCard(gtx C, compact, manualExpanded bool) D {
 			}
 
 			curConn := v.ctl.settings().Connection
-			if res.VPNUsed && curConn.Enabled && curConn.Protocol != "" && curConn.Protocol != "off" {
+			if !compact && res.VPNUsed && curConn.Enabled && curConn.Protocol != "" && curConn.Protocol != "off" {
 				if !curConn.AllIPv4 && res.OfferGameVPN {
 					kids = append(kids, vspace(8), layout.Rigid(func(gtx C) D {
 						return v.smallButton(gtx, &v.autoSwitchVPNBtn, "Не пускает в матч? Переключить игру в ВПН", !busy)
@@ -2070,10 +2093,8 @@ func (v *view) autoSetupCard(gtx C, compact, manualExpanded bool) D {
 				color := colText
 				if stalled {
 					color = colYellow
-					if res != nil && res.alternate != nil {
-						line += " · доступен проверенный запасной узел. Переключение прервёт соединения."
-					} else {
-						line += " · после матча нажмите «Настроить заново»"
+					if !match.repair {
+						line += " · повторите настройку из лобби"
 					}
 				}
 				kids = append(kids, vspace(8), layout.Rigid(v.label(12, color, line).Layout))

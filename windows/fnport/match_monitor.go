@@ -1,0 +1,434 @@
+package main
+
+import (
+	"bytes"
+	"fmt"
+	"net/netip"
+	"os"
+	"path/filepath"
+	"regexp"
+	"time"
+
+	"github.com/YUNGSLXRD/fnport/windows/internal/qos"
+)
+
+type matchPhase uint8
+
+const (
+	waitingMatch matchPhase = iota
+	searchingMatch
+	joinedSession
+	traveledSession
+	failedMatch
+	confirmedMatch
+	silentMatch
+	previousMatch
+)
+
+type matchEvent struct {
+	at     time.Time
+	phase  matchPhase
+	code   string
+	detail string
+	repair bool
+	peers  []netip.AddrPort
+}
+
+// Only accept explicit matchmaking UI labels. HTTP status codes, internal
+// service suffixes and arbitrary numbers in log lines are not UI error codes.
+var matchCode = regexp.MustCompile(`(?i)(?:\bmatchmaking\s*error|ошибка\s+подбора\s+игроков|ошибка\s+поиска\s+матча)\s*[:(]?\s*[#№]\s*([1-9][0-9]?)(?:\)|\s|:|$)`)
+
+func latestMatchEvent(data []byte, since, now time.Time) matchEvent {
+	var event matchEvent
+	var codeAt time.Time
+	var code string
+	for raw := range bytes.Lines(bytes.TrimPrefix(data, []byte("\xef\xbb\xbf"))) {
+		if len(raw) < 28 || raw[0] != '[' || len(raw) > 8192 {
+			continue
+		}
+		_, rest, ok := bytes.Cut(raw[26:], []byte("]"))
+		if !ok {
+			continue
+		}
+		category, body, _ := bytes.Cut(rest, []byte(":"))
+		switch string(category) {
+		case "LogMatchmaking", "MatchmakingLog", "LogMatchmakingServiceClient", "LogFortMatchmaking", "LogFortUI", "LogOnlineSession":
+		default:
+			continue
+		}
+		at := fortniteTime(raw)
+		if at.IsZero() || at.Before(since) || at.After(now.Add(2*time.Second)) {
+			continue
+		}
+		if string(category) == "LogMatchmaking" && bytes.Contains(body, []byte("][client_match_assigned]")) {
+			event = matchEvent{at: at, phase: joinedSession}
+			codeAt, code = time.Time{}, ""
+		}
+		if bytes.Contains(body, []byte("Matchmaking Begin")) || bytes.Contains(body, []byte("StartMatchmaking")) {
+			event = matchEvent{at: at, phase: searchingMatch}
+			codeAt, code = time.Time{}, ""
+		}
+		if m := matchCode.FindSubmatch(body); m != nil {
+			codeAt, code = at, string(m[1])
+			event = matchEvent{at: at, phase: failedMatch, code: code, detail: "Fortnite не удалось подобрать матч.", repair: true}
+		}
+	}
+	for _, a := range parseFortniteAttempts(data, now) {
+		if a.at.Before(since) || a.at.After(now.Add(2*time.Second)) {
+			continue
+		}
+		near := !codeAt.IsZero() && a.at.Sub(codeAt).Abs() <= 5*time.Second
+		if a.at.Before(event.at) && !(near && event.phase == failedMatch && a.failed != "") {
+			continue
+		}
+		next := matchEvent{at: a.at, peers: a.peers}
+		switch {
+		case a.failed != "":
+			next.phase = failedMatch
+			next.detail = a.description()
+			if near {
+				next.code = code
+			}
+			switch a.failed {
+			case "подбор игроков", "поиск сессии", "подключение к сессии", "переход в игру", "запрос места", "ожидание игровой сессии", "поиск игровой сессии", "проверка качества связи", "ожидание запуска сервера", "загрузка контента":
+				next.repair = true
+			}
+		case a.completed && a.joinOK && a.travelOK && a.postTravel:
+			// Fortnite completed both travel and the post-travel barrier.
+			// Full IPv4 tunnels can carry this session without a tagged UDP flow.
+			next.phase = confirmedMatch
+		case a.travelOK:
+			next.phase = traveledSession
+		case a.joinOK:
+			next.phase = joinedSession
+		default:
+			continue
+		}
+		event = next
+	}
+	return event
+}
+
+func (m matchEvent) description() string {
+	switch m.phase {
+	case previousMatch:
+		return "Последний вход был до включения MatchRoute. Текущий маршрут пока не проверен."
+	case silentMatch:
+		return "Игровые пакеты уходят без ответа. Если вход завис, вернитесь в лобби и проверьте другой маршрут."
+	case searchingMatch:
+		return "Fortnite подбирает матч…"
+	case joinedSession:
+		return "Сессия найдена. Ждём перехода в игру."
+	case traveledSession:
+		return "Fortnite завершил переход. Ждём ответа игрового сервера."
+	case confirmedMatch:
+		return "Fortnite подтвердил подключение к сессии и переход в игру."
+	case failedMatch:
+		label := "Не удалось войти в матч."
+		if m.code != "" {
+			label = fmt.Sprintf("Ошибка подбора №%s.", m.code)
+		}
+		if m.repair {
+			return label + " " + m.detail + " В лобби можно проверить другой маршрут."
+		}
+		return label + " " + m.detail + " Проверьте сообщение в Fortnite."
+	}
+	return "Попробуйте зайти в матч Fortnite."
+}
+
+// A successful travel summary plus a live, bidirectional match flow is
+// stronger evidence than a completed reservation, voice traffic or DNS.
+func (e *engine) confirmsTravel(m matchEvent, now time.Time) bool {
+	if m.phase != traveledSession || now.Sub(m.at) > 2*time.Minute {
+		return false
+	}
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	for key, f := range e.flows {
+		if !f.match || f.totalIn.Load() < qos.PassMin || f.totalOut.Load() == 0 {
+			continue
+		}
+		if len(m.peers) > 0 {
+			found := false
+			for _, p := range m.peers {
+				if p == key.dst {
+					found = true
+					break
+				}
+			}
+			if !found {
+				continue
+			}
+		}
+		f.mu.Lock()
+		last := f.lastGameReply
+		f.mu.Unlock()
+		if !last.Before(m.at) && now.Sub(last) <= 5*time.Second {
+			return true
+		}
+	}
+	return false
+}
+
+type matchLogCursor struct {
+	size     int64
+	modified time.Time
+	previous os.FileInfo
+}
+
+func (l *matchLogCursor) read(path string, since, now time.Time) (matchEvent, bool) {
+	stat, err := os.Stat(path)
+	if err != nil || !stat.Mode().IsRegular() {
+		return matchEvent{}, false
+	}
+	same := l.previous != nil && os.SameFile(stat, l.previous)
+	if same && l.size == stat.Size() && l.modified.Equal(stat.ModTime()) {
+		return matchEvent{}, false
+	}
+	reset := l.previous != nil && (!same || stat.Size() < l.size)
+	f, err := openFortniteLog(path)
+	if err != nil {
+		return matchEvent{}, false
+	}
+	defer f.Close()
+	// A single map load can write more than 500 KiB between polls.
+	length := min(stat.Size(), int64(fortniteLogLimit))
+	if same && !reset && stat.Size() > l.size {
+		length = min(length, stat.Size()-l.size+(256<<10))
+	}
+	data := make([]byte, length)
+	if len(data) > 0 {
+		if _, err = f.ReadAt(data, stat.Size()-int64(len(data))); err != nil {
+			return matchEvent{}, false
+		}
+	}
+	first := l.previous == nil
+	l.size, l.modified, l.previous = stat.Size(), stat.ModTime(), stat
+	if i := bytes.LastIndexByte(data, '\n'); i >= 0 {
+		data = data[:i+1]
+	} else {
+		data = nil
+	}
+	cutoff := since
+	if first {
+		cutoff = since.Add(-15 * time.Minute)
+	}
+	event := latestMatchEvent(data, cutoff, now)
+	if event.at.Before(since) {
+		if event.phase == confirmedMatch {
+			event = matchEvent{at: event.at, phase: previousMatch}
+		} else {
+			event = matchEvent{}
+		}
+	}
+	return event, reset || event.phase != waitingMatch
+}
+
+func (c *controller) watchMatch(e *engine, started time.Time, stop <-chan struct{}) {
+	root := os.Getenv("LOCALAPPDATA")
+	if root == "" {
+		return
+	}
+	path := filepath.Join(root, "FortniteGame", "Saved", "Logs", "FortniteGame.log")
+	tick := time.NewTicker(2 * time.Second)
+	defer tick.Stop()
+	var cursor matchLogCursor
+	var current matchEvent
+	var silence matchSilence
+	for {
+		select {
+		case <-stop:
+			return
+		case now := <-tick.C:
+			changed := false
+			if next, ok := cursor.read(path, started, now); ok {
+				if current.phase == confirmedMatch && next.at.Equal(current.at) && (next.phase == joinedSession || next.phase == traveledSession) {
+					next = current
+				}
+				if !next.at.Equal(current.at) || next.phase != current.phase || next.code != current.code || next.detail != current.detail {
+					current = next
+					changed = true
+				}
+			}
+			if current.phase != waitingMatch && current.phase != confirmedMatch && now.Sub(current.at) > 15*time.Minute {
+				current = matchEvent{}
+				started = now
+				changed = true
+			}
+			if e.confirmsTravel(current, now) {
+				current.phase = confirmedMatch
+				changed = true
+			}
+			display := silence.observe(e, current, now)
+			if silence.showing != silence.wasShowing {
+				changed = true
+			}
+			if !changed {
+				continue
+			}
+			c.mu.Lock()
+			if c.eng != e || c.st != stateOn {
+				c.mu.Unlock()
+				return
+			}
+			c.match = display
+			node := gameRouteID(c.set)
+			if display.repair {
+				c.failedRoutes = noteFailed(c.failedRoutes, e.sessionNetwork, node, now)
+			}
+			if display.phase == confirmedMatch {
+				delete(c.failedRoutes, routeKey{e.sessionNetwork, node})
+			}
+			c.mu.Unlock()
+			c.recordIncident(e, display)
+			changes.Add(1)
+			if display.phase == confirmedMatch {
+				if err := c.saveConfirmed(e); err != nil {
+					logf("Не удалось сохранить рабочий профиль матча")
+				}
+			}
+		}
+	}
+}
+
+func gameRouteID(s settings) string {
+	if !s.Connection.tunnelsAllIPv4() || (s.Connection.BypassGames && hasGameID(effectiveBypassGameIDs(s.Connection), "fortnite")) {
+		return "direct"
+	}
+	if !s.Connection.BypassGames && s.Connection.GameNode != "" {
+		return s.Connection.GameNode
+	}
+	return routeID(s.Connection)
+}
+
+type routeKey struct{ network, node string }
+
+func noteFailed(m map[routeKey]time.Time, network, node string, now time.Time) map[routeKey]time.Time {
+	if m == nil {
+		m = make(map[routeKey]time.Time)
+	}
+	for key, until := range m {
+		if !now.Before(until) {
+			delete(m, key)
+		}
+	}
+	if node != "" {
+		m[routeKey{network, node}] = now.Add(15 * time.Minute)
+	}
+	return m
+}
+func (c *controller) matchState() matchEvent {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.st != stateOn {
+		return matchEvent{}
+	}
+	return c.match
+}
+func (c *controller) saveConfirmed(e *engine) error {
+	c.applyMu.Lock()
+	defer c.applyMu.Unlock()
+	c.mu.Lock()
+	if c.eng != e || c.st != stateOn || c.match.phase != confirmedMatch {
+		c.mu.Unlock()
+		return nil
+	}
+	s := c.set
+	c.mu.Unlock()
+	if replies := e.matchReplies.Load(); e.sessionNode != "direct" && replies >= qos.PassMin && e.sessionNetwork != "" && e.sessionNode != "" {
+		if err := saveMatch(matchFile(), matchRecord{e.sessionNetwork, e.sessionNode, time.Now(), replies}); err != nil {
+			logf("Не удалось обновить историю игровых подключений")
+		}
+	}
+
+	p, err := completeProfile(s)
+	if err != nil {
+		return err
+	}
+	p.Network = e.sessionNetwork
+	p.Name = "Последний успешный матч"
+	s.LastMatch = &p
+	return c.applyLocked(s)
+}
+
+type repairKey struct{}
+type repairPlan struct {
+	failed map[string]bool
+	prior  *checkResult
+}
+
+func (c *controller) repairPlan(now time.Time) repairPlan {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	var plan repairPlan
+	if c.st != stateOn || c.eng == nil || !c.match.repair {
+		return plan
+	}
+	plan.failed = map[string]bool{gameRouteID(c.set): true}
+	for key, until := range c.failedRoutes {
+		if key.network == c.eng.sessionNetwork && now.Before(until) {
+			plan.failed[key.node] = true
+		}
+	}
+	return plan
+}
+func (p repairPlan) candidates(list []profileCheckCandidate) []profileCheckCandidate {
+	if len(p.failed) == 0 {
+		return list
+	}
+	var out []profileCheckCandidate
+	for _, candidate := range list {
+		if id := routeID(candidate.conn); id != "" && !p.failed[id] {
+			out = append(out, candidate)
+		}
+	}
+	return out
+}
+
+// A silent flow is a reason to offer a retry, never proof of a matchmaking error.
+type matchSilence struct {
+	since               time.Time
+	key                 flowKey
+	sent                int64
+	showing, wasShowing bool
+}
+
+func (s *matchSilence) observe(e *engine, event matchEvent, now time.Time) matchEvent {
+	s.wasShowing = s.showing
+	s.showing = false
+	if event.phase == failedMatch || event.phase == confirmedMatch {
+		s.since = time.Time{}
+		return event
+	}
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	var key flowKey
+	var sent int64
+	for k, f := range e.flows {
+		if !f.match {
+			continue
+		}
+		f.mu.Lock()
+		last, reply := f.last, f.lastGameReply
+		f.mu.Unlock()
+		if now.Sub(reply) < 6*time.Second {
+			s.since = time.Time{}
+			return event
+		}
+		if n := f.totalOut.Load(); n > sent && now.Sub(last) < 4*time.Second {
+			sent, key = n, k
+		}
+	}
+	if sent == 0 {
+		s.since = time.Time{}
+		return event
+	}
+	if s.since.IsZero() || key != s.key || sent < s.sent {
+		s.key, s.sent, s.since = key, sent, now
+	}
+	if now.Sub(s.since) >= 8*time.Second && sent-s.sent >= 25 {
+		s.showing = true
+		return matchEvent{phase: silentMatch, repair: true, at: s.since}
+	}
+	return event
+}

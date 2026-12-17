@@ -15,7 +15,7 @@ const (
 	fortniteWindow   = 30 * time.Minute
 )
 
-// Only the report button reads this file. Read a bounded snapshot, even if
+// For the report, independently of live monitoring. Read a bounded snapshot, even if
 // Fortnite keeps appending to the log while the report is being prepared.
 func recentFortniteAttempts(now time.Time) []fortniteAttempt {
 	root := os.Getenv("LOCALAPPDATA")
@@ -68,6 +68,7 @@ var fortniteStages = map[string]string{
 }
 
 type fortniteAttempt struct {
+	completed, postTravel                   bool
 	from, at                                time.Time
 	entry                                   fortniteEntry
 	peers                                   []netip.AddrPort // temporary, never rendered verbatim
@@ -153,7 +154,8 @@ func parseFortniteAttempts(data []byte, now time.Time) []fortniteAttempt {
 		}
 		if bytes.HasSuffix(line, []byte("Matchmaking Flow Summary:")) {
 			finish()
-			if !bytes.Contains(entry, []byte("]MatchmakingLog:")) {
+			modern := bytes.Contains(entry, []byte("]LogMatchmaking:")) && bytes.Contains(entry, []byte("[flow_summary]"))
+			if !modern && !bytes.Contains(entry, []byte("]MatchmakingLog:")) {
 				timeout = time.Time{}
 				continue
 			}
@@ -170,6 +172,10 @@ func parseFortniteAttempts(data []byte, now time.Time) []fortniteAttempt {
 			continue
 		}
 		if current.at.IsZero() || len(line) == 0 {
+			continue
+		}
+		if bytes.Equal(line, []byte("Result: Completed")) {
+			current.completed = true
 			continue
 		}
 		if firstRow {
@@ -196,6 +202,26 @@ func parseFortniteAttempts(data []byte, now time.Time) []fortniteAttempt {
 		if span != "Immediate" && (err != nil || duration < 0 || duration > time.Hour) {
 			continue
 		}
+		switch name {
+		case "JoinSession":
+			name = "Join Session"
+		case "TravelToSession":
+			name = "Travel To Session"
+		case "RequestSession":
+			name = "Call Matchmaking Service"
+		case "FindSession":
+			name = "Find Session"
+		case "WaitForServer":
+			name = "Wait For Server Initialization"
+		case "DownloadContent":
+			name = "Download Content"
+		case "RequestReservation":
+			name = "Request Reservation"
+		case "WaitForWorldSession":
+			name = "Wait For World Session"
+		case "FindWorldSession":
+			name = "Find World Session"
+		}
 		switch status {
 		case "Failed:":
 			if current.failed == "" {
@@ -210,8 +236,10 @@ func parseFortniteAttempts(data []byte, now time.Time) []fortniteAttempt {
 			if name == "Join Session" {
 				current.joinSkipped = true
 			}
-		case "Success:":
+		case "Success:", "Completed:":
 			switch name {
+			case "WaitForPostTravel":
+				current.postTravel = true
 			case "Join Session":
 				current.joinOK = true
 			case "Travel To Session":

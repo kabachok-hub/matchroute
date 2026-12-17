@@ -11,13 +11,16 @@ import (
 	"github.com/YUNGSLXRD/fnport/windows/internal/wnet"
 )
 
-// Profiles store routing rules. Credentials always come from the current
-// connection or a node still present in the subscription.
+// Temporary and legacy profiles use only rules. Saved snapshots add encrypted credentials.
 type routeProfile struct {
-	Rules connectionSettings
-	Fake  string
-	TTL   int
-	Node  string
+	Standalone bool   `json:"standalone,omitempty"`
+	Name       string `json:"name,omitempty"`
+	Protected  []byte `json:"protected,omitempty"`
+	Network    string `json:"network,omitempty"`
+	Rules      connectionSettings
+	Fake       string
+	TTL        int
+	Node       string
 }
 
 type routeHint struct{ Network, Node string }
@@ -92,6 +95,22 @@ func captureRoute(s settings) routeProfile {
 }
 
 func (p routeProfile) apply(s *settings) error {
+	if len(p.Protected) > 0 {
+		data, err := profileCrypt(p.Protected, true)
+		if err != nil {
+			return fmt.Errorf("Профиль недоступен в этой учётной записи Windows")
+		}
+		var snapshot profileData
+		if err = json.Unmarshal(data, &snapshot); err != nil {
+			return fmt.Errorf("Профиль повреждён")
+		}
+		if snapshot.Connection.GameNode == "" {
+			snapshot.Connection.Subscription = s.Connection.Subscription
+		}
+		s.Connection, s.Warp = snapshot.Connection, snapshot.Warp
+		s.Fake, s.FakeTTL = p.Fake, p.TTL
+		return nil
+	}
 	rules := p.Rules
 	current := s.Connection
 	if rules.Enabled {
@@ -135,6 +154,7 @@ func (p routeProfile) label() string {
 func (c *controller) liveGameStatus(now time.Time) (string, bool) {
 	c.mu.Lock()
 	e, tcp := c.eng, c.tcp
+	phase := c.match.phase
 	c.mu.Unlock()
 	if tcp != nil && tcp.warpWait.Load() && tcp.warp.Load() == nil {
 		return "WARP подключается · ожидаем туннель", false
@@ -164,6 +184,9 @@ func (c *controller) liveGameStatus(now time.Time) (string, bool) {
 		f.mu.Unlock()
 	}
 	if sent == 0 {
+		if phase == confirmedMatch || phase == previousMatch {
+			return "", false
+		}
 		return "Матч · игровой обмен пока не обнаружен", false
 	}
 	state := "ожидаем ответ"
@@ -179,4 +202,27 @@ func (c *controller) liveGameStatus(now time.Time) (string, bool) {
 		stalled = true
 	}
 	return fmt.Sprintf("Матч · %s · отправлено %d · получено %d", state, sent, received), stalled
+}
+
+type profileData struct {
+	Connection connectionSettings
+	Warp       warpSettings
+}
+
+func completeProfile(s settings) (routeProfile, error) {
+	p := captureRoute(s)
+	p.Standalone = s.Connection.Subscription == nil
+	conn := s.Connection
+	if conn.GameNode == "" {
+		conn.Subscription = nil
+	}
+	data, err := json.Marshal(profileData{conn, s.Warp})
+	if err != nil {
+		return routeProfile{}, err
+	}
+	p.Protected, err = profileCrypt(data, false)
+	if err != nil {
+		return routeProfile{}, fmt.Errorf("Windows не удалось защитить профиль: %w", err)
+	}
+	return p, nil
 }

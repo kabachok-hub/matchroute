@@ -195,8 +195,13 @@ func (k *checker) startAuto(ctl *controller) bool {
 }
 
 func (k *checker) startAutoWithOptions(ctl *controller, skipConflict bool) bool {
+	plan := ctl.repairPlan(time.Now())
 	k.mu.Lock()
-	if k.running || k.auto.Running || (!k.finished.IsZero() && time.Since(k.finished) < checkCooldown) {
+	cooling := !k.finished.IsZero() && time.Since(k.finished) < checkCooldown
+	if cooling {
+		plan.prior = k.result
+	}
+	if k.running || k.auto.Running || (cooling && len(plan.failed) == 0) {
 		k.mu.Unlock()
 		return false
 	}
@@ -224,6 +229,7 @@ func (k *checker) startAutoWithOptions(ctl *controller, skipConflict bool) bool 
 
 	go func() {
 		ctx, cancel := context.WithTimeout(context.Background(), deepSearch.plan().budget)
+		ctx = context.WithValue(ctx, repairKey{}, plan)
 		defer cancel()
 
 		progress := func(stage, detail string) {
@@ -411,7 +417,11 @@ func runAutoSetup(ctx context.Context, k *checker, cur settings, wasOn bool, dep
 	directSnap := cur
 	directSnap.Connection.Enabled = false
 	directSnap.Warp.Enabled = false
-	prov := deps.runProvider(directSnap)
+	plan, _ := ctx.Value(repairKey{}).(repairPlan)
+	prov := plan.prior
+	if prov == nil {
+		prov = deps.runProvider(directSnap)
+	}
 	beaconsHit := prov != nil && len(prov.Control) > 0
 	directGamePct, directGameNote := scoreDirectGame(prov)
 
@@ -444,10 +454,30 @@ func runAutoSetup(ctx context.Context, k *checker, cur settings, wasOn bool, dep
 	}
 	var warpRegErr error
 
+	if plan.failed["direct"] {
+		directGamePct, directGameNote = 0, "напрямую вход в матч не удался"
+	}
 	needVPN := directGamePct < 70 || len(directSvc.Blocked) > 0
 	if needVPN && ctx.Err() == nil {
-		cands := deps.listCandidates(ctx, work)
-		if len(cands) == 0 && !work.Warp.ready() && deps.registerWarp != nil {
+		cands := plan.candidates(deps.listCandidates(ctx, work))
+		// Recover a saved standalone node for a repair on the same network.
+		// A subscription's removed entries must not be reactivated automatically.
+		if last := cur.LastMatch; len(plan.failed) > 0 && network != "" && last != nil && last.Network == network && !plan.failed[last.Node] && last.Node != "" && last.Node != "warp" && last.Rules.GameNode == "" && last.Rules.tunnelsAllIPv4() && last.Standalone {
+			saved := settings{}
+			if last.apply(&saved) == nil && gameRouteID(saved) == last.Node {
+				exists := false
+				for _, cand := range cands {
+					if routeID(cand.conn) == last.Node {
+						exists = true
+						break
+					}
+				}
+				if !exists {
+					cands = append(cands, profileCheckCandidate{label: "Последний успешный матч", conn: saved.Connection})
+				}
+			}
+		}
+		if len(cands) == 0 && !work.Warp.ready() && !plan.failed["warp"] && deps.registerWarp != nil {
 			progress("Этап 3/3 · Ключ WARP", "Готовых профилей нет — автоматически регистрирую бесплатный ключ WARP…")
 			ws, rerr := deps.registerWarp(work.Warp)
 			if rerr == nil && ws.ready() {
@@ -456,7 +486,7 @@ func runAutoSetup(ctx context.Context, k *checker, cur settings, wasOn bool, dep
 				if deps.saveWarp != nil {
 					deps.saveWarp(ws)
 				}
-				cands = deps.listCandidates(ctx, work)
+				cands = plan.candidates(deps.listCandidates(ctx, work))
 			} else {
 				warpRegErr = rerr
 			}
@@ -464,12 +494,15 @@ func runAutoSetup(ctx context.Context, k *checker, cur settings, wasOn bool, dep
 
 		hints := cur.RouteHints
 		if network != "" {
-			if id := provenHint(readMatches(matchFile()), network, time.Now()); id != "" {
+			if id := provenHint(readMatches(matchFile()), network, time.Now()); id != "" && !plan.failed[id] {
 				hints = rememberRoute(hints, network, id)
 				progress("История", "Сначала проверяю узел с игровым обменом за последние семь дней")
 			}
 		}
 		evaluate := func(probeCtx context.Context, cand profileCheckCandidate) vpnEvalResult {
+			if len(plan.failed) > 0 && modeFor(probeCtx) == quickSearch {
+				probeCtx = context.WithValue(probeCtx, searchKey{}, extendedSearch)
+			}
 			eval := deps.evalVPN(probeCtx, work, ifaceInfo.Alias, cand, beacons, directSvc)
 			if cand.conn.Protocol == "warp" {
 				applyAdaptiveWarp(&work.Warp, eval)
@@ -483,7 +516,7 @@ func runAutoSetup(ctx context.Context, k *checker, cur settings, wasOn bool, dep
 			}
 		}
 		// If saved profiles could not open required services and WARP is not registered yet, auto-register WARP as rescue fallback.
-		if (bestVPN == nil || !bestVPN.RequiredOK || (directGamePct < 70 && !bestVPN.UDP.OK)) && !work.Warp.ready() && warpRegErr == nil && deps.registerWarp != nil && ctx.Err() == nil {
+		if (bestVPN == nil || !bestVPN.RequiredOK || (directGamePct < 70 && !bestVPN.UDP.OK)) && !work.Warp.ready() && warpRegErr == nil && !plan.failed["warp"] && deps.registerWarp != nil && ctx.Err() == nil {
 			progress("Этап 3/3 · Резервный WARP", "Сохранённые профили не подошли — пробую бесплатный ключ WARP…")
 			ws, rerr := deps.registerWarp(work.Warp)
 			if rerr == nil && ws.ready() {
@@ -550,6 +583,9 @@ func runAutoSetup(ctx context.Context, k *checker, cur settings, wasOn bool, dep
 	}
 	if res.Success && nextSet != nil && nextSet.Connection.Enabled && bestVPN != nil {
 		nextSet.RouteHints = rememberRoute(cur.RouteHints, network, routeID(bestVPN.Candidate.conn))
+	}
+	if len(plan.failed) > 0 && (!res.Success || nextSet == nil || plan.failed[gameRouteID(*nextSet)]) {
+		return autoSetupOutcome{res: &autoSetupResult{Headline: "Другой подходящий маршрут не найден", ActionHint: "Проверьте состояние Fortnite или добавьте другой узел в «Подключениях»."}}
 	}
 	var alt *vpnEvalResult
 	for i := range tested {

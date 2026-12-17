@@ -13,7 +13,6 @@ import (
 	"time"
 
 	"github.com/YUNGSLXRD/fnport/windows/internal/fakes"
-	"github.com/YUNGSLXRD/fnport/windows/internal/qos"
 	"github.com/YUNGSLXRD/fnport/windows/internal/vpn"
 	"github.com/YUNGSLXRD/fnport/windows/internal/wnet"
 )
@@ -93,6 +92,10 @@ const (
 )
 
 type controller struct {
+	incidentMu     sync.Mutex
+	incident       matchIncident
+	match          matchEvent
+	failedRoutes   map[routeKey]time.Time
 	fortniteRoutes fortniteRoutes
 	applyMu        sync.Mutex           // serializes settings changes and engine lifecycle
 	persist        func(settings) error // nil uses settings.save; testable persistence boundary
@@ -114,7 +117,9 @@ type controller struct {
 
 const historyKeep = 60
 
-func newController(s settings) *controller { return &controller{set: s} }
+func newController(s settings) *controller {
+	return &controller{set: s, incident: loadIncident(incidentPath())}
+}
 
 // wintunCheck: why the adapter cannot be made, shown on the main page before the switch is
 // pressed ("" when it can; main_windows.go looks next to the program)
@@ -388,10 +393,7 @@ func (c *controller) startLocked() {
 	router := &connectionRouter{settings: set.Connection, tcp: tcp, native: native, cancel: cancelConnection}
 	router.game, router.closeGame = game, closeGame
 	e.sessionNetwork = networkID(info)
-	e.sessionNode = routeID(set.Connection)
-	if game != nil {
-		e.sessionNode = set.Connection.GameNode
-	}
+	e.sessionNode = gameRouteID(set)
 	router.transport.Store(helper)
 	alwaysEpic := set.Connection.EpicAlways || (set.Connection.Epic && !set.Connection.EpicAlways && networkFreezes())
 	router.always.Store(alwaysEpic)
@@ -474,7 +476,10 @@ func (c *controller) startLocked() {
 	stop := make(chan struct{})
 	c.mu.Lock()
 	c.st, c.cfg, c.iface, c.dev, c.tcp, c.eng, c.since, c.ticker = stateOn, cfg, info, dev, tcp, e, time.Now(), stop
+	c.match = matchEvent{}
+	started := c.since
 	c.mu.Unlock()
+	go c.watchMatch(e, started, stop)
 	logf("включено: адаптер «%s», %d сетей; %s", wnet.AdapterName, len(routed), c.fakeLabel())
 	go func() {
 		if err := e.run(); err != nil {
@@ -526,6 +531,7 @@ func (c *controller) stopLocked() {
 		c.mu.Unlock()
 		return
 	}
+
 	e, tcp, ticker := c.eng, c.tcp, c.ticker
 	c.st = stateStopping
 	c.mu.Unlock()
@@ -536,11 +542,6 @@ func (c *controller) stopLocked() {
 	e.close()
 	tcp.close()
 	close(ticker)
-	if replies := e.matchReplies.Load(); replies >= qos.PassMin && e.sessionNetwork != "" && e.sessionNode != "" {
-		if err := saveMatch(matchFile(), matchRecord{e.sessionNetwork, e.sessionNode, time.Now(), replies}); err != nil {
-			logf("Не удалось обновить историю игровых подключений")
-		}
-	}
 
 	c.mu.Lock()
 	s := e.stat.snapshot()

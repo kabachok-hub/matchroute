@@ -103,7 +103,16 @@ func TestPreview(t *testing.T) {
 		{"check-no-change", tabSettings, stateOff, "dark"},
 		{"check-unclear", tabSettings, stateOff, "dark"},
 		{"check-on", tabSettings, stateOn, "dark"},
+		{"match-check", tabMain, stateOn, "dark"}, {"match-error", tabMain, stateOn, "light"},
 		{"readme", tabMain, stateOn, "dark"}} {
+		ctl.incident, ctl.match = matchIncident{}, matchEvent{}
+		v.skipConflict = tc.name == "match-check" || tc.name == "match-error"
+		if tc.name == "match-check" {
+			ctl.incident = matchIncident{At: now.Add(-10*time.Hour), Code: 5}
+		}
+		if tc.name == "match-error" {
+			ctl.match = matchEvent{phase: failedMatch, code: "1", detail: "Fortnite не удалось подобрать матч.", repair: true}
+		}
 		ctl.set = defaultSettings()
 		ctl.extExit = nil
 		ping.list = []beacon{

@@ -19,6 +19,7 @@ import (
 // updates extracted into a new folder.
 
 type settings struct {
+	LastMatch   *routeProfile        `json:"last_match,omitempty"`
 	RouteSlots  [3]*routeProfile     `json:"route_profiles,omitempty"`
 	RouteHints  []routeHint          `json:"route_hints,omitempty"`
 	Adapter     string               `json:"adapter"`
