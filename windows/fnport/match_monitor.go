@@ -110,6 +110,8 @@ func latestMatchEvent(data []byte, since, now time.Time) matchEvent {
 	return event
 }
 
+func (m matchEvent) canRetry() bool { return m.repair || m.phase == confirmedMatch }
+
 func (m matchEvent) description() string {
 	switch m.phase {
 	case previousMatch:
@@ -172,6 +174,7 @@ func (e *engine) confirmsTravel(m matchEvent, now time.Time) bool {
 }
 
 type matchLogCursor struct {
+	quality  phaseQuality
 	size     int64
 	modified time.Time
 	previous os.FileInfo
@@ -215,6 +218,10 @@ func (l *matchLogCursor) read(path string, since, now time.Time) (matchEvent, bo
 		cutoff = since.Add(-15 * time.Minute)
 	}
 	event := latestMatchEvent(data, cutoff, now)
+	if reset {
+		l.quality = phaseQuality{}
+	}
+	l.quality.read(data, since, now)
 	if event.at.Before(since) {
 		if event.phase == confirmedMatch {
 			event = matchEvent{at: event.at, phase: previousMatch}
@@ -268,16 +275,39 @@ func (c *controller) watchMatch(e *engine, started time.Time, stop <-chan struct
 			if silence.showing != silence.wasShowing {
 				changed = true
 			}
-			save := display.phase == confirmedMatch && !savedAt.Equal(display.at) && silence.stable(now)
-			if save {
-				savedAt = display.at
-			}
+
 			c.mu.Lock()
 			if c.eng != e || c.st != stateOn {
 				c.mu.Unlock()
 				return
 			}
+			if (current.phase == confirmedMatch || current.phase == joinedSession || current.phase == searchingMatch || current.phase == failedMatch) && !c.health.matchAt.Equal(current.at) {
+				c.health = matchHealth{route: c.health.route, matchAt: current.at}
+			}
+			if current.phase == confirmedMatch {
+				q := cursor.quality
+				if q.at.Before(current.at) {
+					q = phaseQuality{lastWarning: q.lastWarning, repeat: q.repeat}
+				}
+				if q != c.health.quality {
+					c.health.quality = q
+					changed = true
+				}
+			}
 			c.health.sample(silence, now)
+			if display.phase == confirmedMatch {
+				display.detail = c.health.problem(display.at, now)
+				if display.detail != "" {
+					silence.unstable = true
+				}
+				if display.detail != c.match.detail {
+					changed = true
+				}
+			}
+			save := display.phase == confirmedMatch && !savedAt.Equal(display.at) && silence.stable(now)
+			if save {
+				savedAt = display.at
+			}
 			if !changed && !save {
 				c.mu.Unlock()
 				continue
@@ -412,6 +442,9 @@ func (p repairPlan) candidates(list []profileCheckCandidate) []profileCheckCandi
 
 // A silent flow is a reason to offer a retry, never proof of a matchmaking error.
 type matchSilence struct {
+	timing                    streamTiming
+	queue, write              time.Duration
+	drops                     uint64
 	since, healthy, lastReply time.Time
 	key                       flowKey
 	sent, received, baseline  int64
@@ -448,11 +481,15 @@ func (s *matchSilence) observe(e *engine, event matchEvent, now time.Time) match
 			continue
 		}
 		f.mu.Lock()
-		last, r := f.last, f.lastGameReply
+		last, r, timing := f.last, f.lastGameReply, f.timing
 		f.mu.Unlock()
 		n := f.totalOut.Load()
 		if now.Sub(last) < 4*time.Second && n > sent {
 			sent, key, received, reply = n, k, f.totalIn.Load(), r
+			s.timing = timing
+			s.queue = time.Duration(f.localQueue.Load())
+			s.write = time.Duration(f.localWrite.Load())
+			s.drops = f.localDrops.Load()
 		}
 	}
 	e.mu.Unlock()

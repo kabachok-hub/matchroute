@@ -1,0 +1,79 @@
+<!doctype html>
+<html lang="ru"><meta charset="utf-8">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; connect-src 'none'; form-action 'none'; base-uri 'none'">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>MatchRoute · Отчёт Fortnite</title>
+<style>
+*{box-sizing:border-box}body{margin:0;background:#11141c;color:#ecf2ff;font:16px/1.55 system-ui}main{max-width:680px;margin:6vh auto;padding:24px}b{color:#70e6c6}h1{line-height:1.15;font-size:30px}p,small{color:#b6c4db}section{border:1px solid #354057;border-radius:20px;padding:22px;background:#1a2030}
+code{display:block;overflow-wrap:anywhere;padding:12px;background:#11141c;border-radius:10px;color:#99d5ff;user-select:all}button{font:inherit;font-weight:650;color:#0c1a21;background:#70e6c6;border:none;border-radius:12px;padding:11px 18px;cursor:pointer}button:disabled{opacity:.5}textarea{width:100%;padding:14px;background:#101521;resize:vertical;color:inherit;border:1px solid #46546d;border-radius:12px;font:inherit;margin:10px 0}article{padding:14px 0;border-bottom:1px solid #384055}article:last-child{border:0}input{max-width:100%;font:inherit}select{font:inherit;padding:5px;border-radius:8px}#msg{color:#90d3ff}
+</style>
+<main><b>MatchRoute &nbsp; / &nbsp; Fortnite</b>
+<h1>Как прошёл матч?</h1>
+<p>После выхода в лобби откройте файл журнала. Обработка идёт на этом компьютере. Страница ничего не отправляет в интернет.</p>
+<section><p>Скопируйте путь к журналу, затем нажмите «Выбрать файл». Вставьте путь в поле «Имя файла» и нажмите Enter.</p>
+<code id="path">%LOCALAPPDATA%\FortniteGame\Saved\Logs\FortniteGame.log</code>
+<p><button id="copyPath">Скопировать путь</button></p>
+<p><input type="file" id="file" accept=".log,.txt"></p>
+<div role="status" id="msg"></div>
+<div id="panel" hidden>
+<label>Время окончания этапа <select id="when"></select></label>
+<p>Выберите время, когда возникла проблема. Указано местное время.</p>
+<textarea id="out" readonly rows="5" aria-label="Короткий отчёт"></textarea>
+<button id="copy">Скопировать отчёт</button>
+<p><small>Пик — самый высокий пинг за этап. Он не показывает, сколько времени держалась задержка. Серии потерь измеряются в пакетах, не в процентах.</small></p></div></section>
+<p>Для поддержки достаточно текста отчёта. Не отправляйте сам журнал, в нём могут быть личные данные.</p>
+</main>
+<script>
+"use strict";
+function extract(data){
+ const rows=new Map();
+ for(const line of data.split(/\r?\n/)){
+  if(line.length>8192)continue;
+  const m=line.match(/^\[(\d{4})\.(\d\d)\.(\d\d)-(\d\d)\.(\d\d)\.(\d\d):(\d{3})\]\[\s*\d+\]LogFortAnalyticsEvent: Display: Core\.EndGamePhase_ClientMetrics (General|OutOfOrder) Stats: (.*)$/);
+  if(!m)continue;
+  const [y,mo,d,h,mi,s,ms]=m.slice(1,8).map(Number);
+  const time=Date.UTC(y,mo-1,d,h,mi,s,ms);
+  const row=rows.get(time)||{time};
+  const number=key=>{
+   const hit=m[9].match(new RegExp("(?:^|\\s)"+key+": (\\d+(?:\\.\\d+)?)(?:\\s|$)"));
+   return hit&&Number(hit[1])<9999?Number(hit[1]):null
+  };
+  if(m[8]==="General"){
+   row.rtt=number("PingRTT");row.peak=number("MaxPing");row.jitter=number("AverageJitter")
+  }else{
+   row.inRun=number("LongestRunOfDroppedInPackets");row.outRun=number("LongestRunOfDroppedOutPackets")
+  }
+  rows.set(time,row)
+ }
+ return Array.from(rows.values()).filter(r=>r.rtt>0&&r.peak>0).sort((a,b)=>b.time-a.time).slice(0,12)
+}
+function report(r){
+ let line="Fortnite, конец этапа "+new Date(r.time).toLocaleString("ru-RU")+". RTT "+Math.round(r.rtt)+" мс, пик "+Math.round(r.peak)+" мс.";
+ if(r.jitter!=null)line+=" Разброс "+r.jitter.toFixed(1)+" мс.";
+ if(Number.isInteger(r.inRun)&&Number.isInteger(r.outRun))line+=" Самые длинные серии потерь (пакеты): входящие "+r.inRun+", исходящие "+r.outRun+".";
+ return line
+}
+const el=id=>document.getElementById(id);
+el("copyPath").onclick=async()=>{
+ const path=el("path");
+ try{await navigator.clipboard.writeText(path.textContent);el("copyPath").textContent="Путь скопирован"}
+ catch{const selection=window.getSelection();selection.selectAllChildren(path);el("copyPath").textContent="Нажмите Ctrl+C"}
+};
+let rows=[];
+el("when").onchange=()=>{el("out").value=report(rows[Number(el("when").value)]);el("copy").textContent="Скопировать отчёт"};
+el("file").onchange=async e=>{
+ const f=e.target.files[0];if(!f)return;
+ e.target.value="";e.target.disabled=true;el("panel").hidden=true;el("msg").textContent="Читаю последние записи…";
+ try{
+  rows=extract(await f.slice(-16*1024*1024).text());
+  if(!rows.length){el("msg").textContent="В последних 16 МБ нет итогов с пингом. Вернитесь в лобби и снова выберите файл. Если игра уже перезапущена, выберите предыдущий FortniteGame-backup…log.";return}
+  el("when").replaceChildren(...rows.map((r,i)=>new Option(new Date(r.time).toLocaleString("ru-RU"),i)));
+  el("when").onchange();el("msg").textContent="";el("panel").hidden=false
+ }catch{el("msg").textContent="Не удалось прочитать файл. Попробуйте выбрать его копию."}
+ finally{e.target.disabled=false}
+};
+el("copy").onclick=async()=>{
+ el("out").select();
+ try{await navigator.clipboard.writeText(el("out").value);el("copy").textContent="Скопировано"}catch{el("copy").textContent="Нажмите Ctrl+C"}
+};
+</script></html>

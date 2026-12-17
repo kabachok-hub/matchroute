@@ -92,33 +92,36 @@ type uflow struct {
 	match  bool // the match itself (9xxx), not the control connection
 	noGood bool // no probed port was found: it went from an untested one
 
-	mu             sync.Mutex
-	retryAfter     time.Time
-	traceAt        time.Time
-	queueMaxNS     atomic.Int64
-	writeMaxNS     atomic.Int64
-	queueDrops     atomic.Uint64
-	reported       bool
-	send           chan queuedUDP
-	failed         bool         // a selected transport failed: do not retry/log every game packet
-	tunnel         net.Conn     // selected process datagrams through WARP or sing-box
-	conn           *net.UDPConn // nil while the port is being chosen
-	port           int
-	pendingDropped int
-	pending        [][]byte
-	endLogged      bool
-	remaps         int
-	remapFailures  int
-	frozen         bool // reported, waiting for a remap
-	last           time.Time
-	started        time.Time
-	lastGameReply  time.Time
-	waitingSince   time.Time // first send since the latest reply on this port
-	outAtReply     int64     // out snapshot on the current socket
-	frozenAtIn     int64     // cancel a pending remap on any further reply
-	frozenConn     *net.UDPConn
-	writeFailed    bool // local send error on this socket only
-	stops          flowStops
+	mu                     sync.Mutex
+	retryAfter             time.Time
+	traceAt                time.Time
+	timing                 streamTiming
+	localQueue, localWrite atomic.Int64
+	localDrops             atomic.Uint64
+	queueMaxNS             atomic.Int64
+	writeMaxNS             atomic.Int64
+	queueDrops             atomic.Uint64
+	reported               bool
+	send                   chan queuedUDP
+	failed                 bool         // a selected transport failed: do not retry/log every game packet
+	tunnel                 net.Conn     // selected process datagrams through WARP or sing-box
+	conn                   *net.UDPConn // nil while the port is being chosen
+	port                   int
+	pendingDropped         int
+	pending                [][]byte
+	endLogged              bool
+	remaps                 int
+	remapFailures          int
+	frozen                 bool // reported, waiting for a remap
+	last                   time.Time
+	started                time.Time
+	lastGameReply          time.Time
+	waitingSince           time.Time // first send since the latest reply on this port
+	outAtReply             int64     // out snapshot on the current socket
+	frozenAtIn             int64     // cancel a pending remap on any further reply
+	frozenConn             *net.UDPConn
+	writeFailed            bool // local send error on this socket only
+	stops                  flowStops
 
 	writeFailures     atomic.Int64
 	out, in           atomic.Int64 // since the current port
@@ -309,6 +312,7 @@ func (e *engine) udp(p wnet.UDPPacket) {
 		select {
 		case send <- e.queued(p.Payload):
 		default:
+			f.localDrops.Add(1)
 			if e.connection != nil && e.connection.trace != nil {
 				f.queueDrops.Add(1)
 			}
@@ -477,7 +481,9 @@ func (e *engine) back(f *uflow, c *net.UDPConn) {
 			f.mu.Unlock()
 			return // a late reply on a retired port cannot validate the new port
 		}
-		f.noteReply(time.Now())
+		now := time.Now()
+		f.observeArrival(now)
+		f.noteReply(now)
 		seq := f.totalIn.Add(1)
 		f.mu.Unlock()
 		writeErr := e.dev.WritePacket(wnet.BuildUDP4(from, client, buf[:n], uint16(e.ipID.Add(1))))

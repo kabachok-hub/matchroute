@@ -196,6 +196,14 @@ func (k *checker) startAuto(ctl *controller) bool {
 
 func (k *checker) startAutoWithOptions(ctl *controller, skipConflict bool) bool {
 	plan := ctl.repairPlan(time.Now())
+	// User explicitly asked for another route after entry. Exclude only
+	// for this search, even if a high ping was not recorded by Fortnite.
+	if ctl.matchState().phase == confirmedMatch {
+		if plan.failed == nil {
+			plan.failed = make(map[string]bool)
+		}
+		plan.failed[gameRouteID(ctl.settings())] = true
+	}
 	k.mu.Lock()
 	cooling := !k.finished.IsZero() && time.Since(k.finished) < checkCooldown
 	if cooling {
@@ -463,8 +471,8 @@ func runAutoSetup(ctx context.Context, k *checker, cur settings, wasOn bool, dep
 	}
 
 	if plan.failed["direct"] {
-		progress("Проверяю ВПН", "После сбоя прямой маршрут временно исключён из подбора.")
-		directGamePct, directGameNote = 0, "недавний сбой на прямом маршруте"
+		progress("Проверяю ВПН", "Проверяю альтернативу прямому подключению.")
+		directGamePct, directGameNote = 0, "исключено из этого подбора"
 	}
 	needVPN := directGamePct < 70 || len(directSvc.Blocked) > 0
 	if needVPN && ctx.Err() == nil {

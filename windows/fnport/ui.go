@@ -1756,7 +1756,7 @@ func (v *view) syncAutoSetup(gtx C) {
 	if v.routeActions(gtx, snap.Result, busy) {
 		return
 	}
-	if v.autoSetupBtn.Clicked(gtx) && !busy && (wait <= 0 || v.ctl.matchState().repair) {
+	if v.autoSetupBtn.Clicked(gtx) && !busy && (wait <= 0 || v.ctl.matchState().canRetry()) {
 		v.showAutoDetails = false
 		v.foreignTunnel = activeNetworkConflict()
 		v.reportMsg, v.checkMsg, v.autoActionMsg, v.autoActionErr = "", "", "", false
@@ -1873,7 +1873,7 @@ func (v *view) autoSetupCard(gtx C, compact, manualExpanded bool) D {
 			hint = ""
 		}
 	}
-	if match.repair {
+	if match.canRetry() {
 		wait = 0
 		hint = strings.TrimSpace(hint + " Проверка прервёт соединение.")
 	}
@@ -1898,12 +1898,16 @@ func (v *view) autoSetupCard(gtx C, compact, manualExpanded bool) D {
 			mainBtnLabel = "Настроить заново"
 		}
 
+		if match.phase == confirmedMatch && !snap.Running && !busy {
+			mainBtnLabel = "Проверить другой маршрут"
+			mainPrimary = match.detail != ""
+		}
 		if match.repair && !snap.Running && !busy {
 			mainBtnLabel = "Решить проблему"
 			mainPrimary = true
 		}
 		res := snap.Result
-		if (match.phase == failedMatch || match.repair) && res != nil && res.Conflict == "" {
+		if (match.phase == failedMatch || match.repair || (match.phase == confirmedMatch && match.detail != "")) && res != nil && res.Conflict == "" {
 			res = nil
 		}
 		showConflictCTA := !snap.Running && res != nil && res.Conflict != ""

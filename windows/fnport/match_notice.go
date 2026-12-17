@@ -141,6 +141,15 @@ func (v *view) matchNoticeCard(gtx C) D {
 		title = "Ответы сервера возобновились"
 		body = fmt.Sprintf("За это подключение было пауз без ответа: %d. Если игра зависает, повторите настройку из лобби.", health.stalls)
 	}
+	if on && m.phase == confirmedMatch {
+		if m.detail != "" {
+			title = "Возможны задержки в матче"
+			body = m.detail + " Если игра зависает, в лобби нажмите «Проверить другой маршрут»."
+		} else if stats := health.quality.summary(); stats != "" {
+			title = "Итоги игрового этапа"
+			body = stats
+		}
+	}
 	if on && m.phase == waitingMatch && tcp != nil && tcp.warpWait.Load() && tcp.warp.Load() == nil {
 		title, body = "WARP подключается", "Дождитесь подключения, затем запустите поиск матча в Fortnite."
 	}
@@ -152,7 +161,7 @@ func (v *view) matchNoticeCard(gtx C) D {
 		accent, icon = colGreen, noticeOK
 		bg = mix(colCard, accent, .13)
 	}
-	if on && (m.phase == failedMatch || m.phase == silentMatch) {
+	if on && (m.phase == failedMatch || m.phase == silentMatch || (m.phase == confirmedMatch && m.detail != "")) {
 		accent, icon = colYellow, noticeAlert
 		bg = mix(colCard, accent, .12)
 	}

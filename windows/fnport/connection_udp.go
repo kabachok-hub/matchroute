@@ -57,7 +57,10 @@ func (e *engine) assignConnection(f *uflow) {
 				measured := !b.arrived.IsZero()
 				started := time.Now()
 				if measured {
-					maxDuration(&f.queueMaxNS, started.Sub(b.arrived))
+					maxDuration(&f.localQueue, started.Sub(b.arrived))
+					if e.connection != nil && e.connection.trace != nil {
+						maxDuration(&f.queueMaxNS, started.Sub(b.arrived))
+					}
 				}
 				c.SetWriteDeadline(started.Add(5 * time.Second))
 				if _, err := c.Write(b.payload); err != nil {
@@ -65,7 +68,11 @@ func (e *engine) assignConnection(f *uflow) {
 					return
 				}
 				if measured {
-					maxDuration(&f.writeMaxNS, time.Since(started))
+					elapsed := time.Since(started)
+					maxDuration(&f.localWrite, elapsed)
+					if e.connection != nil && e.connection.trace != nil {
+						maxDuration(&f.writeMaxNS, elapsed)
+					}
 				}
 				f.out.Add(1)
 				f.totalOut.Add(1)
@@ -98,6 +105,7 @@ func (e *engine) backConnection(f *uflow, c net.Conn) {
 		f.totalIn.Add(1)
 		f.mu.Lock()
 		f.last = time.Now()
+		f.observeArrival(f.last)
 		f.lastGameReply = f.last
 		f.mu.Unlock()
 		if e.dev.WritePacket(wnet.BuildUDP4(f.key.dst, client, buf[:n], uint16(e.ipID.Add(1)))) != nil {
@@ -107,11 +115,7 @@ func (e *engine) backConnection(f *uflow, c net.Conn) {
 }
 
 func (e *engine) queued(b []byte) queuedUDP {
-	q := queuedUDP{payload: append([]byte(nil), b...)}
-	if e.connection != nil && e.connection.trace != nil {
-		q.arrived = time.Now()
-	}
-	return q
+	return queuedUDP{payload: append([]byte(nil), b...), arrived: time.Now()}
 }
 func maxDuration(v *atomic.Int64, d time.Duration) {
 	n := d.Nanoseconds()
