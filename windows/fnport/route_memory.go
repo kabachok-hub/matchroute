@@ -159,6 +159,9 @@ func (c *controller) liveGameStatus(now time.Time) (string, bool) {
 	if tcp != nil && tcp.warpWait.Load() && tcp.warp.Load() == nil {
 		return "WARP подключается · ожидаем туннель", false
 	}
+	if event.phase == returnedMatch {
+		return "Лобби · ждём следующий матч", false
+	}
 	if e == nil {
 		return "", false
 	}

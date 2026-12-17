@@ -107,6 +107,8 @@ func (win *window) run() {
 		case app.Win32ViewEvent:
 			if e.HWND != 0 {
 				hwnd := e.HWND
+				foreground := windows.NewLazySystemDLL("user32.dll").NewProc("GetForegroundWindow")
+				win.v.foreground = func() bool { active, _, _ := foreground.Call(); return active == uintptr(hwnd) }
 				win.v.pickAWGFile = func() (string, error) { return pickNativeAWGFile(hwnd) }
 				win.v.pickPresetFile = func() (string, error) { return pickPresetFile(hwnd) }
 				win.v.savePresetFile = func() (string, error) { return savePresetFile(hwnd) }

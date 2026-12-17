@@ -93,24 +93,49 @@ func TestPreview(t *testing.T) {
 		tab   tab
 		st    state
 		theme string
-	}{{"main-on", tabMain, stateOn, "dark"}, {"main-vless", tabMain, stateOn, "dark"}, {"main-off", tabMain, stateOff, "dark"}, {"summary", tabSummary, stateOn, "dark"},
+	}{{"main-on", tabMain, stateOn, "dark"}, {"main-vless", tabMain, stateOn, "dark"}, {"main-off", tabMain, stateOff, "dark"}, {"guide-first", tabMain, stateOff, "dark"}, {"guide-returned", tabMain, stateOn, "dark"}, {"summary", tabSummary, stateOn, "dark"},
 		{"log", tabLog, stateOn, "dark"}, {"warp", tabWarp, stateOff, "dark"}, {"connections-warp", tabWarp, stateOn, "dark"},
 		{"connections-vless", tabWarp, stateOff, "dark"}, {"connections-awg", tabWarp, stateOff, "dark"},
 		{"connections-subscription", tabWarp, stateOff, "dark"}, {"connections-light", tabWarp, stateOff, "light"},
 		{"connections-processes", tabWarp, stateOff, "dark"}, {"switch-middle", tabWarp, stateOff, "dark"},
-		{"settings", tabSettings, stateOff, "dark"}, {"settings2", tabSettings, stateOff, "dark"},
+		{"settings", tabSettings, stateOff, "dark"}, {"support-preview", tabSettings, stateOn, "dark"}, {"settings2", tabSettings, stateOff, "dark"},
 		{"main-light", tabMain, stateOn, "light"}, {"main-starting", tabMain, stateStarting, "dark"}, {"summary-light", tabSummary, stateOn, "light"},
 		{"check-no-change", tabSettings, stateOff, "dark"},
 		{"check-unclear", tabSettings, stateOff, "dark"},
 		{"check-on", tabSettings, stateOn, "dark"},
-		{"match-check", tabMain, stateOn, "dark"}, {"match-error", tabMain, stateOn, "light"},
+		{"match-check", tabMain, stateOn, "dark"}, {"match-error", tabMain, stateOn, "light"}, {"match-report", tabMain, stateOn, "dark"}, {"match-receipt", tabMain, stateOn, "dark"},
 		{"readme", tabMain, stateOn, "dark"}} {
-		ctl.incident, ctl.match = matchIncident{}, matchEvent{}
-		v.skipConflict = tc.name == "match-check" || tc.name == "match-error"
-		if tc.name == "match-check" {
-			ctl.incident = matchIncident{At: now.Add(-10*time.Hour), Code: 5}
+		v.supportUI = reportPanel{}
+		if tc.name == "support-preview" {
+			fake := controller{st: stateOn}
+			fake.support.record(now.Add(-time.Minute), matchEvent{at: now.Add(-time.Minute), phase: searchingMatch}, matchHealth{route: "WARP"}, contentHealth{})
+			fake.support.record(now, matchEvent{at: now, phase: failedMatch, code: "5"}, matchHealth{route: "WARP"}, contentHealth{})
+			snap := fake.supportSnapshot(now, nil)
+			v.supportUI.snapshot = &snap
 		}
-		if tc.name == "match-error" {
+		chk.finished = now
+		if tc.name == "guide-first" {
+			chk.finished = time.Time{}
+			v.firstRun = true
+		}
+		ctl.incident, ctl.match = matchIncident{}, matchEvent{}
+		v.skipConflict = tc.name == "match-check" || tc.name == "match-error" || tc.name == "match-receipt" || tc.name == "match-report"
+		if tc.name == "guide-returned" {
+			ctl.match = matchEvent{at: now.Add(-time.Minute), phase: returnedMatch}
+			ctl.health.quality = phaseQuality{at: now.Add(-6 * time.Second), hasPing: true, ping: 96, peak: 904}
+		} else {
+			ctl.health.quality = phaseQuality{}
+		}
+		if tc.name == "match-check" {
+			ctl.incident = matchIncident{At: now.Add(-10 * time.Hour), Code: 5}
+		}
+		if tc.name == "match-receipt" {
+			v.supportUI.fromMain = true
+			v.supportUI.id = "MR-000000000001"
+			v.supportUI.status = "Отчёт принят. Пришлите автору номер " + v.supportUI.id
+			ctl.match = matchEvent{phase: returnedMatch}
+		}
+		if tc.name == "match-error" || tc.name == "match-report" {
 			ctl.match = matchEvent{phase: failedMatch, code: "1", detail: "Fortnite не удалось подобрать матч.", repair: true}
 		}
 		ctl.set = defaultSettings()

@@ -32,7 +32,7 @@ func loadIncident(path string) matchIncident {
 	return i
 }
 func (c *controller) recordIncident(e *engine, m matchEvent) {
-	if m.phase != failedMatch && m.phase != confirmedMatch {
+	if m.phase != failedMatch && !m.entered() {
 		return
 	}
 	var i matchIncident
@@ -121,15 +121,34 @@ var noticeClock, _ = widget.NewIcon(icons.ActionSchedule)
 var noticeOK, _ = widget.NewIcon(icons.ActionCheckCircle)
 var noticeAlert, _ = widget.NewIcon(icons.AlertWarning)
 
+func offerMatchReport(st state, startupFailed bool, m matchEvent, h matchHealth, assets contentHealth, snap autoSetupSnapshot, now time.Time) bool {
+	if snap.Running {
+		return false
+	}
+	if st == stateOff {
+		return startupFailed || (snap.Result != nil && !snap.Result.Success)
+	}
+	if st != stateOn {
+		return false
+	}
+	if assets.problem(now) || m.phase == failedMatch || m.phase == silentMatch {
+		return true
+	}
+	return m.phase == confirmedMatch && (m.detail != "" || h.stalls > 0 || (h.quality.hasPing && h.quality.ping >= 90 && !h.quality.at.Before(m.at) && now.Sub(h.quality.at) >= 4*time.Second))
+}
+
 func (v *view) matchNoticeCard(gtx C) D {
 	c := v.ctl
 	c.mu.Lock()
+	st, startupFailed := c.st, c.err != ""
 	on, m, i := c.st == stateOn, c.match, c.incident
 	tcp := c.tcp
 	health := c.health
 	assets := c.content
+	guide := c.guide
 	c.mu.Unlock()
 	title, body := matchNotice(on, m, i, gtx.Now)
+	title, body = v.guideText(gtx.Now, on, m, guide, title, body)
 	if on && m.phase == silentMatch {
 		body = "В " + m.at.Local().Format("15:04:05") + " игровые пакеты уходили без ответа. Вернитесь в лобби и нажмите «Решить проблему»."
 		if health.route == "напрямую" {
@@ -146,7 +165,7 @@ func (v *view) matchNoticeCard(gtx C) D {
 		if m.detail != "" {
 			title = "Возможны задержки в матче"
 			body = m.detail + " Если игра зависает, в лобби нажмите «Проверить другой маршрут»."
-		} else if stats := health.quality.summary(); stats != "" {
+		} else if stats := health.quality.summary(); stats != "" && gtx.Now.Sub(health.quality.at) >= 4*time.Second {
 			title = "Итоги игрового этапа"
 			body = stats
 			if health.quality.hasPing && health.quality.ping >= 90 {
@@ -158,11 +177,16 @@ func (v *view) matchNoticeCard(gtx C) D {
 	if on && m.phase == waitingMatch && tcp != nil && tcp.warpWait.Load() && tcp.warp.Load() == nil {
 		title, body = "WARP подключается", "Дождитесь подключения, затем запустите поиск матча в Fortnite."
 	}
+	snap, _ := v.check.autoState()
+	offer := offerMatchReport(st, startupFailed, m, health, assets, snap, gtx.Now)
+	if offer && !on && startupFailed && (snap.Result == nil || snap.Result.Success) {
+		title, body = "Не удалось подключиться", "Проверьте подключение к интернету и повторите запуск MatchRoute."
+	}
 	bg, accent, icon := rgb(0xe0efff), rgb(0x1465a5), noticeClock
 	if themeDark {
 		bg, accent = rgb(0x253c52), rgb(0x98d2ff)
 	}
-	if on && m.phase == confirmedMatch {
+	if on && m.entered() {
 		accent, icon = colGreen, noticeOK
 		bg = mix(colCard, accent, .13)
 	}
@@ -172,7 +196,7 @@ func (v *view) matchNoticeCard(gtx C) D {
 			title = "Загрузка ресурсов задерживается"
 		}
 	}
-	if on && (assets.problem(gtx.Now) || m.phase == failedMatch || m.phase == silentMatch || (m.phase == confirmedMatch && m.detail != "")) {
+	if offer {
 		accent, icon = colYellow, noticeAlert
 		bg = mix(colCard, accent, .12)
 	}
@@ -191,7 +215,21 @@ func (v *view) matchNoticeCard(gtx C) D {
 								})
 							})
 						}), hspace(10), layout.Flexed(1, bold(v.label(19, colText, title)).Layout))
-				}), vspace(7), layout.Rigid(v.label(13, colText, body).Layout))
+				}), vspace(7), layout.Rigid(v.label(13, colText, body).Layout),
+				layout.Rigid(func(gtx C) D {
+					p := &v.supportUI
+					if !offer && !p.fromMain {
+						return D{}
+					}
+					return layout.Inset{Top: 10}.Layout(gtx, func(gtx C) D {
+						if p.snapshot != nil || p.id != "" || p.status != "" {
+							return p.layout(gtx, v)
+						}
+						return layout.Flex{Axis: layout.Vertical}.Layout(gtx,
+							layout.Rigid(v.label(12, colText, "Не помогло? Проверьте отчёт перед отправкой. В чат достаточно прислать его номер.").Layout), vspace(6),
+							layout.Rigid(func(gtx C) D { return p.layout(gtx, v) }))
+					})
+				}))
 		})
 	})
 }

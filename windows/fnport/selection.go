@@ -224,9 +224,36 @@ func sufficientRoute(v vpnEvalResult, direct int, services directServicesReport)
 		v.EffectivePingMs() > 0 && v.EffectivePingMs() <= 105
 }
 
+type latencyProbeKey struct{}
+
+// Compare like for like. A fast fallback in a different city is not evidence
+// that this tunnel is better than the direct path to the primary target.
+func beatsDirect(v vpnEvalResult, ms int) bool {
+	return v.RequiredOK && v.AllServicesOK && v.UDP.primary && v.UDP.OK && v.UDP.MedianRTT > 0 &&
+		v.UDP.LossPct <= 1 && v.UDP.Jitter <= 25*time.Millisecond && gameCost(v)+15 <= ms
+}
+
 func searchAutomatically(ctx context.Context, list []profileCheckCandidate, hints []routeHint, network string, direct int, services directServicesReport,
 	progress autoSetupProgress, check func(context.Context, profileCheckCandidate) vpnEvalResult) []vpnEvalResult {
 	ordered := searchOrder(deepSearch, list, hints, network)
+	if plan, ok := ctx.Value(repairKey{}).(repairPlan); ok && len(plan.slow) > 0 && direct < 90 {
+		normal, slow := []profileCheckCandidate{}, []profileCheckCandidate{}
+		for _, c := range ordered {
+			if plan.slowNode(network, c) {
+				slow = append(slow, c)
+			} else {
+				normal = append(normal, c)
+			}
+		}
+		if len(normal) > 0 && len(slow) > 0 {
+			ordered = append(normal, slow...)
+			progress("Учитываю пинг в игре", "На двух этапах Fortnite пинг был от 90 мс. Сначала проверю другие узлы.")
+		}
+	}
+	directMS, _ := ctx.Value(latencyProbeKey{}).(int)
+	if directMS > 0 {
+		ordered = ordered[:min(3, len(ordered))]
+	}
 	var results []vpnEvalResult
 	if len(ordered) == 0 {
 		return nil
@@ -291,6 +318,12 @@ func searchAutomatically(ctx context.Context, list []profileCheckCandidate, hint
 			} else {
 				results = append(results, v)
 				cursor++
+			}
+			if directMS > 0 {
+				if cursor >= len(ordered) || (beatsDirect(v, directMS) && gameCost(v) < 75) {
+					return results
+				}
+				continue
 			}
 			if sufficientRoute(v, direct, services) {
 				if direct >= 90 || cursor >= len(ordered) || (v.EffectivePingMs() < 75 && v.UDP.Jitter <= 25*time.Millisecond && v.UDP.LossPct <= 1) {

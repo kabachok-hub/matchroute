@@ -24,6 +24,7 @@ const (
 	confirmedMatch
 	silentMatch
 	previousMatch
+	returnedMatch
 )
 
 type matchEvent struct {
@@ -112,10 +113,22 @@ func latestMatchEvent(data []byte, since, now time.Time) matchEvent {
 	return event
 }
 
-func (m matchEvent) canRetry() bool { return m.repair || m.phase == confirmedMatch }
+func (m matchEvent) entered() bool  { return m.phase == confirmedMatch || m.phase == returnedMatch }
+func (m matchEvent) canRetry() bool { return m.repair || m.entered() }
+
+// A return to the frontend ends live diagnostics, even if the socket remains open.
+// Keep the original entry time and quality snapshot for the support report.
+func (g gameGuide) afterExit(m matchEvent) matchEvent {
+	if m.phase == confirmedMatch && g.frontendAt.After(m.at) {
+		return matchEvent{phase: returnedMatch, at: m.at}
+	}
+	return m
+}
 
 func (m matchEvent) description() string {
 	switch m.phase {
+	case returnedMatch:
+		return "Матч завершён. Можно начать следующий."
 	case previousMatch:
 		return "Последний вход был до включения MatchRoute. Текущий маршрут пока не проверен."
 	case silentMatch:
@@ -176,11 +189,13 @@ func (e *engine) confirmsTravel(m matchEvent, now time.Time) bool {
 }
 
 type matchLogCursor struct {
-	content  contentHealth
-	quality  phaseQuality
-	size     int64
-	modified time.Time
-	previous os.FileInfo
+	incomplete bool
+	guide      gameGuide
+	content    contentHealth
+	quality    phaseQuality
+	size       int64
+	modified   time.Time
+	previous   os.FileInfo
 }
 
 func (l *matchLogCursor) read(path string, since, now time.Time) (matchEvent, bool) {
@@ -209,6 +224,7 @@ func (l *matchLogCursor) read(path string, since, now time.Time) (matchEvent, bo
 			return matchEvent{}, false
 		}
 	}
+	l.incomplete = len(data) == 0 || data[len(data)-1] != '\n'
 	first := l.previous == nil
 	l.size, l.modified, l.previous = stat.Size(), stat.ModTime(), stat
 	if i := bytes.LastIndexByte(data, '\n'); i >= 0 {
@@ -224,6 +240,11 @@ func (l *matchLogCursor) read(path string, since, now time.Time) (matchEvent, bo
 	if reset {
 		l.quality = phaseQuality{}
 		l.content = contentHealth{}
+		l.guide = gameGuide{}
+	}
+	l.guide.read(data, since, now)
+	if !first || l.modified.After(since) {
+		l.guide.logAt = now
 	}
 	l.quality.read(data, since, now)
 	l.content.read(data, since, now)
@@ -276,7 +297,12 @@ func (c *controller) watchMatch(e *engine, started time.Time, stop <-chan struct
 				current.phase = confirmedMatch
 				changed = true
 			}
-			display := silence.observe(e, current, now)
+			display := cursor.guide.afterExit(current)
+			if display.phase == returnedMatch {
+				silence = matchSilence{}
+			} else {
+				display = silence.observe(e, current, now)
+			}
 			if silence.showing != silence.wasShowing {
 				changed = true
 			}
@@ -285,6 +311,9 @@ func (c *controller) watchMatch(e *engine, started time.Time, stop <-chan struct
 			if c.eng != e || c.st != stateOn {
 				c.mu.Unlock()
 				return
+			}
+			if display.phase == returnedMatch && c.match.phase != returnedMatch {
+				changed = true
 			}
 			if (current.phase == confirmedMatch || current.phase == joinedSession || current.phase == searchingMatch || current.phase == failedMatch) && !c.health.matchAt.Equal(current.at) {
 				c.health = matchHealth{route: c.health.route, matchAt: current.at}
@@ -296,6 +325,7 @@ func (c *controller) watchMatch(e *engine, started time.Time, stop <-chan struct
 				}
 				if q != c.health.quality {
 					c.health.quality = q
+					c.observePing(routeKey{e.sessionNetwork, e.sessionNode}, q, now)
 					changed = true
 				}
 			}
@@ -313,6 +343,10 @@ func (c *controller) watchMatch(e *engine, started time.Time, stop <-chan struct
 			if save {
 				savedAt = display.at
 			}
+			if c.guide.phaseAt != cursor.guide.phaseAt || c.guide.logAt.IsZero() != cursor.guide.logAt.IsZero() {
+				changes.Add(1)
+			}
+			c.guide, c.watchPath, c.watchCursor = cursor.guide, path, cursor
 			if c.content != cursor.content {
 				c.content = cursor.content
 				if c.tcp != nil && c.set.Connection.Enabled && c.set.Connection.Epic && !c.set.Connection.EpicAlways && !c.set.Connection.AllIPv4 {
@@ -324,6 +358,7 @@ func (c *controller) watchMatch(e *engine, started time.Time, stop <-chan struct
 				}
 				changes.Add(1)
 			}
+			c.support.record(now, display, c.health, c.content)
 			if !changed && !save {
 				c.mu.Unlock()
 				continue
@@ -417,6 +452,7 @@ func (m matchEvent) repairAssets(s settings) bool {
 }
 
 type repairPlan struct {
+	slow   map[routeKey]bool
 	assets bool
 	failed map[string]bool
 	prior  *checkResult
@@ -427,6 +463,14 @@ func (c *controller) repairPlan(now time.Time) repairPlan {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	var plan repairPlan
+	for key, h := range c.latency {
+		if h.high >= 2 && now.Sub(h.last) < 30*time.Minute {
+			if plan.slow == nil {
+				plan.slow = map[routeKey]bool{}
+			}
+			plan.slow[key] = true
+		}
+	}
 	if c.st != stateOn || c.eng == nil {
 		for key, until := range c.failedRoutes {
 			if key.network != "" && now.Before(until) {

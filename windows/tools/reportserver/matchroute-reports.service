@@ -1,0 +1,23 @@
+[Unit]
+Description=MatchRoute private diagnostics receiver
+After=network.target
+
+[Service]
+DynamicUser=yes
+StateDirectory=matchroute-reports
+StateDirectoryMode=0700
+ExecStart=/usr/local/bin/matchroute-reports -dir /var/lib/matchroute-reports
+Restart=on-failure
+UMask=0077
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+RestrictAddressFamilies=AF_INET AF_UNIX
+MemoryMax=64M
+CPUQuota=15%
+LimitNOFILE=128
+
+[Install]
+WantedBy=multi-user.target

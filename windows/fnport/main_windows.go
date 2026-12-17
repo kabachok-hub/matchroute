@@ -65,6 +65,7 @@ func main() {
 		isOn: func() bool { st, _ := ctl.state(); return st == stateOn }}
 	g.tray = t
 	go t.run()
+	var notices guideNotifications
 	// the tray icon's colour follows the state
 	go func() {
 		for {
@@ -80,6 +81,9 @@ func main() {
 				}
 			}
 			t.set(accent, tip)
+			if title, text := notices.update(ctl, &g.check, time.Now()); title != "" {
+				t.balloon(title, text)
+			}
 			time.Sleep(time.Second)
 		}
 	}()

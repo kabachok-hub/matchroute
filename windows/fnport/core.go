@@ -92,6 +92,12 @@ const (
 )
 
 type controller struct {
+	support        supportHistory
+	latency        map[routeKey]latencyHistory
+	guide          gameGuide
+	watchPath      string
+	watchCursor    matchLogCursor
+	retryArmed     bool
 	content        contentHealth
 	health         matchHealth
 	incidentMu     sync.Mutex
@@ -480,8 +486,12 @@ func (c *controller) startLocked() {
 	c.st, c.cfg, c.iface, c.dev, c.tcp, c.eng, c.since, c.ticker = stateOn, cfg, info, dev, tcp, e, time.Now(), stop
 	c.match = matchEvent{}
 	c.content = contentHealth{}
+	c.guide = gameGuide{}
+	c.retryArmed = false
 	c.health = matchHealth{route: matchRouteLabel(set)}
 	started := c.since
+	c.support.lastPhase = returnedMatch
+	c.support.record(started, c.match, c.health, c.content)
 	c.mu.Unlock()
 	go c.watchMatch(e, started, stop)
 	logf("включено: адаптер «%s», %d сетей; %s", wnet.AdapterName, len(routed), c.fakeLabel())

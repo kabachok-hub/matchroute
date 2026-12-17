@@ -110,6 +110,7 @@ type tunnelUDPReport struct {
 }
 
 type vpnEvalResult struct {
+	slowInGame                        bool
 	youtube, discord, checkedServices bool
 	Candidate                         profileCheckCandidate
 	HandshakePing                     time.Duration
@@ -197,10 +198,18 @@ func (k *checker) startAuto(ctl *controller) bool {
 }
 
 func (k *checker) startAutoWithOptions(ctl *controller, skipConflict bool) bool {
+	return k.startGuided(ctl, skipConflict, retryGuard{})
+}
+
+func (k *checker) startGuided(ctl *controller, skipConflict bool, guard retryGuard) bool {
 	plan := ctl.repairPlan(time.Now())
+	automatic := guard.eng != nil
+	if automatic && (guard != ctl.retryCandidate(time.Now()) || (!plan.assets && len(plan.failed) == 0)) {
+		return false
+	}
 	// User explicitly asked for another route after entry. Exclude only
 	// for this search, even if a high ping was not recorded by Fortnite.
-	if ctl.matchState().phase == confirmedMatch {
+	if !automatic && ctl.matchState().entered() {
 		if plan.failed == nil {
 			plan.failed = make(map[string]bool)
 		}
@@ -259,10 +268,33 @@ func (k *checker) startAutoWithOptions(ctl *controller, skipConflict bool) bool 
 		}
 
 		var out autoSetupOutcome
+		if automatic {
+			if activeNetworkConflict() != "" || !ctl.stopForRetry(guard, time.Now()) {
+				ctl.mu.Lock()
+				if ctl.eng == guard.eng {
+					ctl.retryArmed = false
+				}
+				ctl.mu.Unlock()
+				k.mu.Lock()
+				k.auto.Running = false
+				k.auto.Gen++
+				k.auto.Stage = "Повтор отменён"
+				k.auto.StageText = "Соединение сохранено."
+				k.mu.Unlock()
+				changes.Add(1)
+				return
+			}
+		}
 		if autoFn != nil {
 			out = autoFn(ctx, cur, wasOn, skipConflict, progress)
 		} else {
-			out = runAutoSetup(ctx, k, cur, wasOn, defaultAutoSetupDeps(k, ctl, skipConflict), progress)
+			deps := defaultAutoSetupDeps(k, ctl, skipConflict)
+			if automatic {
+				// Already checked conflicts and stopped the exact failed session.
+				deps.stopEngine = func() {}
+				deps.conflict = nil
+			}
+			out = runAutoSetup(ctx, k, cur, wasOn, deps, progress)
 		}
 
 		if ctx.Err() != nil {
@@ -290,6 +322,9 @@ func (k *checker) startAutoWithOptions(ctl *controller, skipConflict bool) bool 
 					out.res.ActionHint = err.Error()
 				} else {
 					out.res.AutoStarted = true
+					ctl.mu.Lock()
+					ctl.retryArmed = !automatic && !skipConflict && ctl.st == stateOn
+					ctl.mu.Unlock()
 				}
 			}
 		}
@@ -529,6 +564,7 @@ func runAutoSetup(ctx context.Context, k *checker, cur settings, wasOn bool, dep
 				probeCtx = context.WithValue(probeCtx, searchKey{}, extendedSearch)
 			}
 			eval := deps.evalVPN(probeCtx, work, ifaceInfo.Alias, cand, beacons, directSvc)
+			eval.slowInGame = plan.slowNode(network, cand)
 			if cand.conn.Protocol == "warp" {
 				applyAdaptiveWarp(&work.Warp, eval)
 			}
@@ -537,11 +573,14 @@ func runAutoSetup(ctx context.Context, k *checker, cur settings, wasOn bool, dep
 		searchScore := directGamePct
 		if compareLatency {
 			searchScore = min(searchScore, 89) // require a game probe even for a healthy direct connection
-			cands = cands[:min(3, len(cands))]
+			ctx = context.WithValue(ctx, latencyProbeKey{}, directPingMs)
 			progress("Сравниваю задержку", "Сравниваю прямое подключение и сохранённые маршруты до одного сервера Epic.")
 		}
 		tested = searchAutomatically(ctx, cands, hints, network, searchScore, directSvc, progress, evaluate)
 		for i := range tested {
+			if compareLatency && !beatsDirect(tested[i], directPingMs) {
+				continue
+			}
 			if bestVPN == nil || betterVPNEval(tested[i], *bestVPN) {
 				bestVPN = &tested[i]
 			}
@@ -597,6 +636,12 @@ func runAutoSetup(ctx context.Context, k *checker, cur settings, wasOn bool, dep
 	for _, service := range epicDirect {
 		if service.State != "ok" {
 			res.SummaryLines = append(res.SummaryLines, fmt.Sprintf("Epic · %s: %s", service.Label, epicStateRU(service)))
+		}
+	}
+	for _, testedNode := range tested {
+		if testedNode.slowInGame {
+			res.SummaryLines = append(res.SummaryLines, "При подборе учтён пинг от 90 мс на двух этапах Fortnite в этой сети.")
+			break
 		}
 	}
 	if bestVPN != nil && bestVPN.UDP.Sent > 0 {
@@ -1163,6 +1208,9 @@ func betterVPNEval(a, b vpnEvalResult) bool {
 // Compare percentages, since longer probes send more packets.
 func gameCost(v vpnEvalResult) int {
 	score := v.EffectivePingMs() + int(v.UDP.Jitter.Milliseconds()/2) + 5*v.UDP.LossPct
+	if v.slowInGame {
+		score += 25
+	}
 	if !v.AllServicesOK {
 		score += 8
 	}
@@ -1205,9 +1253,7 @@ func decideAutoSetupPlan(base settings, directPingMs int, prov *checkResult, dir
 	}
 
 	// Case 1: Direct game >= 70% AND all services open cleanly without VPN.
-	keepFast := !directSvc.repairAssets && directGamePct >= 70 && len(directSvc.Blocked) == 0 && base.Connection.tunnelsAllIPv4() && directPingMs >= 90 && vpnBest != nil && vpnBest.RequiredOK &&
-		vpnBest.UDP.primary && vpnBest.UDP.OK && vpnBest.UDP.MedianRTT > 0 && vpnBest.UDP.LossPct <= 1 && vpnBest.UDP.Jitter <= 25*time.Millisecond &&
-		gameCost(*vpnBest)+15 <= directPingMs && vpnBest.AllServicesOK
+	keepFast := !directSvc.repairAssets && directGamePct >= 70 && len(directSvc.Blocked) == 0 && base.Connection.tunnelsAllIPv4() && directPingMs >= 90 && vpnBest != nil && beatsDirect(*vpnBest, directPingMs)
 	if directGamePct >= 70 && len(directSvc.Blocked) == 0 && !keepFast && !directSvc.repairAssets {
 		next.Connection.Enabled = false
 		if next.Connection.Protocol == "" {

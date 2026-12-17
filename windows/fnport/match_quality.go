@@ -137,7 +137,8 @@ func (f *uflow) observeArrival(now time.Time) {
 }
 func (h matchHealth) problem(start, now time.Time) string {
 	q := h.quality
-	if q.hasPing && !q.at.Before(start) && (q.ping >= 250 || q.peak >= 400) {
+	// Allow the next log poll to pick up a return to the lobby.
+	if q.hasPing && now.Sub(q.at) >= 4*time.Second && !q.at.Before(start) && (q.ping >= 250 || q.peak >= 400) {
 		return q.summary()
 	}
 	if !h.repeated.IsZero() && h.repeated.After(start) && now.Sub(h.repeated) < time.Minute {

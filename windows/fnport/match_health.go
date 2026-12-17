@@ -58,6 +58,8 @@ func (c *controller) shortReport() string {
 	}
 	status := "нет подтверждения"
 	switch m.phase {
+	case returnedMatch:
+		status = "матч завершён, вход подтверждён"
 	case confirmedMatch:
 		status = "вход подтверждён"
 	case silentMatch:

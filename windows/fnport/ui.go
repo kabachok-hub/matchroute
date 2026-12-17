@@ -26,6 +26,7 @@ import (
 	"gioui.org/unit"
 	"gioui.org/widget"
 	"gioui.org/widget/material"
+	"golang.org/x/exp/shiny/materialdesign/icons"
 
 	"github.com/YUNGSLXRD/fnport/windows/internal/fakes"
 	"github.com/YUNGSLXRD/fnport/windows/internal/fonts"
@@ -107,6 +108,10 @@ type startupResult struct {
 }
 
 type view struct {
+	supportUI      reportPanel
+	foreground     func() bool
+	retry          retryCountdown
+	firstRun       bool
 	switches       map[*widget.Bool]*switchMotion
 	connections    connectionView
 	ctl            *controller
@@ -144,6 +149,7 @@ type view struct {
 	copyShort           widget.Clickable
 	copyReport          widget.Clickable
 	openIssue           widget.Clickable
+	openAuthor          widget.Clickable
 	reportMsg           string
 	reportDone          chan string
 	scrolls             map[*widget.List]*smoothScroll
@@ -237,6 +243,7 @@ func newView(ctl *controller, ping *pinger, check *checker, open func(string), o
 	th.Face = fonts.UI
 	th.TextSize = unit.Sp(14)
 	v := &view{ctl: ctl, ping: ping, check: check, open: open, onQuit: onQuit, th: th}
+	v.firstRun = needsInitialSetup(ctl)
 	v.profileCheck.fortnite.Value = true
 	v.profileCheck.youtube.Value = true
 	v.profileCheck.discord.Value = true
@@ -481,6 +488,10 @@ func (v *view) frame(gtx C) {
 	}
 	for i := range v.tabs {
 		if v.tabs[i].Clicked(gtx) && v.tab != tab(i) {
+			if !v.retry.at.IsZero() {
+				v.ctl.cancelRetry()
+				v.retry = retryCountdown{}
+			}
 			v.tab, v.tabSince = tab(i), gtx.Now
 			if v.tab == tabSettings {
 				v.draftFor = 0
@@ -488,7 +499,20 @@ func (v *view) frame(gtx C) {
 		}
 	}
 	if v.power.Clicked(gtx) && !v.autoBusy() {
-		go v.ctl.toggle()
+		v.retry = retryCountdown{}
+		v.ctl.cancelRetry()
+		if st, _ := v.ctl.state(); st == stateOff && v.firstRun && needsInitialSetup(v.ctl) {
+			if running, _, _, _ := v.check.state(); !running && !v.profileCheck.busy() && v.checkDone == nil {
+				v.tab = tabMain
+				v.check.startAuto(v.ctl)
+			}
+		} else {
+			v.firstRun = false
+			go v.ctl.toggle()
+		}
+	}
+	if v.openAuthor.Clicked(gtx) && v.open != nil {
+		v.open(authorURL)
 	}
 	if v.openLog.Clicked(gtx) {
 		logs.Lock()
@@ -616,6 +640,31 @@ func (v *view) windowBar(gtx C) D {
 	)
 }
 
+const authorURL = "https://github.com/kabachok-hub"
+
+var authorLinkIcon, _ = widget.NewIcon(icons.ActionOpenInNew)
+
+func (v *view) authorLink(gtx C) D {
+	return v.openAuthor.Layout(gtx, func(gtx C) D {
+		fg := colMuted
+		if v.openAuthor.Hovered() {
+			fg = colGreen
+		}
+		return layout.Inset{Left: 8, Top: 6, Bottom: 10}.Layout(gtx, func(gtx C) D {
+			return layout.Flex{Alignment: layout.Middle}.Layout(gtx,
+				layout.Rigid(func(gtx C) D {
+					gtx.Constraints = layout.Exact(image.Pt(gtx.Dp(17), gtx.Dp(17)))
+					return authorLinkIcon.Layout(gtx, fg)
+				}), hspace(8),
+				layout.Flexed(1, func(gtx C) D {
+					return layout.Flex{Axis: layout.Vertical}.Layout(gtx,
+						layout.Rigid(bold(v.label(13, fg, "GitHub автора")).Layout),
+						layout.Rigid(v.label(12, fg, "@kabachok-hub").Layout))
+				}))
+		})
+	})
+}
+
 func (v *view) sidebar(gtx C) D {
 	w := gtx.Dp(194)
 	gtx.Constraints.Min.X = w
@@ -637,6 +686,7 @@ func (v *view) sidebar(gtx C) D {
 				return layout.Flex{Axis: layout.Vertical}.Layout(gtx,
 					layout.Rigid(v.navigation),
 					layout.Flexed(1, func(gtx C) D { return D{Size: gtx.Constraints.Min} }),
+					layout.Rigid(v.authorLink),
 					layout.Rigid(func(gtx C) D {
 						up := updateInfo.Load()
 						if up == nil {
@@ -719,7 +769,7 @@ func (v *view) stateLook() (color.NRGBA, string) {
 		return colYellow, "Выключается…"
 	case stateOn:
 		if v.ctl.warn() {
-			return colYellow, "Работает, были заморозки"
+			return colYellow, "Были перебои связи"
 		}
 		return colGreen, "Работает"
 	}
@@ -735,6 +785,8 @@ func (v *view) title(s string) layout.FlexChild {
 // ---- main page: the switch, the beacons, the counters
 
 func (v *view) mainTab(gtx C) D {
+	snap, _ := v.check.autoState()
+	v.supportUI.update(gtx, v, snap.Result)
 	v.syncAutoSetup(gtx)
 	st, errText := v.ctl.state()
 	c, s := v.stateLook()
@@ -752,7 +804,7 @@ func (v *view) mainTab(gtx C) D {
 	case stateStopping:
 		sub = "Восстанавливается обычная маршрутизация."
 	case stateOn:
-		sub = "Обработка игрового трафика включена. " + v.ctl.fakeLabel() + "."
+		sub = "MatchRoute включён. Оставьте приложение открытым или сверните его в трей."
 		if allIPv4 {
 			if conn.BypassGames {
 				sub = "Публичные IPv4-соединения идут через ВПН, выбранные игры — напрямую."
@@ -762,8 +814,15 @@ func (v *view) mainTab(gtx C) D {
 		}
 	}
 	if st == stateOff {
-		sub = "Первый запуск? Нажмите «Настроить и включить». Круглая кнопка запускает сохранённые настройки."
+		sub = "Нажмите круглую кнопку, чтобы включить сохранённые настройки."
+		if v.firstRun {
+			sub = "MatchRoute проверит сеть и подберёт подключение автоматически."
+			if _, wait := v.check.autoState(); wait > 0 {
+				sub = "Повторная проверка станет доступна после паузы."
+			}
+		}
 		if v.autoBusy() {
+			c, s = colYellow, "Подбираю подключение"
 			sub = "Идёт настройка. Подключение включится автоматически."
 		}
 	}
@@ -786,7 +845,8 @@ func (v *view) mainColumn(gtx C, st state, titleC color.NRGBA, heading, s, sub s
 			return v.card(gtx, func(gtx C) D {
 				return layout.Flex{Alignment: layout.Middle}.Layout(gtx,
 					layout.Rigid(func(gtx C) D {
-						if v.autoBusy() {
+						_, wait := v.check.autoState()
+						if v.autoBusy() || (v.firstRun && st == stateOff && wait > 0) {
 							gtx = gtx.Disabled()
 							st = stateStarting
 						}
@@ -1500,12 +1560,14 @@ func (v *view) settingsTab(gtx C) D {
 		v.check.start(v.ctl.settings())
 		v.reportMsg, v.checkMsg = "", ""
 	}
+	v.supportUI.update(gtx, v, autoSnap.Result)
 	if v.copyShort.Clicked(gtx) && v.reportDone == nil {
 		gtx.Execute(clipboard.WriteCmd{Type: "application/text", Data: io.NopCloser(strings.NewReader(v.ctl.shortReport()))})
 		v.reportMsg = "Короткий отчёт скопирован. Вставьте его в чат."
 	}
 	if v.copyReport.Clicked(gtx) && v.reportDone == nil {
 		now, report := time.Now(), v.ctl.report(res)+"\n"+v.ctl.shortReport()+"\n"
+		report += formatEvents(v.ctl.supportEvents(now))
 		if event := v.ctl.matchState(); event.phase != waitingMatch {
 			report += event.description() + "\n"
 		}
@@ -1541,6 +1603,13 @@ func (v *view) settingsTab(gtx C) D {
 	showManual := v.manualChecksOpen || running || v.checkDone != nil || v.profileCheck.busy() ||
 		(res != nil && autoSnap.Result == nil && !autoSnap.Running)
 	sections := []layout.Widget{
+		func(gtx C) D {
+			return v.card(gtx, func(gtx C) D {
+				kids := v.sectionTitle("Помощь", "Если возникла проблема, проверьте данные и отправьте их автору. В чат достаточно прислать номер отчёта.")
+				kids = append(kids, layout.Rigid(func(gtx C) D { return v.supportUI.layout(gtx, v) }))
+				return layout.Flex{Axis: layout.Vertical}.Layout(gtx, kids...)
+			})
+		},
 		func(gtx C) D { return v.autoSetupCard(gtx, false, showManual) },
 	}
 	if showManual {
@@ -1750,6 +1819,9 @@ func (v *view) syncAutoSetup(gtx C) {
 	running, _, _, _ := v.check.state()
 	busy := snap.Running || running || v.checkDone != nil || v.profileCheck.busy() || v.autoActionDone != nil || v.conflictCleanupDone != nil
 
+	if snap.Result != nil && snap.Result.Success {
+		v.firstRun = false
+	}
 	if v.autoDetails.Clicked(gtx) {
 		v.showAutoDetails = !v.showAutoDetails
 	}
@@ -1760,7 +1832,22 @@ func (v *view) syncAutoSetup(gtx C) {
 		v.showAutoDetails = false
 		v.foreignTunnel = activeNetworkConflict()
 		v.reportMsg, v.checkMsg, v.autoActionMsg, v.autoActionErr = "", "", "", false
+		v.retry = retryCountdown{}
 		v.check.startAutoWithOptions(v.ctl, v.skipConflict)
+		return
+	}
+	if v.tab == tabMain && v.supportUI.snapshot == nil && !busy && v.foreground != nil && v.foreground() && v.mainList.Position.First == 0 && !v.skipConflict && v.foreignTunnel == "" {
+		guard := v.ctl.retryCandidate(gtx.Now)
+		if left := v.retry.tick(gtx.Now, guard.failed, guard.eng != nil); left >= 0 {
+			if left == 0 {
+				v.retry = retryCountdown{}
+				v.check.startGuided(v.ctl, false, guard)
+				return
+			}
+			gtx.Execute(op.InvalidateCmd{At: gtx.Now.Add(time.Second)})
+		}
+	} else {
+		v.retry = retryCountdown{}
 	}
 	if v.restoreProxy.Clicked(gtx) && !busy && v.proxyChanged {
 		if err := setSystemProxyEnabled(true); err != nil {
@@ -1877,6 +1964,9 @@ func (v *view) autoSetupCard(gtx C, compact, manualExpanded bool) D {
 		wait = 0
 		hint = strings.TrimSpace(hint + " Проверка прервёт соединение.")
 	}
+	if v.firstRun && st == stateOff {
+		hint = "Сначала проверим прямое подключение. Если потребуется, подберём ВПН."
+	}
 	if snap.Running {
 		hint = "Проверка идёт автоматически. На сложной сети она может занять около 12 минут."
 	}
@@ -1898,7 +1988,7 @@ func (v *view) autoSetupCard(gtx C, compact, manualExpanded bool) D {
 			mainBtnLabel = "Настроить заново"
 		}
 
-		if match.phase == confirmedMatch && !snap.Running && !busy {
+		if match.entered() && !snap.Running && !busy {
 			mainBtnLabel = "Проверить другой маршрут"
 			mainPrimary = match.detail != ""
 		}
@@ -2124,6 +2214,7 @@ func (v *view) autoSetupCard(gtx C, compact, manualExpanded bool) D {
 			kids = append(kids, vspace(10), layout.Rigid(func(gtx C) D {
 				return v.smallButton(gtx, &v.copyShort, "Скопировать короткий отчёт для чата", v.reportDone == nil)
 			}))
+
 			manualLabel := "Ручная проверка и диагностика ▾"
 			if v.manualChecksOpen {
 				manualLabel = "Скрыть ручную проверку ▴"
@@ -2137,11 +2228,11 @@ func (v *view) autoSetupCard(gtx C, compact, manualExpanded bool) D {
 					if !manualExpanded {
 						row = append(row,
 							layout.Rigid(func(gtx C) D {
-								return v.smallButton(gtx, &v.copyReport, "Скопировать отчёт", v.reportDone == nil)
+								return v.smallButton(gtx, &v.copyReport, "Подробный отчёт", v.reportDone == nil)
 							}),
 							hspace(8),
 							layout.Rigid(func(gtx C) D {
-								return v.smallButton(gtx, &v.openIssue, "Открыть issue", true)
+								return v.smallButton(gtx, &v.openIssue, "GitHub · публично", true)
 							}),
 							hspace(8),
 						)
@@ -2372,7 +2463,7 @@ func (v *view) checkCard(gtx C, running bool, lines []string, res *checkResult, 
 					return v.button(gtx, &v.copyReport, "Скопировать отчёт", false, v.reportDone == nil)
 				}),
 				hspace(10),
-				layout.Rigid(func(gtx C) D { return v.button(gtx, &v.openIssue, "Открыть issue на GitHub", false, true) }),
+				layout.Rigid(func(gtx C) D { return v.button(gtx, &v.openIssue, "GitHub · публично", false, true) }),
 				hspace(12),
 				layout.Flexed(1, v.label(13, colGreen, v.reportMsg).Layout))
 		}), vspace(6), layout.Rigid(v.label(12, colMuted, "Копируйте сразу после ошибки. Запускать проверку не нужно. MatchRoute проверит до двух попыток за полчаса в FortniteGame.log и покажет доступные сведения о маршрутах и портах. IP скрыты. Укажите режим и код острова.").Layout))
