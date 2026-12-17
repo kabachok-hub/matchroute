@@ -719,14 +719,23 @@ func startWarpWithPlan(ws warpSettings, connect func(warpSettings) (*warpTunnel,
 		if ep := w.where(); ep != "" {
 			mtuWS.Endpoint = ep
 		}
-		if w2, err2 := connect(mtuWS); err2 == nil && w2 != nil {
-			if !w2.unstable() || w2.qualityScore() < w.qualityScore() {
-				logf("WARP: MTU 1200 стабильнее — переключаюсь на %s", w2.where())
-				rememberAdaptiveMode(mtuWS)
-				w.close()
-				return w2, nil
+		for _, size := range []int{1200, 1240} {
+			if size == 1240 && (ws.MTU != 0 || ws.ctx == nil || modeFor(ws.ctx) == quickSearch) {
+				break
 			}
-			w2.close()
+			if ws.ctx != nil && ws.ctx.Err() != nil {
+				break
+			}
+			mtuWS.MTU = size
+			if w2, err2 := connect(mtuWS); err2 == nil && w2 != nil {
+				if !w2.unstable() || w2.qualityScore() < w.qualityScore() {
+					logf("WARP: MTU %d стабильнее — переключаюсь на %s", size, w2.where())
+					rememberAdaptiveMode(mtuWS)
+					w.close()
+					return w2, nil
+				}
+				w2.close()
+			}
 		}
 		return w, nil
 	}

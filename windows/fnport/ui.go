@@ -156,67 +156,74 @@ type view struct {
 	openUpdate widget.Clickable
 
 	// settings: a draft edited here, applied with "Save"
-	page                 widget.List
-	draftFor             uint64 // changes counter when the draft was taken; 0 = take it again
-	adapter              widget.Enum
-	fake                 widget.Enum
-	ttl                  int
-	ttlMinus             widget.Clickable
-	ttlPlus              widget.Clickable
-	routes               widget.Editor
-	ports                widget.Editor
-	batch                widget.Editor
-	rounds               widget.Editor
-	budget               widget.Editor
-	passthru             widget.Bool
-	warpPage             widget.List
-	warpSpeed            widget.Clickable
-	warpReg              widget.Clickable
-	save                 widget.Clickable
-	reset                widget.Clickable
-	openFakes            widget.Clickable
-	licenses             widget.Clickable
-	runCheck             widget.Clickable
-	applyCheck           widget.Clickable
-	checkDone            chan error // completion delivered back to the UI thread
-	checkMsg             string
-	checkErr             bool
-	profileCheck         profileCheckView
-	autoSetupBtn         widget.Clickable
-	autoPowerBtn         widget.Clickable
-	autoSwitchVPNBtn     widget.Clickable
-	autoSwitchDirectBtn  widget.Clickable
-	autoOpenConnBtn      widget.Clickable
-	autoCloseConflictBtn widget.Clickable
-	autoSkipConflictBtn  widget.Clickable
-	autoToggleManual     widget.Clickable
-	manualChecksOpen     bool
-	skipConflict         bool
-	closeConflictFn      func() conflictCleanupReport
-	conflictCleanupDone  chan conflictCleanupResult
-	autoActionDone       chan error
-	autoActionMsg        string
-	autoActionErr        bool
-	lastAutoGen          uint64
-	foreignTunnel        string
-	foreignInitDone      chan string
-	presetExport         widget.Clickable
-	presetImport         widget.Clickable
-	presetDone           chan presetActionResult
-	presetMsg            string
-	presetErr            bool
-	adapters             []wnet.IfaceInfo
-	autoAdapter          string // resolved when the settings draft is loaded, not while drawing
-	fakeFiles            []fakes.File
-	saveMsg              string
-	saveErr              bool
-	startupRead          func() (bool, error)
-	startupWrite         func(bool) error
-	startupHint          string
-	startupButton        widget.Clickable
-	startupPending       chan startupResult
-	startupLoaded        bool
-	startupState         startupResult
+	page                              widget.List
+	draftFor                          uint64 // changes counter when the draft was taken; 0 = take it again
+	adapter                           widget.Enum
+	fake                              widget.Enum
+	ttl                               int
+	ttlMinus                          widget.Clickable
+	ttlPlus                           widget.Clickable
+	routes                            widget.Editor
+	ports                             widget.Editor
+	batch                             widget.Editor
+	rounds                            widget.Editor
+	budget                            widget.Editor
+	passthru                          widget.Bool
+	warpPage                          widget.List
+	warpSpeed                         widget.Clickable
+	warpReg                           widget.Clickable
+	save                              widget.Clickable
+	reset                             widget.Clickable
+	openFakes                         widget.Clickable
+	licenses                          widget.Clickable
+	runCheck                          widget.Clickable
+	applyCheck                        widget.Clickable
+	checkDone                         chan error // completion delivered back to the UI thread
+	checkMsg                          string
+	checkErr                          bool
+	profileCheck                      profileCheckView
+	autoSetupBtn                      widget.Clickable
+	autoPowerBtn                      widget.Clickable
+	routeSave, routeLoad, routeDelete [3]widget.Clickable
+	routeUndo, routeAlternate         widget.Clickable
+	searchChoice                      [3]widget.Clickable
+	routePending                      int
+	autoSwitchVPNBtn                  widget.Clickable
+	autoSwitchDirectBtn               widget.Clickable
+	autoOpenConnBtn                   widget.Clickable
+	cleanupServices, cleanupForce     widget.Bool
+	restoreProxy                      widget.Clickable
+	proxyChanged                      bool
+	autoCloseConflictBtn              widget.Clickable
+	autoSkipConflictBtn               widget.Clickable
+	autoToggleManual                  widget.Clickable
+	manualChecksOpen                  bool
+	skipConflict                      bool
+	closeConflictFn                   func() conflictCleanupReport
+	conflictCleanupDone               chan conflictCleanupResult
+	autoActionDone                    chan error
+	autoActionMsg                     string
+	autoActionErr                     bool
+	lastAutoGen                       uint64
+	foreignTunnel                     string
+	foreignInitDone                   chan string
+	presetExport                      widget.Clickable
+	presetImport                      widget.Clickable
+	presetDone                        chan presetActionResult
+	presetMsg                         string
+	presetErr                         bool
+	adapters                          []wnet.IfaceInfo
+	autoAdapter                       string // resolved when the settings draft is loaded, not while drawing
+	fakeFiles                         []fakes.File
+	saveMsg                           string
+	saveErr                           bool
+	startupRead                       func() (bool, error)
+	startupWrite                      func(bool) error
+	startupHint                       string
+	startupButton                     widget.Clickable
+	startupPending                    chan startupResult
+	startupLoaded                     bool
+	startupState                      startupResult
 }
 
 func newView(ctl *controller, ping *pinger, check *checker, open func(string), onQuit func()) *view {
@@ -1476,6 +1483,12 @@ func (v *view) settingsTab(gtx C) D {
 	}
 	if v.copyReport.Clicked(gtx) && v.reportDone == nil {
 		now, report := time.Now(), v.ctl.report(res)
+		if r := autoSnap.Result; r != nil {
+			report += fmt.Sprintf("\nАвтонастройка · режим %s · оценка %d%% · проверено узлов %d · прошли %d · UDP %d/%d · только DNS %t · потери %d%% · скачки %d мс\n", r.ChosenMode, r.ReadyPct, r.TestedNodes, r.GameNodes, r.GameGot, r.GameSent, r.DNSOnly, r.VPNLossPct, r.VPNJitterMs)
+		}
+		if line, _ := v.ctl.liveGameStatus(now); line != "" {
+			report += line + "\n"
+		}
 		snapshot := v.ctl.fortniteSnapshot()
 		done := make(chan string, 1)
 		v.reportDone, v.reportMsg = done, "Готовлю отчёт…"
@@ -1657,6 +1670,7 @@ func (v *view) syncAutoSetup(gtx C) {
 		case res := <-v.conflictCleanupDone:
 			v.conflictCleanupDone = nil
 			v.foreignTunnel = res.report.Remaining
+			v.proxyChanged = v.proxyChanged || res.report.ProxyChanged
 			v.draftFor = 0
 			if res.report.Remaining == "" {
 				v.skipConflict = false
@@ -1710,20 +1724,48 @@ func (v *view) syncAutoSetup(gtx C) {
 	running, _, _, _ := v.check.state()
 	busy := snap.Running || running || v.checkDone != nil || v.profileCheck.busy() || v.autoActionDone != nil || v.conflictCleanupDone != nil
 
+	for i := range v.searchChoice {
+		if v.searchChoice[i].Clicked(gtx) && !busy {
+			v.check.mu.Lock()
+			v.check.mode = searchMode(i)
+			v.check.mu.Unlock()
+		}
+	}
+	if v.routeActions(gtx, snap.Result, busy) {
+		return
+	}
 	if v.autoSetupBtn.Clicked(gtx) && !busy && wait <= 0 {
 		v.foreignTunnel = activeNetworkConflict()
 		v.reportMsg, v.checkMsg, v.autoActionMsg, v.autoActionErr = "", "", "", false
 		v.check.startAutoWithOptions(v.ctl, v.skipConflict)
+	}
+	if v.restoreProxy.Clicked(gtx) && !busy && v.proxyChanged {
+		if err := setSystemProxyEnabled(true); err != nil {
+			v.autoActionErr = true
+			v.autoActionMsg = err.Error()
+		} else {
+			v.proxyChanged = false
+			v.autoActionErr = false
+			v.autoActionMsg = "Прокси Windows снова включён."
+			v.foreignTunnel = activeNetworkConflict()
+		}
+		return
 	}
 	if v.autoCloseConflictBtn.Clicked(gtx) && !busy {
 		autoStart := snap.Result != nil && snap.Result.Conflict != ""
 		done := make(chan conflictCleanupResult, 1)
 		v.conflictCleanupDone = done
 		v.autoActionErr = false
-		v.autoActionMsg = "Закрываю сторонний ВПН / обход…"
+		v.autoActionMsg = "Устраняю выбранный конфликт…"
 		fn := v.closeConflictFn
 		if fn == nil {
-			fn = closeDetectedConflicts
+			target := v.foreignTunnel
+			if autoStart {
+				target = snap.Result.Conflict
+			}
+			options := cleanupOptions{target: target, services: v.cleanupServices.Value, force: v.cleanupForce.Value}
+			v.cleanupServices.Value, v.cleanupForce.Value = false, false
+			fn = func() conflictCleanupReport { return cleanConflict(options) }
 		}
 		go func() {
 			done <- conflictCleanupResult{autoStart: autoStart, report: fn()}
@@ -1810,6 +1852,21 @@ func (v *view) autoSetupCard(gtx C, compact, manualExpanded bool) D {
 	return v.card(gtx, func(gtx C) D {
 		kids := v.sectionTitle(title, hint)
 
+		v.check.mu.Lock()
+		mode := v.check.mode
+		v.check.mu.Unlock()
+		kids = append(kids, layout.Rigid(func(gtx C) D {
+			var buttons []layout.FlexChild
+			for i := range v.searchChoice {
+				if i > 0 {
+					buttons = append(buttons, hspace(5))
+				}
+				buttons = append(buttons, layout.Flexed(1, func(gtx C) D {
+					return v.compactButton(gtx, &v.searchChoice[i], searchMode(i).plan().name, mode == searchMode(i), !busy)
+				}))
+			}
+			return layout.Flex{Alignment: layout.Middle}.Layout(gtx, buttons...)
+		}), vspace(5), layout.Rigid(v.label(12, colMuted, fmt.Sprintf("До %d узлов · %d × 30 пакетов на маяк · до %d мин", mode.plan().nodes, mode.plan().rounds, int(mode.plan().budget.Minutes()))).Layout), vspace(8))
 		mainBtnLabel := "Подобрать настройку"
 		mainPrimary := !snap.Running && snap.Result == nil
 		mainEnabled := !busy && wait <= 0
@@ -1825,6 +1882,32 @@ func (v *view) autoSetupCard(gtx C, compact, manualExpanded bool) D {
 
 		res := snap.Result
 		showConflictCTA := !snap.Running && res != nil && res.Conflict != ""
+		if v.proxyChanged {
+			kids = append(kids, vspace(6), layout.Rigid(func(gtx C) D {
+				return v.smallButton(gtx, &v.restoreProxy, "Снова включить системный прокси", !busy)
+			}))
+		}
+		conflict := v.foreignTunnel
+		if showConflictCTA {
+			conflict = res.Conflict
+		}
+		if (showConflictCTA || (conflict != "" && !v.skipConflict)) && !snap.Running && !strings.Contains(conflict, "прокси") {
+			group := "обхода DPI"
+			if strings.HasPrefix(conflict, "ВПН") {
+				group = "сторонних ВПН"
+			}
+			warning := "Для фонового обхода DPI выберите остановку служб или завершение процессов. Можно закрыть его вручную."
+			if group == "сторонних ВПН" {
+				warning = "Окна сторонних ВПН получат запрос закрытия. Дополнительные действия затронут все известные ВПН."
+			}
+			kids = append(kids, vspace(6), layout.Rigid(v.label(12, colYellow, warning).Layout),
+				layout.Rigid(func(gtx C) D {
+					return v.connectionCheck(gtx, &v.cleanupServices, "Остановить известные службы "+group)
+				}),
+				layout.Rigid(func(gtx C) D {
+					return v.connectionCheck(gtx, &v.cleanupForce, "Принудительно завершить процессы "+group)
+				}), vspace(6))
+		}
 		showPowerCTA := !snap.Running && !showConflictCTA && res != nil && res.Success && st == stateOff
 		showConnCTA := !snap.Running && !showConflictCTA && res != nil && res.NeedsCustomVPN && !showPowerCTA
 
@@ -1959,7 +2042,7 @@ func (v *view) autoSetupCard(gtx C, compact, manualExpanded bool) D {
 
 			curConn := v.ctl.settings().Connection
 			if res.VPNUsed && curConn.Enabled && curConn.Protocol != "" && curConn.Protocol != "off" {
-				if !curConn.AllIPv4 && (res.OfferGameVPN || !res.Success || res.DirectGamePct < 100) {
+				if !curConn.AllIPv4 && res.OfferGameVPN {
 					kids = append(kids, vspace(8), layout.Rigid(func(gtx C) D {
 						return v.smallButton(gtx, &v.autoSwitchVPNBtn, "Не пускает в матч? Переключить игру в ВПН", !busy)
 					}))
@@ -1976,6 +2059,23 @@ func (v *view) autoSetupCard(gtx C, compact, manualExpanded bool) D {
 			}
 		}
 
+		if st == stateOn {
+			if line, stalled := v.ctl.liveGameStatus(gtx.Now); line != "" {
+				color := colText
+				if stalled {
+					color = colYellow
+					if res != nil && res.alternate != nil {
+						line += " · доступен проверенный запасной узел. Переключение прервёт соединения."
+					} else {
+						line += " · после матча запустите расширенную проверку"
+					}
+				}
+				kids = append(kids, vspace(8), layout.Rigid(v.label(12, color, line).Layout))
+			}
+		}
+		if !snap.Running {
+			kids = v.routeButtons(kids, res, compact, busy)
+		}
 		if v.autoActionMsg != "" {
 			c := colGreen
 			if v.autoActionErr {

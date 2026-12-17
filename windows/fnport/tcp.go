@@ -146,6 +146,10 @@ func (t *tcpRelay) accept(r *tcp.ForwarderRequest) {
 	}
 
 	throughTunnel := allIPv4 && vpn.IsRoutableIPv4(dst.Addr())
+	if throughTunnel && len(t.connection.settings.DirectProcesses) > 0 {
+		src := netip.AddrPortFrom(netip.AddrFrom4(id.RemoteAddress.As4()), id.RemotePort)
+		throughTunnel = !t.connection.directProcess(6, src, dst)
+	}
 	if throughTunnel && t.connection != nil && t.connection.settings.BypassRU {
 		svc := ""
 		if t.connection.leases != nil {
@@ -160,7 +164,11 @@ func (t *tcpRelay) accept(r *tcp.ForwarderRequest) {
 		}
 	}
 
-	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	var route *connectionRouter
+	if throughTunnel {
+		route = t.connection
+	}
+	ctx, cancel := route.flowContext(t.ctx, 10*time.Second)
 	var out net.Conn
 	var err error
 	if throughTunnel {
@@ -218,7 +226,11 @@ func (t *tcpRelay) acceptAllIPv4BypassRU(r *tcp.ForwarderRequest, dst netip.Addr
 		}
 	}
 
-	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	var route *connectionRouter
+	if throughTunnel {
+		route = t.connection
+	}
+	ctx, cancel := route.flowContext(t.ctx, 10*time.Second)
 	var out net.Conn
 	var err error
 	if throughTunnel {
@@ -306,7 +318,7 @@ func (t *tcpRelay) acceptSplit(r *tcp.ForwarderRequest, dst netip.AddrPort) {
 			isEpicConn = preferIsland || (cs.Epic && (vpn.MatchEpic(name, nil) || (name == "" && (svc == "epic" || t.epicIP(dst.Addr())))))
 
 			if (isDiscord || isExtra || isProc) && !isEpicConn {
-				ctx, cancel := connectionContext(t.ctx)
+				ctx, cancel := t.connection.flowContext(t.ctx, 12*time.Second)
 				out, err := t.connection.dial(ctx, dst, false)
 				cancel()
 				if err != nil {
@@ -372,7 +384,7 @@ func (t *tcpRelay) acceptSplit(r *tcp.ForwarderRequest, dst netip.AddrPort) {
 			}
 		}
 		if viaTunnel && useNonWarpTunnel {
-			ctx, cancel := connectionContext(t.ctx)
+			ctx, cancel := t.connection.flowContext(t.ctx, 12*time.Second)
 			c, err := t.connection.dial(ctx, dst, false)
 			cancel()
 			if err != nil {
@@ -925,6 +937,9 @@ func (t *tcpRelay) close() {
 	if t.connection != nil {
 		if t.connection.cancel != nil {
 			t.connection.cancel()
+		}
+		if t.connection.closeGame != nil {
+			t.connection.closeGame()
 		}
 		if w := t.connection.watch; w != nil {
 			<-w.done

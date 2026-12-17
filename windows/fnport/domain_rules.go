@@ -17,6 +17,7 @@ import (
 // formatting of the JSON restored from disk. Only DNS rules and theme are live.
 func sameRunningConfig(old, next settings) bool {
 	next.Theme = old.Theme
+	next.RouteSlots, next.RouteHints = old.RouteSlots, old.RouteHints
 	next.Connection.RetryWindowsDNS = old.Connection.RetryWindowsDNS
 	a, b := &old.Connection, &next.Connection
 	b.Domains, b.SourceText, b.Subscription = a.Domains, a.SourceText, a.Subscription

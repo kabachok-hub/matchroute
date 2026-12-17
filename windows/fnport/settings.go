@@ -19,6 +19,8 @@ import (
 // updates extracted into a new folder.
 
 type settings struct {
+	RouteSlots  [3]*routeProfile     `json:"route_profiles,omitempty"`
+	RouteHints  []routeHint          `json:"route_hints,omitempty"`
 	Adapter     string               `json:"adapter"`
 	Fake        string               `json:"fake"`
 	FakeTTL     int                  `json:"fake_ttl"`
@@ -114,22 +116,36 @@ func loadSettingsFrom(localFile, backupFile string) settings {
 	s := defaultSettings()
 	b, err := os.ReadFile(localFile)
 	restoredFromBackup := false
-	if err != nil {
-		if !os.IsNotExist(err) || backupFile == "" {
+	decode := func(data []byte) bool {
+		tmp := defaultSettings()
+		if strings.TrimSpace(string(data)) == "null" || json.Unmarshal(data, &tmp) != nil {
+			return false
+		}
+		s = tmp
+		return true
+	}
+	if err != nil || !decode(b) {
+		if err != nil && !os.IsNotExist(err) {
+			logf("Не удалось прочитать профиль. Проверьте права доступа.")
 			return s
 		}
-		b, err = os.ReadFile(backupFile)
-		if err != nil {
+		if err == nil {
+			// Keep the original bytes even when no valid backup exists.
+			name := fmt.Sprintf("%s.corrupt-%d", localFile, time.Now().UnixNano())
+			if os.WriteFile(name, b, 0600) != nil {
+				logf("Не удалось сохранить копию повреждённого профиля")
+				return s
+			}
+			logf("Повреждённый профиль сохранён отдельно")
+		}
+		if backupFile == "" {
+			return s
+		}
+		data, readErr := os.ReadFile(backupFile)
+		if readErr != nil || !decode(data) {
 			return s
 		}
 		restoredFromBackup = true
-	}
-	if err := json.Unmarshal(b, &s); err != nil {
-		if restoredFromBackup {
-			return defaultSettings()
-		}
-		logf("matchroute.json не прочитан (%v), настройки по умолчанию", err)
-		return defaultSettings()
 	}
 	s.Routes = upgradeDefaultGameRoutes(s.Routes)
 	migrateLegacyWarp(&s)
@@ -204,7 +220,9 @@ func (s settings) save() error {
 		return err
 	}
 	if backup := settingsBackupPath(); backup != "" {
-		_ = writeSettingsAtomic(backup, s)
+		if err := writeSettingsAtomic(backup, s); err != nil {
+			logf("Настройки сохранены локально, резервную копию обновить не удалось")
+		}
 	}
 	return nil
 }

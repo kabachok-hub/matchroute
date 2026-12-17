@@ -1,0 +1,207 @@
+package main
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"net"
+	"os"
+	"path/filepath"
+	"strings"
+	"time"
+
+	"github.com/YUNGSLXRD/fnport/windows/internal/qos"
+)
+
+type searchMode int
+
+const (
+	quickSearch searchMode = iota
+	extendedSearch
+	deepSearch
+)
+
+type searchKey struct{}
+type searchPlan struct {
+	name                   string
+	nodes, rounds, beacons int
+	budget                 time.Duration
+}
+
+func (m searchMode) plan() searchPlan {
+	switch m {
+	case extendedSearch:
+		return searchPlan{"Расширенный", 16, 2, 3, 9 * time.Minute}
+	case deepSearch:
+		return searchPlan{"Сложная сеть", 32, 3, 4, 12 * time.Minute}
+	}
+	return searchPlan{"Быстрый", 9, 1, 2, 6 * time.Minute}
+}
+func modeFor(ctx context.Context) searchMode { m, _ := ctx.Value(searchKey{}).(searchMode); return m }
+
+func searchOrder(m searchMode, list []profileCheckCandidate, hints []routeHint, network string) []profileCheckCandidate {
+	ranked := preferRemembered(list, hints, network)
+	if m != quickSearch {
+		seen := map[string]bool{}
+		for _, c := range ranked {
+			seen[routeID(c.conn)] = true
+		}
+		for _, c := range list {
+			id := routeID(c.conn)
+			if seen[id] || looksRussianExitLabel(c.label) {
+				continue
+			}
+			seen[id] = true
+			ranked = append(ranked, c)
+		}
+	}
+	return ranked[:min(len(ranked), m.plan().nodes)]
+}
+
+// All rounds use the same flow. A fresh socket could mask a delayed cutoff.
+func probeSeries(ctx context.Context, c net.Conn, rounds int) tunnelUDPReport {
+	var sum tunnelUDPReport
+	for n := 0; n < rounds; n++ {
+		if n > 0 {
+			select {
+			case <-ctx.Done():
+				sum.OK = false
+				return sum
+			case <-time.After(350 * time.Millisecond):
+			}
+			if c.SetReadDeadline(time.Time{}) != nil {
+				sum.OK = false
+				return sum
+			}
+		}
+		r := probeUDPConn(ctx, c)
+		sum = mergeSeries(sum, r)
+		if !sum.OK {
+			break
+		}
+	}
+	return sum
+}
+func mergeSeries(a, b tunnelUDPReport) tunnelUDPReport {
+	if a.Sent == 0 {
+		return b
+	}
+	if b.Cutoff > 0 {
+		a.Cutoff = a.Sent + b.Cutoff
+	} else if b.Got == 0 {
+		a.Cutoff = a.Sent
+	}
+	a.OK = a.OK && b.OK
+	a.Got += b.Got
+	a.Sent += b.Sent
+	a.LossPct = (a.Sent - a.Got) * 100 / a.Sent
+	a.MedianRTT = max(a.MedianRTT, b.MedianRTT)
+	a.Jitter = max(a.Jitter, b.Jitter)
+	return a
+}
+
+func serviceSummary(r vpnEvalResult) string {
+	state := func(ok bool) string {
+		if ok {
+			return "да"
+		}
+		return "нет"
+	}
+	return fmt.Sprintf("Через узел · Epic %s · YouTube %s · Discord API %s · игровой UDP %d/%d", state(r.RequiredOK), state(r.youtube), state(r.discord), r.UDP.Got, r.UDP.Sent)
+}
+
+type matchRecord struct {
+	Network, Node string
+	When          time.Time
+	Replies       int64
+}
+
+func matchFile() string { return filepath.Join(filepath.Dir(warpStatePath()), "matchroute-games.json") }
+func readMatches(path string) []matchRecord {
+	raw, err := os.ReadFile(path)
+	var records []matchRecord
+	if err != nil || len(raw) > 65536 || json.Unmarshal(raw, &records) != nil {
+		return nil
+	}
+	return records
+}
+func saveMatch(path string, r matchRecord) error {
+	if r.Network == "" || r.Node == "" || r.Replies < qos.PassMin {
+		return nil
+	}
+	all := append([]matchRecord{r}, readMatches(path)...)
+	data, err := json.Marshal(all[:min(24, len(all))])
+	if err != nil {
+		return err
+	}
+	tmp := path + ".tmp"
+	if err = os.WriteFile(tmp, data, 0600); err != nil {
+		return err
+	}
+	return os.Rename(tmp, path)
+}
+func provenHint(records []matchRecord, network string, now time.Time) string {
+	for _, r := range records {
+		if network != "" && r.Network == network && r.Replies >= qos.PassMin && now.Sub(r.When) >= 0 && now.Sub(r.When) < 7*24*time.Hour {
+			return r.Node
+		}
+	}
+	return ""
+}
+
+func gameCandidate(s settings) (connectionSettings, bool) {
+	for _, c := range collectProfileCandidates(context.Background(), s, false, 0, false) {
+		if routeID(c.conn) == s.Connection.GameNode && s.Connection.GameNode != routeID(s.Connection) {
+			return c.conn, true
+		}
+	}
+	return connectionSettings{}, false
+}
+
+// The default connection must still handle Epic login. A separate verified
+// connection handles only UDP flows already classified as game traffic.
+func splitGameRoute(res *autoSetupResult, next *settings, game vpnEvalResult, results []vpnEvalResult) {
+	if game.AllServicesOK || !game.UDP.OK || !game.RequiredOK {
+		return
+	}
+	id := routeID(game.Candidate.conn)
+	if id == "" {
+		return
+	}
+	var best *vpnEvalResult
+	for i := range results {
+		c := &results[i]
+		if !c.RequiredOK || !c.AllServicesOK || routeID(c.Candidate.conn) == id {
+			continue
+		}
+		if best == nil || betterVPNEval(*c, *best) {
+			best = c
+		}
+	}
+	if best == nil {
+		return
+	}
+	proposed := *next
+	main := best.Candidate.conn
+	proposed.Connection.Protocol = main.Protocol
+	proposed.Connection.Config = main.Config
+	proposed.Connection.Final = main.Final
+	proposed.Connection.SourceText = main.SourceText
+	if main.Subscription != nil {
+		proposed.Connection.Subscription = cloneSubscription(main.Subscription)
+	}
+	proposed.Connection.GameNode = id
+	if _, ok := gameCandidate(proposed); !ok {
+		return
+	}
+	*next = proposed
+	res.ChosenMode = "dual"
+	for i, line := range res.SummaryLines {
+		if strings.HasPrefix(line, "Режим: «Всё в ВПН") {
+			res.SummaryLines[i] = "Для остальных приложений включён весь IPv4 с исключениями."
+		}
+	}
+	res.Headline = "Игра и сервисы распределены по двум узлам"
+	res.ActionHint = "Игровой UDP идёт отдельным маршрутом. Для остальных соединений действует режим всего IPv4 с исключениями."
+	res.SummaryLines = append(res.SummaryLines, fmt.Sprintf("Игра: %s · остальные сервисы: %s", game.Candidate.label, best.Candidate.label))
+}

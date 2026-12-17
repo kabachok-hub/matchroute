@@ -24,6 +24,8 @@ import (
 const connectionCoreVersion = "1.14.4"
 
 type connectionSettings struct {
+	GameNode        string                  `json:"game_node,omitempty"`
+	DirectProcesses []string                `json:"direct_processes,omitempty"`
 	Enabled         bool                    `json:"enabled"`
 	Protocol        string                  `json:"protocol"`
 	Config          json.RawMessage         `json:"config,omitempty"`

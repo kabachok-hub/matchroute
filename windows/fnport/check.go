@@ -80,6 +80,7 @@ type checkResult struct {
 }
 
 type checker struct {
+	mode     searchMode
 	beacons  sync.Mutex // exclude the dashboard ping while measuring the same beacons
 	mu       sync.Mutex
 	running  bool

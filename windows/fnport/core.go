@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/YUNGSLXRD/fnport/windows/internal/fakes"
+	"github.com/YUNGSLXRD/fnport/windows/internal/qos"
 	"github.com/YUNGSLXRD/fnport/windows/internal/vpn"
 	"github.com/YUNGSLXRD/fnport/windows/internal/wnet"
 )
@@ -295,12 +296,17 @@ func (c *controller) startLocked() {
 	}
 
 	life, cancelConnection := context.WithCancel(context.Background())
+	var game *connectionRouter
+	var closeGame func()
 	var helper *connectionTransport
 	var native *warpTunnel
 	owned := false
 	defer func() {
 		if !owned {
 			cancelConnection()
+			if closeGame != nil {
+				closeGame()
+			}
 			if helper != nil {
 				helper.close()
 			}
@@ -315,6 +321,20 @@ func (c *controller) startLocked() {
 			fail(err)
 			return
 		}
+	}
+	if set.Connection.tunnelsAllIPv4() && !set.Connection.BypassGames && set.Connection.GameNode != "" {
+		candidate, ok := gameCandidate(set)
+		if !ok {
+			fail(errorf("Игровой узел отсутствует. Обновите подписку или повторите подбор."))
+			return
+		}
+		var reason string
+		game, _, closeGame, reason = openCandidateRouter(life, set, info.Alias, candidate, 5)
+		if reason != "" {
+			fail(errorf("Игровой узел: %s", reason))
+			return
+		}
+		logf("Подключения: отдельный маршрут для игрового UDP готов")
 	}
 	if helper != nil {
 		logf("Подключение %s: ядро готово; сервисы Epic: %t, Discord: %t", vpn.ProtocolLabel(set.Connection.Protocol), set.Connection.Epic, set.Connection.Discord)
@@ -366,6 +386,12 @@ func (c *controller) startLocked() {
 	}
 
 	router := &connectionRouter{settings: set.Connection, tcp: tcp, native: native, cancel: cancelConnection}
+	router.game, router.closeGame = game, closeGame
+	e.sessionNetwork = networkID(info)
+	e.sessionNode = routeID(set.Connection)
+	if game != nil {
+		e.sessionNode = set.Connection.GameNode
+	}
 	router.transport.Store(helper)
 	alwaysEpic := set.Connection.EpicAlways || (set.Connection.Epic && !set.Connection.EpicAlways && networkFreezes())
 	router.always.Store(alwaysEpic)
@@ -510,6 +536,11 @@ func (c *controller) stopLocked() {
 	e.close()
 	tcp.close()
 	close(ticker)
+	if replies := e.matchReplies.Load(); replies >= qos.PassMin && e.sessionNetwork != "" && e.sessionNode != "" {
+		if err := saveMatch(matchFile(), matchRecord{e.sessionNetwork, e.sessionNode, time.Now(), replies}); err != nil {
+			logf("Не удалось обновить историю игровых подключений")
+		}
+	}
 
 	c.mu.Lock()
 	s := e.stat.snapshot()

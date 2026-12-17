@@ -165,24 +165,47 @@ func fetchAndUpdateRemoteDomains(ctx context.Context, rawURL, cachePath string) 
 	if resp.StatusCode != http.StatusOK {
 		return remoteDomainBundle{}, 0, fmt.Errorf("HTTP %d при загрузке базы доменов", resp.StatusCode)
 	}
-	raw, err := io.ReadAll(io.LimitReader(resp.Body, 512<<10))
+	raw, err := io.ReadAll(io.LimitReader(resp.Body, (512<<10)+1))
 	if err != nil {
 		return remoteDomainBundle{}, 0, err
+	}
+	if len(raw) > 512<<10 {
+		return remoteDomainBundle{}, 0, fmt.Errorf("база доменов больше 512 КБ")
 	}
 	bundle, total, err := parseRemoteDomainBundle(raw)
 	if err != nil {
 		return remoteDomainBundle{}, 0, err
 	}
 	if cachePath != "" {
-		if b, err := json.MarshalIndent(bundle, "", "  "); err == nil {
-			_ = os.MkdirAll(filepath.Dir(cachePath), 0o700)
-			tmp := cachePath + ".tmp"
-			if os.WriteFile(tmp, append(b, '\n'), 0o600) == nil {
-				_ = os.Rename(tmp, cachePath)
-			}
+		if err := storeDomainBundle(cachePath, bundle); err != nil {
+			return remoteDomainBundle{}, 0, fmt.Errorf("база доменов не сохранена: %w", err)
 		}
 	}
 	loadRemoteDomainsCached()
 	setRemoteDomainBundle(bundle, total)
 	return bundle, total, nil
+}
+
+func storeDomainBundle(path string, bundle remoteDomainBundle) error {
+	data, err := json.Marshal(bundle)
+	if err != nil {
+		return err
+	}
+	if err = os.MkdirAll(filepath.Dir(path), 0700); err != nil {
+		return err
+	}
+	f, err := os.CreateTemp(filepath.Dir(path), ".domains-*")
+	if err != nil {
+		return err
+	}
+	defer os.Remove(f.Name())
+	_, err = f.Write(data)
+	closeErr := f.Close()
+	if err != nil {
+		return err
+	}
+	if closeErr != nil {
+		return closeErr
+	}
+	return os.Rename(f.Name(), path)
 }

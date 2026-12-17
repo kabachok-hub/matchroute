@@ -1,5 +1,7 @@
 # MatchRoute для Windows
 
+В [версии 0.7.0](docs/matchroute-0.7.0.md) появились три режима автоподбора, повторная проверка игрового UDP, профили маршрутизации и отдельный маршрут для игры. Начните с быстрого режима. Если подключение обрывается уже после запуска, попробуйте расширенный.
+
 <img src="docs/img/matchroute-avatar.png" alt="Аватар MatchRoute" width="144">
 
 MatchRoute помогает обойти заморозки игрового UDP-трафика Fortnite и других игр, а также выборочно или целиком направлять сайты и приложения через **WARP**, **AmneziaWG / WireGuard** или свой ВПН (**VLESS**, **AnyTLS**, **TUIC v5**, **Hysteria 2**, **Shadowsocks**, **Trojan**, **SOCKS5**, подписки `https://`). Для работы используется виртуальный адаптер Wintun без внедрения в процесс игры и без драйвера WinDivert (не конфликтует с Easy Anti-Cheat и другими античитами).
@@ -107,7 +109,7 @@ MatchRoute помогает обойти заморозки игрового UDP
 Для локальной сборки на Windows x64 нужны PowerShell 7, Go 1.25+ и NSIS 3.13:
 
 ```powershell
-pwsh -File windows/build-matchroute.ps1 -Version v0.6.2
+pwsh -File windows/build-matchroute.ps1 -Version v0.7.0
 ```
 
 Скрипт проверяет хеши сторонних архивов, собирает `sing-box` из зафиксированной ревизии, прогоняет модульные тесты (`./fnport`) и создаёт установщик и `SHA256SUMS.txt` в каталоге вывода (`windows/dist` по умолчанию). Теги `matchroute-v*` и ручной запуск **MatchRoute Windows installer** собирают релиз через GitHub Actions.

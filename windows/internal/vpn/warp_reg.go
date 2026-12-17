@@ -138,7 +138,7 @@ func RegisterWARP(
 		return AWGConfig{}, err
 	}
 	ips := append(append([]netip.Addr(nil), WarpAPIAddrs...), extraIPs...)
-	call := func(method, endpointPath, token string, body []byte) ([]byte, error) {
+	call := func(ctx context.Context, method, endpointPath, token string, body []byte) ([]byte, error) {
 		tc, err := connectWARPAPI(ctx, dialTCP, ips)
 		if err != nil {
 			return nil, err
@@ -147,7 +147,10 @@ func RegisterWARP(
 		stop := context.AfterFunc(ctx, func() { _ = tc.Close() })
 		defer stop()
 
-		req, _ := http.NewRequest(method, "https://"+warpAPIHost+"/"+warpAPIVersion+endpointPath, bytes.NewReader(body))
+		req, reqErr := http.NewRequest(method, "https://"+warpAPIHost+"/"+warpAPIVersion+endpointPath, bytes.NewReader(body))
+		if reqErr != nil {
+			return nil, reqErr
+		}
 		req.Header.Set("User-Agent", "1.1.1.1/6.38.9-5641 (Android 16.0.0)")
 		req.Header.Set("CF-Client-Version", "a-6.38.9-5641")
 		req.Header.Set("Content-Type", "application/json; charset=UTF-8")
@@ -185,27 +188,22 @@ func RegisterWARP(
 		"key_type":      "curve25519",
 		"tunnel_type":   "wireguard",
 	})
-	reply, err := call("POST", "/reg", "", body)
+	stages := []registrationStage{
+		{"прямой запрос", func(stage context.Context) ([]byte, error) { return call(stage, "POST", "/reg", "", body) }},
+		{"системная сеть", func(stage context.Context) ([]byte, error) {
+			return postRegURL(stage, "https://"+warpAPIHost+"/"+warpAPIVersion+"/reg", "", "", "", body)
+		}},
+	}
+	if warpRelayURL != "" {
+		stages = append(stages, registrationStage{"резерв", func(stage context.Context) ([]byte, error) {
+			return postRegURL(stage, warpRelayURL, warpRelayHost, warpRelayAddr, warpRelayKey, body)
+		}})
+	}
+	reg, err := resolveRegistration(ctx, stages, func(stage context.Context, id, token string) ([]byte, error) {
+		return call(stage, "GET", "/reg/"+id, token, nil)
+	})
 	if err != nil {
-		// Last resort: if direct WAN interface attempts all failed (e.g. strict ISP DPI),
-		// try the default OS network/proxy stack in case a system VPN or proxy is active.
-		var fbErr error
-		reply, fbErr = fallbackPostReg(ctx, body)
-		if fbErr != nil {
-			return AWGConfig{}, err
-		}
-	}
-	var reg warpRegResponse
-	if err := json.Unmarshal(reply, &reg); err != nil {
-		return AWGConfig{}, fmt.Errorf("непонятный ответ Cloudflare: %w", err)
-	}
-	if reg.Config == nil && reg.ID != "" && !strings.ContainsAny(reg.ID, "/?#\\\r\n") {
-		if b, err := call("GET", "/reg/"+reg.ID, reg.Token, nil); err == nil {
-			_ = json.Unmarshal(b, &reg)
-		}
-	}
-	if reg.Config == nil || len(reg.Config.Peers) == 0 || reg.Config.Interface.Addresses.V4 == "" {
-		return AWGConfig{}, errors.New("Cloudflare не прислал настройки туннеля")
+		return AWGConfig{}, err
 	}
 	cfg := AWGConfig{
 		MTU:        1280,
@@ -223,13 +221,67 @@ func RegisterWARP(
 	return cfg, nil
 }
 
-func fallbackPostReg(parent context.Context, body []byte) ([]byte, error) {
-	if b, err := postRegURL(parent, "https://"+warpAPIHost+"/"+warpAPIVersion+"/reg", "", "", "", body); err == nil {
-		return b, nil
-	} else if warpRelayURL == "" {
-		return nil, err
+type registrationStage struct {
+	label string
+	post  func(context.Context) ([]byte, error)
+}
+
+func resolveRegistration(ctx context.Context, stages []registrationStage, get func(context.Context, string, string) ([]byte, error)) (warpRegResponse, error) {
+	var failures []string
+	for i, stage := range stages {
+		if ctx.Err() != nil {
+			return warpRegResponse{}, ctx.Err()
+		}
+		budget := 18 * time.Second
+		if until, ok := ctx.Deadline(); ok {
+			left := time.Until(until)
+			budget = min(budget, max(left/time.Duration(len(stages)-i), left-time.Duration(len(stages)-i-1)*6*time.Second))
+		}
+		run, cancel := context.WithTimeout(ctx, budget)
+		raw, err := stage.post(run)
+		var reg warpRegResponse
+		reason := ""
+		switch {
+		case err != nil:
+			reason = "нет ответа"
+		case json.Unmarshal(raw, &reg) != nil:
+			reason = "некорректный JSON"
+		default:
+			if !validRegistration(reg) && reg.ID != "" && reg.ID != "." && reg.ID != ".." && !strings.ContainsAny(reg.ID, "/%?#\\\r\n") && run.Err() == nil {
+				detail, e := get(run, reg.ID, reg.Token)
+				var full warpRegResponse
+				if e != nil || json.Unmarshal(detail, &full) != nil {
+					reason = "не получены детали"
+				} else {
+					reg = full
+				}
+			}
+			if reason == "" && !validRegistration(reg) {
+				reason = "неполная конфигурация"
+			}
+		}
+		if run.Err() != nil {
+			reason = "истекло время"
+		}
+		cancel()
+		if ctx.Err() != nil {
+			return warpRegResponse{}, ctx.Err()
+		}
+		if reason == "" {
+			return reg, nil
+		}
+		failures = append(failures, stage.label+": "+reason)
 	}
-	return postRegURL(parent, warpRelayURL, warpRelayHost, warpRelayAddr, warpRelayKey, body)
+	return warpRegResponse{}, fmt.Errorf("WARP: %s", strings.Join(failures, "; "))
+}
+
+func validRegistration(reg warpRegResponse) bool {
+	if reg.Config == nil || len(reg.Config.Peers) == 0 {
+		return false
+	}
+	key, err := B64ToHexKey(reg.Config.Peers[0].PublicKey)
+	ip, e := netip.ParseAddr(reg.Config.Interface.Addresses.V4)
+	return err == nil && !isZeroHex(key) && e == nil && ip.Is4() && ip.IsGlobalUnicast()
 }
 
 func postRegURL(parent context.Context, targetURL, tlsHost, dialAddr, relayKey string, body []byte) ([]byte, error) {
@@ -249,7 +301,7 @@ func postRegURL(parent context.Context, targetURL, tlsHost, dialAddr, relayKey s
 		tr.TLSClientConfig = &tls.Config{ServerName: tlsHost}
 	}
 	defer tr.CloseIdleConnections()
-	cl := &http.Client{Transport: tr, Timeout: 6 * time.Second}
+	cl := &http.Client{Transport: tr, Timeout: 6 * time.Second, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
 	req, err := http.NewRequestWithContext(ctx, "POST", targetURL, bytes.NewReader(body))
 	if err != nil {
 		return nil, err

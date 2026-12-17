@@ -10,8 +10,12 @@ import (
 )
 
 func (e *engine) assignConnection(f *uflow) {
-	ctx, cancel := connectionContext(e.tcp.ctx)
-	c, err := e.connection.dial(ctx, f.key.dst, true)
+	router := e.connection
+	if f.game && router.game != nil {
+		router = router.game
+	}
+	ctx, cancel := router.flowContext(e.tcp.ctx, 12*time.Second)
+	c, err := router.dial(ctx, f.key.dst, true)
 	cancel()
 	if err != nil {
 		f.mu.Lock()
@@ -22,7 +26,7 @@ func (e *engine) assignConnection(f *uflow) {
 		f.pending = nil
 		f.mu.Unlock()
 		if report {
-			e.connection.reportFailure(true, err)
+			router.reportFailure(true, err)
 		}
 		return
 	}
@@ -88,9 +92,13 @@ func (e *engine) backConnection(f *uflow, c net.Conn) {
 			return
 		}
 		f.in.Add(1)
+		if f.match {
+			e.matchReplies.Add(1)
+		}
 		f.totalIn.Add(1)
 		f.mu.Lock()
 		f.last = time.Now()
+		f.lastGameReply = f.last
 		f.mu.Unlock()
 		if e.dev.WritePacket(wnet.BuildUDP4(f.key.dst, client, buf[:n], uint16(e.ipID.Add(1)))) != nil {
 			return

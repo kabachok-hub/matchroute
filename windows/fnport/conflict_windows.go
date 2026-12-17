@@ -98,7 +98,18 @@ var (
 	})
 )
 
-func closeDetectedConflicts() conflictCleanupReport {
+func cleanConflict(opts cleanupOptions) conflictCleanupReport {
+	if current := activeNetworkConflict(); current != opts.target || current == "" {
+		return conflictCleanupReport{Remaining: current}
+	}
+	if strings.Contains(opts.target, "прокси") && !strings.HasPrefix(opts.target, "ВПН") {
+		err := setSystemProxyEnabled(false)
+		r := conflictCleanupReport{Remaining: activeNetworkConflict(), Err: err, ProxyChanged: err == nil}
+		if err == nil {
+			r.Closed = []string{"системный прокси Windows"}
+		}
+		return r
+	}
 	var closed []string
 	seenClosed := map[string]bool{}
 	addClosed := func(label string) {
@@ -109,16 +120,18 @@ func closeDetectedConflicts() conflictCleanupReport {
 	}
 
 	foreignTunnel := activeForeignTunnel()
-	proxyActive := activeSystemProxyConflict() != ""
+	isVPN := strings.HasPrefix(opts.target, "ВПН «")
 
 	bypassStopped := false
-	for _, svcName := range []string{"zapret", "zapret1", "zapret2", "winws", "GoodbyeDPI", "ByeDPI"} {
-		if stopWindowsService(svcName) {
-			bypassStopped = true
-			addClosed("служба " + svcName)
+	if opts.services && !isVPN {
+		for _, svcName := range []string{"zapret", "zapret1", "zapret2", "winws", "GoodbyeDPI", "ByeDPI"} {
+			if stopWindowsService(svcName) {
+				bypassStopped = true
+				addClosed("служба " + svcName)
+			}
 		}
 	}
-	if foreignTunnel != "" {
+	if opts.services && isVPN && foreignTunnel != "" {
 		vpnServices := []string{
 			"CloudflareWARP",
 			"AmneziaVPN-service",
@@ -154,11 +167,11 @@ func closeDetectedConflicts() conflictCleanupReport {
 	snap := listConflictProcesses(selfPID, selfDir)
 	for pid, exe := range snap {
 		base := strings.ToLower(filepath.Base(exe))
-		if label, ok := conflictingBypassProcesses[base]; ok {
+		if label, ok := conflictingBypassProcesses[base]; ok && !isVPN && strings.Contains(opts.target, strings.Split(label, " ")[0]) {
 			daemonTargets[pid] = label
 			continue
 		}
-		if foreignTunnel != "" || proxyActive {
+		if isVPN && foreignTunnel != "" {
 			if info, ok := conflictingVPNProcesses[base]; ok {
 				if info.gui {
 					guiTargets[pid] = info.label
@@ -190,30 +203,24 @@ func closeDetectedConflicts() conflictCleanupReport {
 			time.Sleep(100 * time.Millisecond)
 		}
 		for pid, label := range guiTargets {
-			if !processStillAlive(pid) || terminateProcessByPID(pid) {
+			if !processStillAlive(pid) || (opts.force && terminateProcessByPID(pid)) {
 				addClosed(label)
 			}
 		}
 	}
 
 	for pid, label := range daemonTargets {
-		if terminateProcessByPID(pid) {
+		if opts.force && terminateProcessByPID(pid) {
 			bypassStopped = bypassStopped || conflictingBypassProcesses[strings.ToLower(filepath.Base(snap[pid]))] != ""
 			addClosed(label)
 		}
 	}
 
-	if bypassStopped {
+	if opts.services && bypassStopped {
 		for _, drv := range []string{"WinDivert", "WinDivert14"} {
 			if stopWindowsService(drv) {
 				addClosed("драйвер " + drv)
 			}
-		}
-	}
-
-	if activeSystemProxyConflict() != "" {
-		if err := disableWindowsSystemProxy(); err == nil {
-			addClosed("системный прокси Windows")
 		}
 	}
 
@@ -232,7 +239,7 @@ func closeDetectedConflicts() conflictCleanupReport {
 		}
 	}
 	var retErr error
-	if remaining != "" && !wnet.IsElevated() {
+	if remaining != "" && opts.services && !wnet.IsElevated() {
 		retErr = errors.New("нужны права администратора для остановки службы")
 	}
 	if len(closed) > 0 {
@@ -338,13 +345,17 @@ func terminateProcessByPID(pid uint32) bool {
 	return windows.TerminateProcess(h, 0) == nil
 }
 
-func disableWindowsSystemProxy() error {
+func setSystemProxyEnabled(enabled bool) error {
+	var flag uint32
+	if enabled {
+		flag = 1
+	}
 	k, err := registry.OpenKey(registry.CURRENT_USER, `Software\Microsoft\Windows\CurrentVersion\Internet Settings`, registry.SET_VALUE)
 	if err != nil {
 		return err
 	}
 	defer k.Close()
-	if err := k.SetDWordValue("ProxyEnable", 0); err != nil {
+	if err := k.SetDWordValue("ProxyEnable", flag); err != nil {
 		return err
 	}
 	const (

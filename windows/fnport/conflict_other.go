@@ -2,6 +2,7 @@
 
 package main
 
-func closeDetectedConflicts() conflictCleanupReport {
+func setSystemProxyEnabled(bool) error { return nil }
+func cleanConflict(opts cleanupOptions) conflictCleanupReport {
 	return conflictCleanupReport{Remaining: activeNetworkConflict()}
 }

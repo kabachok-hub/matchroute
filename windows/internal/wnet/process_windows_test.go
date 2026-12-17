@@ -3,6 +3,8 @@
 package wnet
 
 import (
+	"errors"
+	"golang.org/x/sys/windows"
 	"net"
 	"net/netip"
 	"os"
@@ -30,6 +32,9 @@ func TestProcessNativeLoopbackOwnership(t *testing.T) {
 			}
 			defer ln.Close()
 			c, err := net.DialTimeout(network, ln.Addr().String(), time.Second)
+			if network == "tcp6" && errors.Is(err, windows.WSAEACCES) {
+				t.Skipf("Windows denied IPv6 loopback before ownership lookup: %v", err)
+			}
 			if err != nil {
 				t.Fatal(err)
 			}

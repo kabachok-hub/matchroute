@@ -167,13 +167,14 @@ type connectionView struct {
 	presetStrictBtn   widget.Clickable
 	presetServicesBtn widget.Clickable
 
-	config         widget.Editor
-	awgSavedText   string
-	vpnSavedText   string
-	domains        widget.Editor
-	processes      widget.Editor
-	traceProcesses widget.Editor
-	final          widget.Editor
+	config          widget.Editor
+	awgSavedText    string
+	vpnSavedText    string
+	domains         widget.Editor
+	processes       widget.Editor
+	directProcesses widget.Editor
+	traceProcesses  widget.Editor
+	final           widget.Editor
 
 	picker            connectionProcessPicker
 	tracePicker       connectionProcessPicker
@@ -365,6 +366,7 @@ func (cv *connectionView) load(s settings) {
 	cv.warpConf.SingleLine = false
 	cv.domains.SingleLine = false
 	cv.domains.SetText(strings.Join(s.Connection.Domains, "\n"))
+	cv.directProcesses.SetText(strings.Join(s.Connection.DirectProcesses, "\n"))
 	cv.processes.SetText(strings.Join(s.Connection.Processes, "\n"))
 	cv.final.SingleLine = true
 	cv.final.SetText(s.Connection.Final)
@@ -532,6 +534,7 @@ func (cv *connectionView) draft() (connectionSettings, networkTraceSettings, err
 		Domains:         domains,
 		RetryWindowsDNS: cv.retryWindowsDNS.Value,
 		Processes:       connectionProcessLines(cv.processes.Text()),
+		DirectProcesses: connectionProcessLines(cv.directProcesses.Text()),
 		Final:           final,
 		Subscription:    subscription,
 	}
@@ -1562,6 +1565,11 @@ func (v *view) connectionsBody(gtx C) D {
 				layout.Rigid(func(gtx C) D {
 					return v.connectionProcessEditor(gtx, &cv.processes, &cv.picker)
 				}),
+				vspace(8),
+				layout.Rigid(v.label(13, colText, "Напрямую при режиме «Весь IPv4»").Layout),
+				layout.Rigid(v.label(12, colMuted, "Имена .exe по одному в строке. TCP и UDP этих приложений пойдут вне ВПН, если Windows определит процесс. DNS остаётся общим.").Layout),
+				vspace(4),
+				layout.Rigid(func(gtx C) D { return v.field(gtx, &cv.directProcesses, "Например, browser.exe", 2) }),
 				vspace(8),
 				layout.Rigid(v.windowsDNSRetryRow),
 				vspace(10),

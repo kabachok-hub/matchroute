@@ -1,6 +1,6 @@
 [CmdletBinding()]
 param(
-    [string]$Version = 'v0.1.3',
+    [string]$Version = 'v0.7.0',
     [string]$Go = 'go',
     [string]$MakeNSIS = 'makensis',
     [string]$OutputDirectory = 'dist'
@@ -21,7 +21,7 @@ $env:GOARCH = 'amd64'
 function Invoke-Go {
     & $Go @args
     if ($LASTEXITCODE -ne 0) {
-        throw "Go command failed: $($args -join ' ')"
+        throw "Go command failed: $($args[0]), exit $LASTEXITCODE"
     }
 }
 

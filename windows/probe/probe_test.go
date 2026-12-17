@@ -161,6 +161,7 @@ func testFake(t *testing.T) []byte {
 	return fs[0].data
 }
 
+// On loopback, send and receive can share a Windows clock tick. Check sample counts independently.
 func TestProbeFreezeAndFake(t *testing.T) {
 	startTSPU(t)
 	host := netip.MustParseAddr("127.0.0.1")
@@ -175,7 +176,7 @@ func TestProbeFreezeAndFake(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if count(res, "pass") != 2 || res[0].rtt <= 0 {
+	if count(res, "pass") != 2 || len(res[0].rtts) == 0 || res[0].rtt < 0 {
 		t.Fatalf("with fake: %s", fmtResults(res))
 	}
 	if !strings.Contains(fmtResults(res), "30/30 проходит") {
@@ -251,7 +252,7 @@ loop:
 	}
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	if len(f.rtts) != pkts || len(f.fwd) != pkts || len(f.back) != pkts || stats(f.rtts).min <= 0 {
+	if len(f.rtts) != pkts || len(f.fwd) != pkts || len(f.back) != pkts || stats(f.rtts).min < 0 {
 		t.Fatalf("timing: %d rtts, %d fwd, %d back", len(f.rtts), len(f.fwd), len(f.back))
 	}
 }

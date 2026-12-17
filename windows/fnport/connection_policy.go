@@ -146,11 +146,19 @@ func (s connectionSettings) selectsProcess(name string) bool {
 	return !s.AllIPv4 && gameMatchesProcess(s.Games, name)
 }
 
+func (r *connectionRouter) directProcess(proto uint8, src, dst netip.AddrPort) bool {
+	return r != nil && r.settings.tunnelsAllIPv4() && len(r.settings.DirectProcesses) > 0 &&
+		selectedProcess(r.owner(proto, src, dst).Name, r.settings.DirectProcesses)
+}
+
 func (r *connectionRouter) dropsQUIC(src, dst netip.AddrPort, game bool) bool {
 	if r == nil || !r.settings.Enabled || !r.settings.BlockQUIC || dst.Port() != 443 || game {
 		return false
 	}
 	if r.settings.tunnelsAllIPv4() {
+		if r.directProcess(17, src, dst) {
+			return false
+		}
 		if r.settings.BypassRU && r.leases != nil && r.leases.ServiceOf(dst.Addr()) == "direct_ru" {
 			return false
 		}
@@ -192,6 +200,8 @@ func (s connectionSettings) selects(owner wnet.ProcessOwner, domain string) bool
 }
 
 type connectionRouter struct {
+	game        *connectionRouter
+	closeGame   func()
 	failuresMu  sync.Mutex
 	failures    [2]connectionFailureWindow
 	cancel      context.CancelFunc
@@ -239,7 +249,9 @@ func (r *connectionRouter) dial(ctx context.Context, dst netip.AddrPort, udp boo
 		if udp {
 			c, err = w.net.DialUDP(dst)
 		} else {
-			c, err = w.net.DialTCP(ctx, dst)
+			dialCtx, stop := context.WithTimeout(ctx, 12*time.Second)
+			defer stop()
+			c, err = w.net.DialTCP(dialCtx, dst)
 		}
 		if err != nil {
 			r.fails.Add(1)
@@ -375,7 +387,7 @@ func (r *connectionRouter) selectedUDP(src, dst netip.AddrPort, game bool) bool 
 	}
 	matchPort := (dst.Port() >= 9000 && dst.Port() <= 9999) || (dst.Port() >= 15000 && dst.Port() <= 15999)
 	if r.settings.tunnelsAllIPv4() {
-		if !vpn.IsRoutableIPv4(dst.Addr()) {
+		if !vpn.IsRoutableIPv4(dst.Addr()) || r.directProcess(17, src, dst) {
 			return false
 		}
 		if r.settings.BypassRU && r.leases != nil && r.leases.ServiceOf(dst.Addr()) == "direct_ru" {
@@ -560,4 +572,12 @@ func (c *controller) nativeAWGActive() bool {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	return c.tcp != nil && c.tcp.connection != nil && c.tcp.connection.native != nil
+}
+
+// Only live flows get a startup allowance. Probes keep their own deadlines.
+func (r *connectionRouter) flowContext(parent context.Context, budget time.Duration) (context.Context, context.CancelFunc) {
+	if r != nil && r.settings.Protocol == "warp" && r.tcp != nil && r.tcp.warp.Load() == nil && r.tcp.warpWait.Load() {
+		budget += warpHold
+	}
+	return context.WithTimeout(parent, budget)
 }

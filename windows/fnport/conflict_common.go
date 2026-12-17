@@ -5,10 +5,15 @@ import (
 	"strings"
 )
 
+type cleanupOptions struct {
+	target          string
+	services, force bool
+}
 type conflictCleanupReport struct {
-	Closed    []string
-	Remaining string
-	Err       error
+	ProxyChanged bool
+	Closed       []string
+	Remaining    string
+	Err          error
 }
 
 type conflictCleanupResult struct {

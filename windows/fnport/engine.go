@@ -112,6 +112,7 @@ type uflow struct {
 	frozen         bool // reported, waiting for a remap
 	last           time.Time
 	started        time.Time
+	lastGameReply  time.Time
 	waitingSince   time.Time // first send since the latest reply on this port
 	outAtReply     int64     // out snapshot on the current socket
 	frozenAtIn     int64     // cancel a pending remap on any further reply
@@ -146,14 +147,16 @@ func (f *uflow) info(active bool) flowInfo {
 }
 
 type engine struct {
-	connection *connectionRouter
-	dns        *winDNSBroker
-	cfg        *config
-	dev        wnet.Dev
-	clientIP   netip.Addr
-	prober     *prober
-	tcp        *tcpRelay
-	stat       *counters
+	sessionNetwork, sessionNode string
+	matchReplies                atomic.Int64
+	connection                  *connectionRouter
+	dns                         *winDNSBroker
+	cfg                         *config
+	dev                         wnet.Dev
+	clientIP                    netip.Addr
+	prober                      *prober
+	tcp                         *tcpRelay
+	stat                        *counters
 
 	// Hold through game port selection, bind and socket installation, including
 	// the fake pause. prober.mu alone ends before busy() can see the new port.
@@ -506,6 +509,7 @@ type flowStops struct {
 func (f *uflow) noteReply(now time.Time) {
 	in := f.in.Add(1)
 	f.last = now
+	f.lastGameReply = now
 	f.waitingSince = time.Time{}
 	f.outAtReply = f.out.Load()
 	if in > f.stops.replies && f.stops.replies != 0 {

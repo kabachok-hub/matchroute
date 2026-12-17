@@ -38,6 +38,9 @@ jobs:
               $env:MATCHROUTE_VERSION_INPUT
           }
           if ($version -notmatch '^v\d+\.\d+\.\d+$') { throw 'Expected a version such as v0.1.4.' }
+          if ($env:GITHUB_REF_TYPE -eq 'tag' -and !$env:WARP_RELAY_URL) {
+              throw "Missing WARP relay URL for tagged installer"
+          }
           $archive = Join-Path $env:RUNNER_TEMP 'nsis-3.13.zip'
           $expectedHash = 'BA63DFFC4410EE89193E1CB5A41989991BD77C61068DA17E3156D136B7B0B3D8'
           $downloadUrls = @(
