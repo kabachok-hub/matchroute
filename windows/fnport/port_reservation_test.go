@@ -108,3 +108,27 @@ func TestConcurrentGamePortAssignment(t *testing.T) {
 		t.Fatal("remap did not run")
 	}
 }
+
+func TestReplaceOccupiedProbePort(t *testing.T) {
+	occupied, err := wnet.ListenUDP(0, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer occupied.Close()
+	used := occupied.LocalAddr().(*net.UDPAddr).Port
+	ports := []int{used, used + 1}
+	tg := &target{}
+	c := bindProbePort(ports, 0, tg, func(int) bool { return false })
+	if c == nil {
+		t.Fatal("failed to replace occupied socket")
+	}
+	defer c.Close()
+	if ports[0] == used || ports[0] == ports[1] || ports[0] != c.LocalAddr().(*net.UDPAddr).Port {
+		t.Fatal("port identity lost")
+	}
+	ports[0] = used
+	if unexpected := bindProbePort(ports, 0, tg, func(int) bool { return true }); unexpected != nil {
+		unexpected.Close()
+		t.Fatal("busy port selected")
+	}
+}

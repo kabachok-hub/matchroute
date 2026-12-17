@@ -201,8 +201,9 @@ func (p *prober) searchTTL(dst netip.AddrPort, t *target, busy func(int) bool, c
 		}
 		ttl := candidates[scan.next]
 		scan.next++
+		batch := p.probe(dst, c, false, p.fake(), ttl, t, busy)
 		t.tried[c[0]] = true
-		r, bound := p.probe(dst, c, false, p.fake(), ttl)[c[0]]
+		r, bound := batch[c[0]]
 		got := r.got
 		if bound {
 			p.stat.add(&p.stat.tested, 1)
@@ -308,8 +309,9 @@ func (r probeReply) passes(preferBeyond int) bool {
 }
 
 // probe sends probePkts packets from each source port to dst and counts replies per port.
-// Ports that cannot be bound (in use, reserved by Windows) are left out of the result.
-func (p *prober) probe(dst netip.AddrPort, ports []int, echo bool, fake []byte, ttl int) map[int]probeReply {
+// Replace unavailable source ports before any packet is sent. The caller uses
+// the updated slice for verdicts, including single-port TTL checks.
+func (p *prober) probe(dst netip.AddrPort, ports []int, echo bool, fake []byte, ttl int, t *target, busy func(int) bool) map[int]probeReply {
 	type sock struct {
 		c          *net.UDPConn
 		port       int
@@ -319,11 +321,12 @@ func (p *prober) probe(dst netip.AddrPort, ports []int, echo bool, fake []byte, 
 		incomplete bool
 	}
 	var socks []*sock
-	for _, port := range ports {
-		c, err := wnet.ListenUDP(port, true)
-		if err != nil {
+	for i := range ports {
+		c := bindProbePort(ports, i, t, busy)
+		if c == nil {
 			continue
 		}
+		port := ports[i]
 		s := &sock{c: c, port: port}
 		rand.Read(s.tag[:])
 		socks = append(socks, s)
@@ -530,7 +533,7 @@ func (p *prober) refresh(dst netip.AddrPort, want int, busy func(int) bool, wind
 	}
 	withFake := p.fakeOn()
 	t0 := time.Now()
-	res := p.probe(pdst, cand, echo, p.fake(), p.fakeTTL())
+	res := p.probe(pdst, cand, echo, p.fake(), p.fakeTTL(), t, busy)
 	if len(res) == 0 {
 		// No port was tested. Leave tried unchanged so pickLocked stops here.
 		return t
@@ -622,8 +625,9 @@ func (p *prober) refresh(dst netip.AddrPort, want int, busy func(int) bool, wind
 	if !echo && silent == len(results) && withFake {
 		c := p.probePorts(t, 1, busy)
 		if len(c) == 1 {
+			batch := p.probe(dst, c, false, nil, 0, t, busy)
 			t.tried[c[0]] = true
-			r, bound := p.probe(dst, c, false, nil, 0)[c[0]]
+			r, bound := batch[c[0]]
 			got := r.got
 			if bound {
 				p.stat.add(&p.stat.tested, 1)
@@ -758,4 +762,25 @@ func joinInts(v []int) string {
 		s = append(s, fmt.Sprint(x))
 	}
 	return strings.Join(s, " ")
+}
+
+// Keep the socket open between selection and the probe. Retrying a failed
+// local bind adds no network traffic and cannot increase the per-minute budget.
+func bindProbePort(ports []int, index int, t *target, busy func(int) bool) *net.UDPConn {
+	if c, err := wnet.ListenUDP(ports[index], true); err == nil {
+		return c
+	}
+	retries := 0
+	for tries := 0; tries < 64 && retries < 8; tries++ {
+		candidate := portMin + mrand.IntN(portRange)
+		if t.tried[candidate] || contains(ports, candidate) || busy(candidate) {
+			continue
+		}
+		retries++
+		if c, err := wnet.ListenUDP(candidate, true); err == nil {
+			ports[index] = candidate
+			return c
+		}
+	}
+	return nil
 }
