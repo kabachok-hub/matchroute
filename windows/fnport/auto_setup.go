@@ -201,7 +201,11 @@ func (k *checker) startAutoWithOptions(ctl *controller, skipConflict bool) bool 
 		return false
 	}
 	st, _ := ctl.state()
-	wasOn := st == stateOn || st == stateStarting
+	if st != stateOn && st != stateOff {
+		k.mu.Unlock()
+		return false
+	}
+	wasOn := st == stateOn
 	cur := ctl.settings()
 	k.auto.Gen++
 	k.auto.Running = true
@@ -210,13 +214,16 @@ func (k *checker) startAutoWithOptions(ctl *controller, skipConflict bool) bool 
 	k.auto.Lines = nil
 	k.auto.Result = nil
 	k.lines = nil
-	mode := k.mode
+	start := k.startSelected
+	if start == nil {
+		start = defaultAutoSetupDeps(k, ctl, false).startEngine
+	}
 	autoFn := k.autoFn
 	k.mu.Unlock()
 	changes.Add(1)
 
 	go func() {
-		ctx, cancel := context.WithTimeout(context.WithValue(context.Background(), searchKey{}, mode), mode.plan().budget)
+		ctx, cancel := context.WithTimeout(context.Background(), deepSearch.plan().budget)
 		defer cancel()
 
 		progress := func(stage, detail string) {
@@ -245,6 +252,7 @@ func (k *checker) startAutoWithOptions(ctl *controller, skipConflict bool) bool 
 		if ctx.Err() != nil {
 			out.res = &autoSetupResult{Headline: "Время проверки истекло", ActionHint: "Повторите проверку позже."}
 		}
+		saved := false
 		if out.nextSettings != nil && out.res != nil && out.res.Success {
 			progress("Сохранение", "Применяю оптимальные настройки…")
 			next := *out.nextSettings
@@ -257,23 +265,23 @@ func (k *checker) startAutoWithOptions(ctl *controller, skipConflict bool) bool 
 				out.res.Err = "Не удалось сохранить настройки: " + err.Error()
 				out.res.Headline = "Ошибка сохранения настроек"
 				out.res.ActionHint = out.res.Err
-			} else if wasOn {
-				progress("Запуск", "Включаю MatchRoute с обновлёнными настройками…")
-				ctl.start()
-				if sNow, why := ctl.state(); sNow == stateOn {
-					out.res.AutoStarted = true
-				} else {
+			} else {
+				saved = true
+				progress("Запуск", "Включаю MatchRoute…")
+				if err := start(); err != nil {
 					out.res.Success = false
-					out.res.Headline = "Не удалось запустить новый профиль"
-					out.res.ActionHint = why
+					out.res.Headline = "Не удалось включить MatchRoute"
+					out.res.ActionHint = err.Error()
+				} else {
+					out.res.AutoStarted = true
 				}
 			}
 		}
-		if wasOn && out.res != nil && !out.res.Success && out.res.Conflict == "" {
-			if st, _ := ctl.state(); st != stateOn {
+		if out.res != nil && !out.res.Success && out.res.Conflict == "" {
+			if st, _ := ctl.state(); st != stateOn && (wasOn || saved) {
 				progress("Восстановление", "Возвращаю предыдущий профиль…")
 				var err error
-				if !sameRunningConfig(ctl.settings(), cur) {
+				if saved {
 					err = ctl.update(func(s *settings) error {
 						applyAutoSetupTarget(s, cur)
 						s.RouteHints = cur.RouteHints
@@ -282,13 +290,15 @@ func (k *checker) startAutoWithOptions(ctl *controller, skipConflict bool) bool 
 						return nil
 					})
 				}
-				if err == nil {
-					err = defaultAutoSetupDeps(k, ctl, false).startEngine()
+				if err == nil && wasOn {
+					err = start()
 				}
 				if err != nil {
 					out.res.ActionHint += " Восстановление не удалось: " + err.Error()
-				} else {
+				} else if wasOn {
 					out.res.ActionHint += " Предыдущий профиль снова включён."
+				} else {
+					out.res.ActionHint += " Прежние настройки восстановлены."
 				}
 			}
 		}
@@ -424,7 +434,7 @@ func runAutoSetup(ctx context.Context, k *checker, cur settings, wasOn bool, dep
 	// Stage 3: Escalate to VPN when direct game fails (<70%) OR any service is blocked directly.
 	work := cur
 	work.Connection.GameNode = ""
-	mode := modeFor(ctx)
+
 	work.Fake, work.FakeTTL = bestFake, bestTTL
 	var bestVPN *vpnEvalResult
 	var tested []vpnEvalResult
@@ -459,36 +469,19 @@ func runAutoSetup(ctx context.Context, k *checker, cur settings, wasOn bool, dep
 				progress("История", "Сначала проверяю узел с игровым обменом за последние семь дней")
 			}
 		}
-		cands = searchOrder(mode, cands, hints, network)
-		for i, cand := range cands {
-			if deadline, ok := ctx.Deadline(); ok && time.Until(deadline) < 10*time.Second {
-				break
-			}
-			if ctx.Err() != nil {
-				break
-			}
-			progress("Этап 3/3 · Подбор ВПН", fmt.Sprintf("Проверяю «%s» (%d из %d): сервисы, пинг и игровой UDP…", cand.label, i+1, len(cands)))
-			probeCtx := ctx
-			stop := func() {}
-			if deadline, ok := ctx.Deadline(); ok {
-				probeCtx, stop = context.WithDeadline(ctx, deadline.Add(-5*time.Second))
-			}
+		evaluate := func(probeCtx context.Context, cand profileCheckCandidate) vpnEvalResult {
 			eval := deps.evalVPN(probeCtx, work, ifaceInfo.Alias, cand, beacons, directSvc)
-			stop()
 			if cand.conn.Protocol == "warp" {
 				applyAdaptiveWarp(&work.Warp, eval)
 			}
-			tested = append(tested, eval)
-			if bestVPN == nil || betterVPNEval(eval, *bestVPN) {
-				cp := eval
-				bestVPN = &cp
-			}
-			if mode == quickSearch && len(tested) >= 2 && bestVPN != nil && bestVPN.AllServicesOK && bestVPN.UDP.OK && bestVPN.UDP.LossPct == 0 &&
-				bestVPN.UDP.MedianRTT > 0 && bestVPN.UDP.MedianRTT <= 90*time.Millisecond && bestVPN.UDP.Jitter < 50*time.Millisecond {
-				break
+			return eval
+		}
+		tested = searchAutomatically(ctx, cands, hints, network, directGamePct, directSvc, progress, evaluate)
+		for i := range tested {
+			if bestVPN == nil || betterVPNEval(tested[i], *bestVPN) {
+				bestVPN = &tested[i]
 			}
 		}
-
 		// If saved profiles could not open required services and WARP is not registered yet, auto-register WARP as rescue fallback.
 		if (bestVPN == nil || !bestVPN.RequiredOK || (directGamePct < 70 && !bestVPN.UDP.OK)) && !work.Warp.ready() && warpRegErr == nil && deps.registerWarp != nil && ctx.Err() == nil {
 			progress("Этап 3/3 · Резервный WARP", "Сохранённые профили не подошли — пробую бесплатный ключ WARP…")
@@ -499,12 +492,13 @@ func runAutoSetup(ctx context.Context, k *checker, cur settings, wasOn bool, dep
 				if deps.saveWarp != nil {
 					deps.saveWarp(ws)
 				}
-				eval := deps.evalVPN(ctx, work, ifaceInfo.Alias, profileCheckCandidate{label: "WARP", conn: connectionSettings{Protocol: "warp", Enabled: true}}, beacons, directSvc)
-				applyAdaptiveWarp(&work.Warp, eval)
-				tested = append(tested, eval)
-				if bestVPN == nil || betterVPNEval(eval, *bestVPN) {
-					cp := eval
-					bestVPN = &cp
+				fallback := searchAutomatically(ctx, []profileCheckCandidate{{label: "WARP", conn: connectionSettings{Protocol: "warp", Enabled: true}}}, nil, "", directGamePct, directSvc, progress, evaluate)
+				for _, eval := range fallback {
+					tested = append(tested, eval)
+					if bestVPN == nil || betterVPNEval(eval, *bestVPN) {
+						cp := eval
+						bestVPN = &cp
+					}
 				}
 			} else {
 				warpRegErr = rerr
@@ -539,7 +533,7 @@ func runAutoSetup(ctx context.Context, k *checker, cur settings, wasOn bool, dep
 		u := bestVPN.UDP
 		res.SummaryLines = append(res.SummaryLines, fmt.Sprintf("Игровой UDP · потери %d%% · скачки %d мс · задержка до %d мс по медианам серий", u.LossPct, u.Jitter.Milliseconds(), u.MedianRTT.Milliseconds()))
 	}
-	res.SummaryLines = append(res.SummaryLines, fmt.Sprintf("Режим «%s» · до %d серий по %d пакетов на маяк", mode.plan().name, mode.plan().rounds, qos.Pkts))
+
 	if bestVPN != nil && bestVPN.checkedServices {
 		res.SummaryLines = append(res.SummaryLines, serviceSummary(*bestVPN))
 		if !bestVPN.AllServicesOK {
@@ -1154,7 +1148,7 @@ func decideAutoSetupPlan(base settings, directPingMs int, prov *checkResult, dir
 		if directGamePct < 90 {
 			res.ActionHint = "Роутер или провайдер меняет порт — если в матч не пустит, добавьте ВПН в «Подключениях»."
 		} else {
-			res.ActionHint = "Нажмите «Включить MatchRoute» и заходите в игру."
+			res.ActionHint = "Можно запускать Fortnite."
 		}
 		return res, &next
 	}
@@ -1250,7 +1244,7 @@ func decideAutoSetupPlan(base settings, directPingMs int, prov *checkResult, dir
 			res.Headline = fmt.Sprintf("Готовность: %d%% — игра напрямую, сервисы через %s", res.ReadyPct, vpnBest.Candidate.label)
 			if missing {
 				res.Headline = "Игра напрямую · часть сайтов недоступна"
-				res.ActionHint = "Попробуйте расширенный поиск для остальных сервисов."
+				res.ActionHint = "Для недоступных сервисов можно добавить другое подключение."
 				if directSvc.EpicOK && !((!directSvc.DiscordOK && vpnBest.discord) || (!directSvc.YouTubeOK && vpnBest.youtube)) {
 					res.VPNUsed = false
 					res.NeedsCustomVPN = true
@@ -1262,7 +1256,7 @@ func decideAutoSetupPlan(base settings, directPingMs int, prov *checkResult, dir
 			if directGamePct < 90 && res.OfferGameVPN {
 				res.ActionHint = "Если на этом провайдере не пустит в матч — нажмите ниже «Переключить игру в ВПН»."
 			} else {
-				res.ActionHint = "Настройки применены с минимальным пингом. Нажмите «Включить MatchRoute»."
+				res.ActionHint = "Игра подключается напрямую."
 			}
 			return res, &next
 		}
@@ -1287,7 +1281,7 @@ func decideAutoSetupPlan(base settings, directPingMs int, prov *checkResult, dir
 		if vpnBest.UDP.LossPct >= 15 || res.VPNPingMs >= 130 {
 			res.ActionHint = "ВПН работает, но задержка повышена. Если у вас есть свой быстрый ключ VLESS/AWG — добавьте его в «Подключениях»."
 		} else {
-			res.ActionHint = "Российские сайты пойдут напрямую, игра и сервисы — через ВПН. Нажмите «Включить MatchRoute»."
+			res.ActionHint = "Игра и сервисы пойдут через ВПН с исключениями для российских сайтов."
 		}
 		return res, &next
 	}
@@ -1324,7 +1318,7 @@ func decideAutoSetupPlan(base settings, directPingMs int, prov *checkResult, dir
 		res.SummaryLines = append(res.SummaryLines, fmt.Sprintf("ВПН «%s» не открыл %s.", vpnBest.Candidate.label, vpnBest.FailedService))
 	}
 	res.Headline = fmt.Sprintf("Готовность: %d%% — рабочий маршрут не найден", res.ReadyPct)
-	res.ActionHint = "Добавьте рабочий ключ VLESS, Hysteria 2 или AmneziaWG во вкладке «Подключения» и нажмите «Подобрать настройку» снова."
+	res.ActionHint = "Добавьте рабочий ключ VLESS, Hysteria 2 или AmneziaWG во вкладке «Подключения» и повторите автонастройку."
 	return res, nil
 }
 

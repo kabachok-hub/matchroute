@@ -23,7 +23,6 @@ const (
 
 type searchKey struct{}
 type searchPlan struct {
-	name                   string
 	nodes, rounds, beacons int
 	budget                 time.Duration
 }
@@ -31,11 +30,11 @@ type searchPlan struct {
 func (m searchMode) plan() searchPlan {
 	switch m {
 	case extendedSearch:
-		return searchPlan{"Расширенный", 16, 2, 3, 9 * time.Minute}
+		return searchPlan{16, 2, 3, 9 * time.Minute}
 	case deepSearch:
-		return searchPlan{"Сложная сеть", 32, 3, 4, 12 * time.Minute}
+		return searchPlan{32, 3, 4, 12 * time.Minute}
 	}
-	return searchPlan{"Быстрый", 9, 1, 2, 6 * time.Minute}
+	return searchPlan{9, 1, 2, 6 * time.Minute}
 }
 func modeFor(ctx context.Context) searchMode { m, _ := ctx.Value(searchKey{}).(searchMode); return m }
 
@@ -204,4 +203,96 @@ func splitGameRoute(res *autoSetupResult, next *settings, game vpnEvalResult, re
 	res.Headline = "Игра и сервисы распределены по двум узлам"
 	res.ActionHint = "Игровой UDP идёт отдельным маршрутом. Для остальных соединений действует режим всего IPv4 с исключениями."
 	res.SummaryLines = append(res.SummaryLines, fmt.Sprintf("Игра: %s · остальные сервисы: %s", game.Candidate.label, best.Candidate.label))
+}
+
+// A healthy direct game only needs a path to the missing services.
+// Otherwise judge the quality of the game path before ending the search.
+func sufficientRoute(v vpnEvalResult, direct int, services directServicesReport) bool {
+	if !v.RequiredOK {
+		return false
+	}
+	if !v.AllServicesOK && (!v.checkedServices || (!services.YouTubeOK && !v.youtube) || (!services.DiscordOK && !v.discord)) {
+		return false
+	}
+	if direct >= 90 {
+		return true
+	}
+	return v.UDP.OK && v.UDP.LossPct <= 3 && v.UDP.Jitter < 50*time.Millisecond &&
+		v.EffectivePingMs() > 0 && v.EffectivePingMs() <= 105
+}
+
+func searchAutomatically(ctx context.Context, list []profileCheckCandidate, hints []routeHint, network string, direct int, services directServicesReport,
+	progress autoSetupProgress, check func(context.Context, profileCheckCandidate) vpnEvalResult) []vpnEvalResult {
+	ordered := searchOrder(deepSearch, list, hints, network)
+	var results []vpnEvalResult
+	if len(ordered) == 0 {
+		return nil
+	}
+	cursor := 0
+	for depth := quickSearch; depth <= deepSearch; depth++ {
+		end := min(len(ordered), depth.plan().nodes)
+		if depth == quickSearch {
+			end = min(2, end)
+		}
+		// A single saved endpoint (often WARP) can benefit from longer probes
+		// and adaptive MTU too. Replace its old verdict instead of counting it twice.
+		retry := -1
+		if cursor == end && len(results) > 0 {
+			for j := range results {
+				v := results[j]
+				if v.Candidate.conn.Protocol != "warp" && !v.RequiredOK {
+					continue
+				}
+				if retry < 0 || betterVPNEval(v, results[retry]) {
+					retry = j
+				}
+			}
+			if retry < 0 {
+				break
+			}
+		}
+		if depth == extendedSearch {
+			progress("Проверяю стабильность", "Пока нет уверенного результата. Проверяю соединение дольше…")
+		}
+		if depth == deepSearch {
+			progress("Ищу другой маршрут", "Проверяю дополнительные варианты и устойчивость связи…")
+		}
+		for cursor < end || retry >= 0 {
+			if ctx.Err() != nil {
+				return results
+			}
+			run := context.WithValue(ctx, searchKey{}, depth)
+			stop := func() {}
+			if deadline, ok := ctx.Deadline(); ok {
+				if time.Until(deadline) < 10*time.Second {
+					return results
+				}
+				run, stop = context.WithDeadline(run, deadline.Add(-5*time.Second))
+			}
+			idx := cursor
+			if retry >= 0 {
+				idx = retry
+			}
+			cand := ordered[idx]
+			progress("Подбираю подключение", fmt.Sprintf("Проверяю «%s» · Epic, игровой трафик и сайты", cand.label))
+			v := check(run, cand)
+			timedOut := run.Err() != nil
+			stop()
+			if timedOut {
+				return results
+			}
+			v.Candidate = cand
+			if retry >= 0 {
+				results[retry] = v
+				retry = -1
+			} else {
+				results = append(results, v)
+				cursor++
+			}
+			if sufficientRoute(v, direct, services) {
+				return results
+			}
+		}
+	}
+	return results
 }

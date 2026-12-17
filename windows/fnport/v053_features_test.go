@@ -32,7 +32,9 @@ func TestAutoSetupUIStartSyncAndManualToggle(t *testing.T) {
 		<-doneAuto
 	})
 
+	started := 0
 	chk := &checker{
+		startSelected: func() error { started++; return nil },
 		autoFn: func(_ context.Context, cur settings, _ bool, _ bool, progress autoSetupProgress) autoSetupOutcome {
 			defer close(doneAuto)
 			progress("Этап 1/3 · Игра напрямую", "Тестовый замер линии")
@@ -101,6 +103,9 @@ func TestAutoSetupUIStartSyncAndManualToggle(t *testing.T) {
 		renderSettings()
 		snap, wait := chk.autoState()
 		if !snap.Running && snap.Result != nil && v.lastAutoGen == snap.Gen {
+			if !snap.Result.AutoStarted || started != 1 {
+				t.Fatal("one click did not start the selected profile exactly once")
+			}
 			if wait <= 0 {
 				t.Fatal("expected beacon cooldown to arm when beaconsHit=true")
 			}

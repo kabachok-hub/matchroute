@@ -186,7 +186,8 @@ type view struct {
 	autoPowerBtn                      widget.Clickable
 	routeSave, routeLoad, routeDelete [3]widget.Clickable
 	routeUndo, routeAlternate         widget.Clickable
-	searchChoice                      [3]widget.Clickable
+	autoDetails                       widget.Clickable
+	showAutoDetails                   bool
 	routePending                      int
 	autoSwitchVPNBtn                  widget.Clickable
 	autoSwitchDirectBtn               widget.Clickable
@@ -482,7 +483,7 @@ func (v *view) frame(gtx C) {
 			}
 		}
 	}
-	if v.power.Clicked(gtx) {
+	if v.power.Clicked(gtx) && !v.autoBusy() {
 		go v.ctl.toggle()
 	}
 	if v.openLog.Clicked(gtx) {
@@ -756,6 +757,12 @@ func (v *view) mainTab(gtx C) D {
 			}
 		}
 	}
+	if st == stateOff {
+		sub = "Первый запуск? Нажмите «Настроить и включить». Круглая кнопка запускает сохранённые настройки."
+		if v.autoBusy() {
+			sub = "Идёт настройка. Подключение включится автоматически."
+		}
+	}
 	if errText != "" && st == stateOff {
 		sub, subC = "Не включилось: "+errText, colRed
 	} else if p := wintunCheck(); p != "" && st == stateOff {
@@ -774,7 +781,13 @@ func (v *view) mainColumn(gtx C, st state, titleC color.NRGBA, heading, s, sub s
 		layout.Rigid(func(gtx C) D {
 			return v.card(gtx, func(gtx C) D {
 				return layout.Flex{Alignment: layout.Middle}.Layout(gtx,
-					layout.Rigid(func(gtx C) D { return v.powerButton(gtx, st) }),
+					layout.Rigid(func(gtx C) D {
+						if v.autoBusy() {
+							gtx = gtx.Disabled()
+							st = stateStarting
+						}
+						return v.powerButton(gtx, st)
+					}),
 					hspace(22),
 					layout.Flexed(1, func(gtx C) D {
 						return layout.Flex{Axis: layout.Vertical}.Layout(gtx,
@@ -1724,17 +1737,14 @@ func (v *view) syncAutoSetup(gtx C) {
 	running, _, _, _ := v.check.state()
 	busy := snap.Running || running || v.checkDone != nil || v.profileCheck.busy() || v.autoActionDone != nil || v.conflictCleanupDone != nil
 
-	for i := range v.searchChoice {
-		if v.searchChoice[i].Clicked(gtx) && !busy {
-			v.check.mu.Lock()
-			v.check.mode = searchMode(i)
-			v.check.mu.Unlock()
-		}
+	if v.autoDetails.Clicked(gtx) {
+		v.showAutoDetails = !v.showAutoDetails
 	}
 	if v.routeActions(gtx, snap.Result, busy) {
 		return
 	}
 	if v.autoSetupBtn.Clicked(gtx) && !busy && wait <= 0 {
+		v.showAutoDetails = false
 		v.foreignTunnel = activeNetworkConflict()
 		v.reportMsg, v.checkMsg, v.autoActionMsg, v.autoActionErr = "", "", "", false
 		v.check.startAutoWithOptions(v.ctl, v.skipConflict)
@@ -1842,42 +1852,29 @@ func (v *view) autoSetupCard(gtx C, compact, manualExpanded bool) D {
 	busy := snap.Running || running || v.checkDone != nil || v.profileCheck.busy() || v.autoActionDone != nil || v.conflictCleanupDone != nil
 	st, _ := v.ctl.state()
 
-	hint := "Проверит провайдера, сервисы и выберет режим с минимальным пингом."
-	title := "Автонастройка"
-	if !compact {
-		title = "Автонастройка в 1 клик"
-		hint = "Проверяет провайдера для игры, затем проверяет Epic, YouTube и Discord без ВПН — и подключает ВПН только если без него не работает."
+	hint := "Сначала проверим игру напрямую. Если понадобится, подберём ВПН, в том числе для всего IPv4 с исключениями."
+	if st == stateOn {
+		hint = "Повторная настройка временно прервёт соединение. Запускайте её после матча."
 	}
-
+	if snap.Running {
+		hint = "Проверка идёт автоматически. На сложной сети она может занять около 12 минут."
+	}
 	return v.card(gtx, func(gtx C) D {
-		kids := v.sectionTitle(title, hint)
-
-		v.check.mu.Lock()
-		mode := v.check.mode
-		v.check.mu.Unlock()
-		kids = append(kids, layout.Rigid(func(gtx C) D {
-			var buttons []layout.FlexChild
-			for i := range v.searchChoice {
-				if i > 0 {
-					buttons = append(buttons, hspace(5))
-				}
-				buttons = append(buttons, layout.Flexed(1, func(gtx C) D {
-					return v.compactButton(gtx, &v.searchChoice[i], searchMode(i).plan().name, mode == searchMode(i), !busy)
-				}))
-			}
-			return layout.Flex{Alignment: layout.Middle}.Layout(gtx, buttons...)
-		}), vspace(5), layout.Rigid(v.label(12, colMuted, fmt.Sprintf("До %d узлов · %d × 30 пакетов на маяк · до %d мин", mode.plan().nodes, mode.plan().rounds, int(mode.plan().budget.Minutes()))).Layout), vspace(8))
-		mainBtnLabel := "Подобрать настройку"
-		mainPrimary := !snap.Running && snap.Result == nil
-		mainEnabled := !busy && wait <= 0
+		kids := v.sectionTitle("Автонастройка", hint)
+		mainBtnLabel := "Настроить и включить"
+		if st == stateOn {
+			mainBtnLabel = "Настроить заново"
+		}
+		mainPrimary := !snap.Running && (snap.Result == nil || !snap.Result.Success)
+		mainEnabled := !busy && wait <= 0 && (st == stateOff || st == stateOn)
 		if v.conflictCleanupDone != nil {
 			mainBtnLabel = "Закрываю конфликт…"
 		} else if snap.Running {
 			mainBtnLabel = "Идёт настройка…"
 		} else if wait > 0 {
 			mainBtnLabel = fmt.Sprintf("Повтор через %d с", int(wait.Seconds())+1)
-		} else if snap.Result != nil {
-			mainBtnLabel = "Проверить снова"
+		} else if snap.Result != nil && snap.Result.Success {
+			mainBtnLabel = "Настроить заново"
 		}
 
 		res := snap.Result
@@ -2025,12 +2022,21 @@ func (v *view) autoSetupCard(gtx C, compact, manualExpanded bool) D {
 				headCol = colYellow
 			}
 			kids = append(kids, vspace(10), layout.Rigid(bold(v.label(14, headCol, res.Headline)).Layout))
-			for _, l := range res.SummaryLines {
-				l := l
-				kids = append(kids, vspace(4), layout.Rigid(v.label(13, colText, "• "+l).Layout))
+			if compact && res.Success && len(res.SummaryLines) > 0 {
+				label := "Показать подробности"
+				if v.showAutoDetails {
+					label = "Скрыть подробности"
+				}
+				kids = append(kids, vspace(6), layout.Rigid(func(gtx C) D { return v.smallButton(gtx, &v.autoDetails, label, true) }))
+			}
+			if !compact || v.showAutoDetails || !res.Success {
+				for _, l := range res.SummaryLines {
+					l := l
+					kids = append(kids, vspace(4), layout.Rigid(v.label(13, colText, "• "+l).Layout))
+				}
 			}
 			if res.AutoStarted && st == stateOn {
-				kids = append(kids, vspace(6), layout.Rigid(bold(v.label(13, colGreen, "MatchRoute автоматически запущен — можно заходить в игру.")).Layout))
+				kids = append(kids, vspace(6), layout.Rigid(bold(v.label(13, colGreen, "MatchRoute включён.")).Layout))
 			}
 			if res.ActionHint != "" {
 				hintCol := colMuted
@@ -2067,7 +2073,7 @@ func (v *view) autoSetupCard(gtx C, compact, manualExpanded bool) D {
 					if res != nil && res.alternate != nil {
 						line += " · доступен проверенный запасной узел. Переключение прервёт соединения."
 					} else {
-						line += " · после матча запустите расширенную проверку"
+						line += " · после матча нажмите «Настроить заново»"
 					}
 				}
 				kids = append(kids, vspace(8), layout.Rigid(v.label(12, color, line).Layout))

@@ -27,13 +27,6 @@ func TestRelease070SettingsUI(t *testing.T) {
 		router.Frame(ops)
 	}
 	render(680)
-	for i := range v.searchChoice {
-		v.searchChoice[i].Click()
-		render(680)
-		if chk.mode != searchMode(i) {
-			t.Fatal("mode", i, chk.mode)
-		}
-	}
 	wait := func() {
 		until := time.Now().Add(time.Second * 3)
 		for v.autoActionDone != nil && time.Now().Before(until) {

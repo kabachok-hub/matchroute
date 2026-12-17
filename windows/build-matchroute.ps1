@@ -1,6 +1,6 @@
 [CmdletBinding()]
 param(
-    [string]$Version = 'v0.7.1',
+    [string]$Version = 'v0.7.2',
     [string]$Go = 'go',
     [string]$MakeNSIS = 'makensis',
     [string]$OutputDirectory = 'dist'

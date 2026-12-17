@@ -80,16 +80,16 @@ type checkResult struct {
 }
 
 type checker struct {
-	mode     searchMode
-	beacons  sync.Mutex // exclude the dashboard ping while measuring the same beacons
-	mu       sync.Mutex
-	running  bool
-	lines    []string
-	result   *checkResult
-	finished time.Time
-	tunnel   func() *warpTunnel // the running WARP tunnel, nil when there is none
-	own      *warpTunnel        // one brought up for the check
-	runFn    func(settings) *checkResult
+	startSelected func() error
+	beacons       sync.Mutex // exclude the dashboard ping while measuring the same beacons
+	mu            sync.Mutex
+	running       bool
+	lines         []string
+	result        *checkResult
+	finished      time.Time
+	tunnel        func() *warpTunnel // the running WARP tunnel, nil when there is none
+	own           *warpTunnel        // one brought up for the check
+	runFn         func(settings) *checkResult
 
 	auto   autoSetupSnapshot
 	autoFn func(context.Context, settings, bool, bool, autoSetupProgress) autoSetupOutcome
