@@ -46,6 +46,7 @@ func (h *matchHealth) sample(s matchSilence, now time.Time) {
 }
 func (c *controller) shortReport() string {
 	c.mu.Lock()
+	assets := c.content
 	h, m, on := c.health, c.match, c.st == stateOn
 	c.mu.Unlock()
 	state := "выключен"
@@ -92,6 +93,9 @@ func (c *controller) shortReport() string {
 	}
 	if h.queue > 0 || h.write > 0 || h.drops > 0 {
 		report += fmt.Sprintf(" Очередь/запись до %d/%d мс, сбросов %d.", h.queue.Milliseconds(), h.write.Milliseconds(), h.drops)
+	}
+	if info := assets.summary(); info != "" {
+		report += " " + info
 	}
 	return report
 }

@@ -92,6 +92,7 @@ const (
 )
 
 type controller struct {
+	content        contentHealth
 	health         matchHealth
 	incidentMu     sync.Mutex
 	incident       matchIncident
@@ -478,6 +479,7 @@ func (c *controller) startLocked() {
 	c.mu.Lock()
 	c.st, c.cfg, c.iface, c.dev, c.tcp, c.eng, c.since, c.ticker = stateOn, cfg, info, dev, tcp, e, time.Now(), stop
 	c.match = matchEvent{}
+	c.content = contentHealth{}
 	c.health = matchHealth{route: matchRouteLabel(set)}
 	started := c.since
 	c.mu.Unlock()

@@ -40,6 +40,7 @@ type tcpRelay struct {
 	ep         *channel.Endpoint
 	ctx        context.Context
 	cancel     context.CancelFunc
+	assetUntil atomic.Int64
 	active     atomic.Int64
 	total      atomic.Int64
 	failed     atomic.Int64
@@ -371,7 +372,7 @@ func (t *tcpRelay) acceptSplit(r *tcp.ForwarderRequest, dst netip.AddrPort) {
 		listed = false
 	}
 	if listed {
-		viaTunnel = preferIsland || t.always.Load() || t.blockedRecently(shown)
+		viaTunnel = preferIsland || t.always.Load() || t.blockedRecently(shown) || (isEpicConn && t.preferContent(name, time.Now()))
 		if !viaTunnel {
 			if out, first = tryDirectWithSplit(dst, hello, splitDirect, name); out != nil {
 				sent = len(hello) > 0

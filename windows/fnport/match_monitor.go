@@ -27,12 +27,13 @@ const (
 )
 
 type matchEvent struct {
-	at     time.Time
-	phase  matchPhase
-	code   string
-	detail string
-	repair bool
-	peers  []netip.AddrPort
+	at           time.Time
+	phase        matchPhase
+	code         string
+	detail       string
+	repair       bool
+	assetsFailed bool
+	peers        []netip.AddrPort
 }
 
 // Only accept explicit matchmaking UI labels. HTTP status codes, internal
@@ -87,6 +88,7 @@ func latestMatchEvent(data []byte, since, now time.Time) matchEvent {
 		case a.failed != "":
 			next.phase = failedMatch
 			next.detail = a.description()
+			next.assetsFailed = a.failed == "загрузка контента"
 			if near {
 				next.code = code
 			}
@@ -174,6 +176,7 @@ func (e *engine) confirmsTravel(m matchEvent, now time.Time) bool {
 }
 
 type matchLogCursor struct {
+	content  contentHealth
 	quality  phaseQuality
 	size     int64
 	modified time.Time
@@ -220,8 +223,10 @@ func (l *matchLogCursor) read(path string, since, now time.Time) (matchEvent, bo
 	event := latestMatchEvent(data, cutoff, now)
 	if reset {
 		l.quality = phaseQuality{}
+		l.content = contentHealth{}
 	}
 	l.quality.read(data, since, now)
+	l.content.read(data, since, now)
 	if event.at.Before(since) {
 		if event.phase == confirmedMatch {
 			event = matchEvent{at: event.at, phase: previousMatch}
@@ -308,13 +313,24 @@ func (c *controller) watchMatch(e *engine, started time.Time, stop <-chan struct
 			if save {
 				savedAt = display.at
 			}
+			if c.content != cursor.content {
+				c.content = cursor.content
+				if c.tcp != nil && c.set.Connection.Enabled && c.set.Connection.Epic && !c.set.Connection.EpicAlways && !c.set.Connection.AllIPv4 {
+					if c.content.problem(now) {
+						c.tcp.assetUntil.Store(c.content.at.Add(150 * time.Second).Unix())
+					} else if c.content.at.IsZero() {
+						c.tcp.assetUntil.Store(0)
+					}
+				}
+				changes.Add(1)
+			}
 			if !changed && !save {
 				c.mu.Unlock()
 				continue
 			}
 			c.match = display
 			node := gameRouteID(c.set)
-			if display.repair {
+			if display.repair && !display.repairAssets(c.set) {
 				c.failedRoutes = noteFailed(c.failedRoutes, e.sessionNetwork, node, now)
 			}
 			if save {
@@ -395,7 +411,13 @@ func (c *controller) saveConfirmed(e *engine) error {
 }
 
 type repairKey struct{}
+
+func (m matchEvent) repairAssets(s settings) bool {
+	return m.assetsFailed && !s.Connection.tunnelsAllIPv4() && !(s.Connection.Enabled && s.Connection.Epic && s.Connection.EpicAlways)
+}
+
 type repairPlan struct {
+	assets bool
 	failed map[string]bool
 	prior  *checkResult
 	recent map[routeKey]time.Time
@@ -417,7 +439,9 @@ func (c *controller) repairPlan(now time.Time) repairPlan {
 		return plan
 	}
 	plan.failed = map[string]bool{}
-	if c.match.repair {
+	if c.match.repairAssets(c.set) {
+		plan.assets = true
+	} else if c.match.repair {
 		plan.failed[gameRouteID(c.set)] = true
 	}
 	for key, until := range c.failedRoutes {

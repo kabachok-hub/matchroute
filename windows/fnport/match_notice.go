@@ -127,6 +127,7 @@ func (v *view) matchNoticeCard(gtx C) D {
 	on, m, i := c.st == stateOn, c.match, c.incident
 	tcp := c.tcp
 	health := c.health
+	assets := c.content
 	c.mu.Unlock()
 	title, body := matchNotice(on, m, i, gtx.Now)
 	if on && m.phase == silentMatch {
@@ -148,6 +149,10 @@ func (v *view) matchNoticeCard(gtx C) D {
 		} else if stats := health.quality.summary(); stats != "" {
 			title = "Итоги игрового этапа"
 			body = stats
+			if health.quality.hasPing && health.quality.ping >= 90 {
+				title = "Повышенный пинг по итогам этапа"
+				body += " Проверьте регион «Авто» в Fortnite. В лобби можно нажать «Проверить другой маршрут»."
+			}
 		}
 	}
 	if on && m.phase == waitingMatch && tcp != nil && tcp.warpWait.Load() && tcp.warp.Load() == nil {
@@ -161,7 +166,13 @@ func (v *view) matchNoticeCard(gtx C) D {
 		accent, icon = colGreen, noticeOK
 		bg = mix(colCard, accent, .13)
 	}
-	if on && (m.phase == failedMatch || m.phase == silentMatch || (m.phase == confirmedMatch && m.detail != "")) {
+	if on && assets.problem(gtx.Now) {
+		body += "\n" + assets.summary() + " Если скины или эмоции не появились, проверьте файлы Fortnite в Epic Games Launcher."
+		if m.phase == waitingMatch {
+			title = "Загрузка ресурсов задерживается"
+		}
+	}
+	if on && (assets.problem(gtx.Now) || m.phase == failedMatch || m.phase == silentMatch || (m.phase == confirmedMatch && m.detail != "")) {
 		accent, icon = colYellow, noticeAlert
 		bg = mix(colCard, accent, .12)
 	}

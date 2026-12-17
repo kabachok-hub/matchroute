@@ -50,6 +50,7 @@ var EpicDomains = []string{
 	"eac-cdn.com",
 	"easy.ac",
 	"hcaptcha.com",
+	"egs-cloudfront-chunks.epicgamescdn.com",
 	"epicgames-download1.akamaized.net",
 	"egdownload.fastly-edge.com",
 	"account-public-service-prod.ol.epicgames.com",

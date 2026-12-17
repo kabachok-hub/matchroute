@@ -231,7 +231,7 @@ func searchAutomatically(ctx context.Context, list []profileCheckCandidate, hint
 	if len(ordered) == 0 {
 		return nil
 	}
-	cursor := 0
+	cursor, compareUntil := 0, 0
 	for depth := quickSearch; depth <= deepSearch; depth++ {
 		end := min(len(ordered), depth.plan().nodes)
 		if depth == quickSearch {
@@ -293,6 +293,15 @@ func searchAutomatically(ctx context.Context, list []profileCheckCandidate, hint
 				cursor++
 			}
 			if sufficientRoute(v, direct, services) {
+				if direct >= 90 || cursor >= len(ordered) || (v.EffectivePingMs() < 75 && v.UDP.Jitter <= 25*time.Millisecond && v.UDP.LossPct <= 1) {
+					return results
+				}
+				if compareUntil == 0 {
+					compareUntil = min(len(ordered), cursor+2)
+					progress("Сравниваю задержку", "Маршрут работает. Проверяю, есть ли более быстрый и стабильный вариант.")
+				}
+			}
+			if compareUntil > 0 && cursor >= compareUntil {
 				return results
 			}
 		}

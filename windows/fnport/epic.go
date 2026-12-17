@@ -28,7 +28,7 @@ var epicProbes = []epicProbe{
 	{"вход", "account-public-service-prod.ol.epicgames.com", "/account/api/oauth/verify"},
 	{"сервисы Fortnite", "fortnite-public-service-prod11.ol.epicgames.com", "/fortnite/api/version"},
 	// a page well past 16 KB: the TSPU stops foreign HTTPS at about that much
-	{"загрузка", "www.epicgames.com", "/"},
+	{"сайт Epic", "www.epicgames.com", "/"},
 	// what "Play" needs besides the game server: AWS in the US
 	{"подбор матчей", "fortnite-matchmaking-public-service-live-eu.ol.epicgames.com", "/"},
 	{"пати", "party-service-prod.ol.epicgames.com", "/"},
@@ -101,7 +101,7 @@ func fetchVia(p epicProbe, ip netip.Addr, dial func(context.Context, netip.AddrP
 // checkEpic: the services directly and, with a tunnel, through WARP: whether WARP helps where
 // directly they freeze, and whether it works at all
 func checkEpic(k *checker, w *warpTunnel, path string) (direct, warp []epicResult) {
-	k.say("Сервисы Epic %s (вход, сервисы Fortnite, загрузка, подбор матчей, пати, чат)…", path)
+	k.say("Сервисы Epic %s (вход, сервисы Fortnite, сайт Epic, подбор матчей, пати, чат)…", path)
 	ips := make([]netip.Addr, len(epicProbes))
 	for i, p := range epicProbes {
 		r := epicResult{Label: p.Label, State: "dns"}
