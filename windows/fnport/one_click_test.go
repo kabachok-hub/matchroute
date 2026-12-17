@@ -45,7 +45,7 @@ func TestOneClickSearch(t *testing.T) {
 		}
 		return vpnEvalResult{RequiredOK: true, UDP: tunnelUDPReport{DNSUDPOnly: true}}
 	})
-	if fmt.Sprint(rounds) != "[1 2 3]" || len(result) != 1 || !result[0].UDP.OK {
+	if fmt.Sprint(rounds) != "[2 3 4]" || len(result) != 1 || !result[0].UDP.OK {
 		t.Fatal(rounds, result)
 	}
 	ctx, cancel := context.WithCancel(context.Background())

@@ -126,8 +126,21 @@ func (v *view) matchNoticeCard(gtx C) D {
 	c.mu.Lock()
 	on, m, i := c.st == stateOn, c.match, c.incident
 	tcp := c.tcp
+	health := c.health
 	c.mu.Unlock()
 	title, body := matchNotice(on, m, i, gtx.Now)
+	if on && m.phase == silentMatch {
+		body = "В " + m.at.Local().Format("15:04:05") + " игровые пакеты уходили без ответа. Вернитесь в лобби и нажмите «Решить проблему»."
+		if health.route == "напрямую" {
+			body += " Проверим игру через ВПН."
+		} else {
+			body += " Проверим другой маршрут."
+		}
+	}
+	if on && m.phase == confirmedMatch && health.stalls > 0 && health.lossAt.After(m.at) && health.lastReply.After(health.lossAt) {
+		title = "Ответы сервера возобновились"
+		body = fmt.Sprintf("За это подключение было пауз без ответа: %d. Если игра зависает, повторите настройку из лобби.", health.stalls)
+	}
 	if on && m.phase == waitingMatch && tcp != nil && tcp.warpWait.Load() && tcp.warp.Load() == nil {
 		title, body = "WARP подключается", "Дождитесь подключения, затем запустите поиск матча в Fortnite."
 	}

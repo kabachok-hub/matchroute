@@ -7,6 +7,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"time"
 
 	"github.com/YUNGSLXRD/fnport/windows/internal/qos"
@@ -235,6 +236,7 @@ func (c *controller) watchMatch(e *engine, started time.Time, stop <-chan struct
 	var cursor matchLogCursor
 	var current matchEvent
 	var silence matchSilence
+	var savedAt time.Time
 	for {
 		select {
 		case <-stop:
@@ -246,6 +248,9 @@ func (c *controller) watchMatch(e *engine, started time.Time, stop <-chan struct
 					next = current
 				}
 				if !next.at.Equal(current.at) || next.phase != current.phase || next.code != current.code || next.detail != current.detail {
+					if !next.at.Equal(current.at) {
+						silence = matchSilence{}
+					}
 					current = next
 					changed = true
 				}
@@ -263,26 +268,34 @@ func (c *controller) watchMatch(e *engine, started time.Time, stop <-chan struct
 			if silence.showing != silence.wasShowing {
 				changed = true
 			}
-			if !changed {
-				continue
+			save := display.phase == confirmedMatch && !savedAt.Equal(display.at) && silence.stable(now)
+			if save {
+				savedAt = display.at
 			}
 			c.mu.Lock()
 			if c.eng != e || c.st != stateOn {
 				c.mu.Unlock()
 				return
 			}
+			c.health.sample(silence, now)
+			if !changed && !save {
+				c.mu.Unlock()
+				continue
+			}
 			c.match = display
 			node := gameRouteID(c.set)
 			if display.repair {
 				c.failedRoutes = noteFailed(c.failedRoutes, e.sessionNetwork, node, now)
 			}
-			if display.phase == confirmedMatch {
+			if save {
 				delete(c.failedRoutes, routeKey{e.sessionNetwork, node})
 			}
 			c.mu.Unlock()
-			c.recordIncident(e, display)
+			if changed {
+				c.recordIncident(e, display)
+			}
 			changes.Add(1)
-			if display.phase == confirmedMatch {
+			if save {
 				if err := c.saveConfirmed(e); err != nil {
 					logf("Не удалось сохранить рабочий профиль матча")
 				}
@@ -355,16 +368,28 @@ type repairKey struct{}
 type repairPlan struct {
 	failed map[string]bool
 	prior  *checkResult
+	recent map[routeKey]time.Time
 }
 
 func (c *controller) repairPlan(now time.Time) repairPlan {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	var plan repairPlan
-	if c.st != stateOn || c.eng == nil || !c.match.repair {
+	if c.st != stateOn || c.eng == nil {
+		for key, until := range c.failedRoutes {
+			if key.network != "" && now.Before(until) {
+				if plan.recent == nil {
+					plan.recent = make(map[routeKey]time.Time)
+				}
+				plan.recent[key] = until
+			}
+		}
 		return plan
 	}
-	plan.failed = map[string]bool{gameRouteID(c.set): true}
+	plan.failed = map[string]bool{}
+	if c.match.repair {
+		plan.failed[gameRouteID(c.set)] = true
+	}
 	for key, until := range c.failedRoutes {
 		if key.network == c.eng.sessionNetwork && now.Before(until) {
 			plan.failed[key.node] = true
@@ -387,48 +412,81 @@ func (p repairPlan) candidates(list []profileCheckCandidate) []profileCheckCandi
 
 // A silent flow is a reason to offer a retry, never proof of a matchmaking error.
 type matchSilence struct {
-	since               time.Time
-	key                 flowKey
-	sent                int64
-	showing, wasShowing bool
+	since, healthy, lastReply time.Time
+	key                       flowKey
+	sent, received, baseline  int64
+	showing, wasShowing       bool
+	warningAt                 time.Time
+	unstable                  bool
 }
 
+func (s *matchSilence) stable(now time.Time) bool {
+	return !s.unstable && !s.healthy.IsZero() && now.Sub(s.healthy) >= 45*time.Second && now.Sub(s.lastReply) < 4*time.Second
+}
+
+// Use the busiest recent match stream, never the control channel.
+// A server named by Fortnite may be outside the configured game ranges.
+func matchStream(k flowKey, f *uflow, event matchEvent) bool {
+	port := k.dst.Port()
+	if port >= 15000 && port <= 15999 {
+		return false
+	}
+	return f.match || (port >= 9000 && port <= 9999 && slices.Contains(event.peers, k.dst))
+}
 func (s *matchSilence) observe(e *engine, event matchEvent, now time.Time) matchEvent {
 	s.wasShowing = s.showing
-	s.showing = false
-	if event.phase == failedMatch || event.phase == confirmedMatch {
-		s.since = time.Time{}
+	if event.phase == failedMatch {
+		*s = matchSilence{}
 		return event
 	}
-	e.mu.Lock()
-	defer e.mu.Unlock()
 	var key flowKey
-	var sent int64
+	var sent, received int64
+	var reply time.Time
+	e.mu.Lock()
 	for k, f := range e.flows {
-		if !f.match {
+		if !matchStream(k, f, event) {
 			continue
 		}
 		f.mu.Lock()
-		last, reply := f.last, f.lastGameReply
+		last, r := f.last, f.lastGameReply
 		f.mu.Unlock()
-		if now.Sub(reply) < 6*time.Second {
+		n := f.totalOut.Load()
+		if now.Sub(last) < 4*time.Second && n > sent {
+			sent, key, received, reply = n, k, f.totalIn.Load(), r
+		}
+	}
+	e.mu.Unlock()
+	if sent == 0 {
+		s.healthy = time.Time{}
+		s.since = time.Time{}
+	} else {
+		if key != s.key || sent < s.sent || received < s.received {
+			s.healthy, s.since = time.Time{}, time.Time{}
+		}
+		s.key, s.sent, s.received, s.lastReply = key, sent, received, reply
+		if !reply.IsZero() && now.Sub(reply) < 4*time.Second {
 			s.since = time.Time{}
+			if s.healthy.IsZero() {
+				s.healthy = now
+			}
+			s.showing = false
 			return event
 		}
-		if n := f.totalOut.Load(); n > sent && now.Sub(last) < 4*time.Second {
-			sent, key = n, k
+		s.healthy = time.Time{}
+		if s.since.IsZero() {
+			s.since, s.baseline = now, sent
+			if !reply.IsZero() && now.Sub(reply) < 8*time.Second {
+				s.since = reply
+			}
+		}
+		if !s.showing && now.Sub(s.since) >= 8*time.Second && sent-s.baseline >= 25 {
+			s.showing, s.unstable, s.warningAt = true, true, now
 		}
 	}
-	if sent == 0 {
-		s.since = time.Time{}
-		return event
+	// Keep the repair action available after returning to the lobby.
+	if s.showing && (sent > 0 || now.Sub(s.warningAt) < 15*time.Minute) {
+		return matchEvent{phase: silentMatch, repair: true, at: s.warningAt, peers: event.peers}
 	}
-	if s.since.IsZero() || key != s.key || sent < s.sent {
-		s.key, s.sent, s.since = key, sent, now
-	}
-	if now.Sub(s.since) >= 8*time.Second && sent-s.sent >= 25 {
-		s.showing = true
-		return matchEvent{phase: silentMatch, repair: true, at: s.since}
-	}
+	s.showing = false
 	return event
 }

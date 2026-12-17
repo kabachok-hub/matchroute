@@ -141,6 +141,7 @@ type view struct {
 	pingNow             widget.Clickable
 	connProbe           widget.Clickable
 	autoPingConnections bool
+	copyShort           widget.Clickable
 	copyReport          widget.Clickable
 	openIssue           widget.Clickable
 	reportMsg           string
@@ -1499,8 +1500,12 @@ func (v *view) settingsTab(gtx C) D {
 		v.check.start(v.ctl.settings())
 		v.reportMsg, v.checkMsg = "", ""
 	}
+	if v.copyShort.Clicked(gtx) && v.reportDone == nil {
+		gtx.Execute(clipboard.WriteCmd{Type: "application/text", Data: io.NopCloser(strings.NewReader(v.ctl.shortReport()))})
+		v.reportMsg = "Короткий отчёт скопирован. Вставьте его в чат."
+	}
 	if v.copyReport.Clicked(gtx) && v.reportDone == nil {
-		now, report := time.Now(), v.ctl.report(res)
+		now, report := time.Now(), v.ctl.report(res)+"\n"+v.ctl.shortReport()+"\n"
 		if event := v.ctl.matchState(); event.phase != waitingMatch {
 			report += event.description() + "\n"
 		}
@@ -2112,6 +2117,9 @@ func (v *view) autoSetupCard(gtx C, compact, manualExpanded bool) D {
 		}
 
 		if !compact {
+			kids = append(kids, vspace(10), layout.Rigid(func(gtx C) D {
+				return v.smallButton(gtx, &v.copyShort, "Скопировать короткий отчёт для чата", v.reportDone == nil)
+			}))
 			manualLabel := "Ручная проверка и диагностика ▾"
 			if v.manualChecksOpen {
 				manualLabel = "Скрыть ручную проверку ▴"

@@ -154,7 +154,7 @@ func (p routeProfile) label() string {
 func (c *controller) liveGameStatus(now time.Time) (string, bool) {
 	c.mu.Lock()
 	e, tcp := c.eng, c.tcp
-	phase := c.match.phase
+	event := c.match
 	c.mu.Unlock()
 	if tcp != nil && tcp.warpWait.Load() && tcp.warp.Load() == nil {
 		return "WARP подключается · ожидаем туннель", false
@@ -164,8 +164,8 @@ func (c *controller) liveGameStatus(now time.Time) (string, bool) {
 	}
 	e.mu.Lock()
 	var active []*uflow
-	for _, f := range e.flows {
-		if f.match {
+	for k, f := range e.flows {
+		if matchStream(k, f, event) {
 			active = append(active, f)
 		}
 	}
@@ -184,7 +184,7 @@ func (c *controller) liveGameStatus(now time.Time) (string, bool) {
 		f.mu.Unlock()
 	}
 	if sent == 0 {
-		if phase == confirmedMatch || phase == previousMatch {
+		if event.phase == confirmedMatch || event.phase == previousMatch || event.phase == silentMatch {
 			return "", false
 		}
 		return "Матч · игровой обмен пока не обнаружен", false

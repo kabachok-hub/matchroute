@@ -453,9 +453,18 @@ func runAutoSetup(ctx context.Context, k *checker, cur settings, wasOn bool, dep
 		network = ""
 	}
 	var warpRegErr error
+	if len(plan.recent) > 0 {
+		plan.failed = make(map[string]bool)
+		for key, until := range plan.recent {
+			if network == key.network && time.Now().Before(until) {
+				plan.failed[key.node] = true
+			}
+		}
+	}
 
 	if plan.failed["direct"] {
-		directGamePct, directGameNote = 0, "напрямую вход в матч не удался"
+		progress("Проверяю ВПН", "После сбоя прямой маршрут временно исключён из подбора.")
+		directGamePct, directGameNote = 0, "недавний сбой на прямом маршруте"
 	}
 	needVPN := directGamePct < 70 || len(directSvc.Blocked) > 0
 	if needVPN && ctx.Err() == nil {
@@ -1179,7 +1188,7 @@ func decideAutoSetupPlan(base settings, directPingMs int, prov *checkResult, dir
 		res.Success = true
 		res.ChosenMode = "direct"
 		res.ReadyPct = directGamePct
-		res.Headline = fmt.Sprintf("Готовность: %d%% — прямой режим без ВПН (минимальный пинг)", directGamePct)
+		res.Headline = "Игра напрямую · проверка сети пройдена"
 		res.SummaryLines = append(res.SummaryLines, "Режим: прямая игра без ВПН («"+fakeDesc+"»).")
 		if directGamePct < 90 {
 			res.ActionHint = "Роутер или провайдер меняет порт — если в матч не пустит, добавьте ВПН в «Подключениях»."
@@ -1277,7 +1286,7 @@ func decideAutoSetupPlan(base settings, directPingMs int, prov *checkResult, dir
 			if directPingMs == 0 {
 				res.SummaryLines[len(res.SummaryLines)-1] = fmt.Sprintf("Режим: игра напрямую (%s), выбранные сервисы — через «%s».", fakeDesc, vpnBest.Candidate.label)
 			}
-			res.Headline = fmt.Sprintf("Готовность: %d%% — игра напрямую, сервисы через %s", res.ReadyPct, vpnBest.Candidate.label)
+			res.Headline = fmt.Sprintf("Игра напрямую · сервисы через %s", vpnBest.Candidate.label)
 			if missing {
 				res.Headline = "Игра напрямую · часть сайтов недоступна"
 				res.ActionHint = "Для недоступных сервисов можно добавить другое подключение."
@@ -1313,7 +1322,7 @@ func decideAutoSetupPlan(base settings, directPingMs int, prov *checkResult, dir
 		res.OfferDirectGame = directGamePct >= 40
 		res.SummaryLines = append(res.SummaryLines, vpnSummaryLine(*vpnBest))
 		res.SummaryLines = append(res.SummaryLines, fmt.Sprintf("Режим: «Всё в ВПН + обход РФ» через «%s» (.ru, банки и VK открываются напрямую).", vpnBest.Candidate.label))
-		res.Headline = fmt.Sprintf("Готовность: %d%% — игровой UDP проверен через %s", res.ReadyPct, vpnBest.Candidate.label)
+		res.Headline = fmt.Sprintf("Проверка игрового UDP пройдена через %s", vpnBest.Candidate.label)
 		if vpnBest.UDP.LossPct >= 15 || res.VPNPingMs >= 130 {
 			res.ActionHint = "ВПН работает, но задержка повышена. Если у вас есть свой быстрый ключ VLESS/AWG — добавьте его в «Подключениях»."
 		} else {
@@ -1336,7 +1345,7 @@ func decideAutoSetupPlan(base settings, directPingMs int, prov *checkResult, dir
 			whyVPN = vpnBest.ConnectErr
 		}
 		res.SummaryLines = append(res.SummaryLines, "ВПН для сервисов не подключился: "+whyVPN+".")
-		res.Headline = fmt.Sprintf("Готовность: %d%% — часть сервисов недоступна", res.ReadyPct)
+		res.Headline = "Часть сервисов недоступна"
 		res.ActionHint = "Матчи напрямую могут работать, но для Epic/YouTube/Discord добавьте свой ключ VLESS или AmneziaWG во вкладке «Подключения»."
 		return res, &next
 	}
@@ -1353,7 +1362,7 @@ func decideAutoSetupPlan(base settings, directPingMs int, prov *checkResult, dir
 	} else if vpnBest != nil && vpnBest.FailedService != "" {
 		res.SummaryLines = append(res.SummaryLines, fmt.Sprintf("ВПН «%s» не открыл %s.", vpnBest.Candidate.label, vpnBest.FailedService))
 	}
-	res.Headline = fmt.Sprintf("Готовность: %d%% — рабочий маршрут не найден", res.ReadyPct)
+	res.Headline = "Рабочий маршрут не найден"
 	res.ActionHint = "Добавьте рабочий ключ VLESS, Hysteria 2 или AmneziaWG во вкладке «Подключения» и повторите автонастройку."
 	return res, nil
 }

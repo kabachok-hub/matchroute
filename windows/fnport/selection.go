@@ -30,11 +30,11 @@ type searchPlan struct {
 func (m searchMode) plan() searchPlan {
 	switch m {
 	case extendedSearch:
-		return searchPlan{16, 2, 3, 9 * time.Minute}
+		return searchPlan{16, 3, 3, 9 * time.Minute}
 	case deepSearch:
-		return searchPlan{32, 3, 4, 12 * time.Minute}
+		return searchPlan{32, 4, 4, 12 * time.Minute}
 	}
-	return searchPlan{9, 1, 2, 6 * time.Minute}
+	return searchPlan{9, 2, 2, 6 * time.Minute}
 }
 func modeFor(ctx context.Context) searchMode { m, _ := ctx.Value(searchKey{}).(searchMode); return m }
 
@@ -75,6 +75,9 @@ func probeSeries(ctx context.Context, c net.Conn, rounds int) tunnelUDPReport {
 		}
 		r := probeUDPConn(ctx, c)
 		sum = mergeSeries(sum, r)
+		if ctx.Err() != nil {
+			sum.OK = false
+		}
 		if !sum.OK {
 			break
 		}
