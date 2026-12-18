@@ -157,7 +157,10 @@ func flowOf(e *engine, cport uint16, dst netip.AddrPort) *uflow {
 func TestGameFlowGetsGoodPort(t *testing.T) {
 	srv := startGameServer(t, 15123)
 	dev := newChanDev()
-	e := newEngine(testConfig(), dev, clientIP, nil)
+	cfg := testConfig()
+	// Production batch=2 can exhaust the 5 s queue window on all-odd random ports (before TTL search runs).
+	cfg.batch = 6
+	e := newEngine(cfg, dev, clientIP, nil)
 	defer e.close()
 	go e.run()
 
