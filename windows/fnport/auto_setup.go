@@ -670,7 +670,7 @@ func runAutoSetup(ctx context.Context, k *checker, cur settings, wasOn bool, dep
 		res.ActionHint = "Сервисы Epic пойдут через выбранный узел. Игра остаётся напрямую. Повторите вход в матч."
 	}
 	if res.Success && ((res.ChosenMode == "direct" || res.ChosenMode == "hybrid") && directPingMs >= 90 || res.VPNUsed && res.ChosenMode != "hybrid" && res.VPNPingMs >= 90) {
-		res.ActionHint += " В Fortnite проверьте регион подбора игроков «Авто». Пинг в матче зависит от выбранного сервера."
+		res.ActionHint += " Регион подбора появится на «Обзоре», когда Fortnite сообщит его."
 	}
 	for _, service := range epicDirect {
 		if service.State != "ok" {

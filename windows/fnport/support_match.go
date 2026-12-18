@@ -11,6 +11,7 @@ import (
 )
 
 type matchRegistration struct {
+	info         support.RegionInfo
 	at           time.Time
 	mode, region string
 }
@@ -44,8 +45,7 @@ func (m *matchRegistration) read(data []byte, since, now time.Time) {
 			return strings.TrimSpace(string(v))
 		}
 		region := strings.ToUpper(field("Region"))
-		switch region {
-		case "EU", "NAE", "NAW", "NAC", "OCE", "BR", "ASIA", "ME", "AUTO":
+		if support.RegionName(region) != "" {
 			m.region = region
 		}
 		code := strings.ToLower(field("LinkCode"))
@@ -88,7 +88,15 @@ func (c *controller) addDiagnostics(s *support.Report, now time.Time) {
 	default:
 		s.LogState = "читается"
 	}
+	if !l.unavailable && l.previous != nil && !c.networkChanged && now.Sub(l.modified) <= 2*time.Minute {
+		info := l.regions.current(now)
+		if info != (support.RegionInfo{}) {
+			s.CurrentRegion = &info
+		}
+	}
 	if c.eng != nil && c.eng.trial != nil {
+		s.RelayOut = c.eng.trial.sent.Load()
+		s.RelayIn = c.eng.trial.received.Load()
 		if pick := c.eng.trial.pick.Load(); pick != nil {
 			s.Selection = pick.diagnostics
 		}
@@ -101,6 +109,12 @@ func diagnosticText(s support.Report) string {
 	}
 	if s.NetworkChanged {
 		b.WriteString(" · сеть изменилась")
+	}
+	if s.CurrentRegion != nil {
+		b.WriteString("\n" + regionSummary(*s.CurrentRegion))
+	}
+	if s.Selection != nil || s.RelayOut+s.RelayIn > 0 {
+		fmt.Fprintf(&b, "\nИгровые пакеты MASQUE за подключение · исх/вх %d/%d", s.RelayOut, s.RelayIn)
 	}
 	if sel := s.Selection; sel != nil {
 		b.WriteString("\nПроверки UDP при выборе маршрута. Это замеры до тестовых узлов, а не пинг матча.")

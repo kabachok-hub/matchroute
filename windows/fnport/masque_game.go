@@ -74,7 +74,7 @@ func (g *gameTrial) summary() string {
 		return fmt.Sprintf("MASQUE · резервный маршрут или ошибка. Через MASQUE отправлено %d, получено %d.", g.sent.Load(), g.received.Load())
 	}
 	if g.sent.Load() == 0 {
-		return "MASQUE · ожидаю игровой трафик. Войдите в матч."
+		return "MASQUE выбран · игровые пакеты через него пока не зафиксированы."
 	}
 	return fmt.Sprintf("MASQUE за запуск · отправлено %d, получено %d.", g.sent.Load(), g.received.Load())
 }

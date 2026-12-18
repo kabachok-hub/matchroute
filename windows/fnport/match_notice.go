@@ -153,6 +153,7 @@ func (v *view) matchNoticeCard(gtx C) D {
 	health := c.health
 	assets := c.content
 	guide := c.guide
+	cursor := c.watchCursor
 	c.mu.Unlock()
 	title, body := matchNotice(on, m, i, gtx.Now)
 	title, body = v.guideText(gtx.Now, on, m, guide, title, body)
@@ -177,7 +178,7 @@ func (v *view) matchNoticeCard(gtx C) D {
 			body = stats
 			if health.quality.hasPing && health.quality.ping >= 90 {
 				title = "Повышенный пинг по итогам этапа"
-				body += " Проверьте регион «Авто» в Fortnite. В лобби можно нажать «Проверить другой маршрут»."
+				body += " В лобби можно нажать «Проверить другой маршрут»."
 			}
 		}
 	}
@@ -185,6 +186,11 @@ func (v *view) matchNoticeCard(gtx C) D {
 		title, body = "WARP подключается", "Дождитесь подключения, затем запустите поиск матча в Fortnite."
 	}
 	snap, _ := v.check.autoState()
+	if on && !c.changedNetwork() {
+		if hint := regionHint(cursor, m, health, gtx.Now); hint != "" {
+			body += "\n" + hint
+		}
+	}
 	if on && c.changedNetwork() {
 		title, body = "Сеть изменилась", "В лобби нажмите «Настроить для новой сети». Во время матча подключение не переключается."
 	}

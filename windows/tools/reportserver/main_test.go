@@ -13,8 +13,8 @@ import (
 
 func TestExpandedReceiver(t *testing.T) {
 	s := receiver{dir: t.TempDir()}
-	good := `{"Version":"v0.10.1","LogState":"читается","Selection":{"Relay":"проверен","Masque":{"Sent":30,"Received":29}},"Events":[{"Attempt":1,"Mode":"КБ","Region":"EU","Stage":"Ошибка входа","FailedAt":"переход в игру","Route":"MASQUE","Evidence":"UDP не замечен","Repair":true}]}`
-	for _, token := range []string{"", "КБ", "EU", "переход в игру", "проверен", "UDP не замечен"} {
+	good := `{"Version":"v0.10.2","CurrentRegion":{"UserRegion":"AUTO","PartyRegion":"NA","BestRegion":"ME"},"RelayIn":11,"RelayOut":9,"LogState":"читается","Selection":{"Relay":"проверен","Masque":{"Sent":30,"Received":29}},"Events":[{"Attempt":1,"Site":"DE","Mode":"КБ","Region":"EU","Stage":"Ошибка входа","FailedAt":"переход в игру","Route":"MASQUE","Evidence":"UDP не замечен","Repair":true}]}`
+	for _, token := range []string{"", "AUTO", "DE", "ME", "NA", "КБ", "EU", "переход в игру", "проверен", "UDP не замечен"} {
 		body := good
 		want := 201
 		if token != "" {

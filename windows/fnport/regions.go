@@ -1,0 +1,157 @@
+package main
+
+import (
+	"bytes"
+	"regexp"
+	"strings"
+	"time"
+
+	"github.com/YUNGSLXRD/fnport/windows/internal/support"
+)
+
+// Settings, party matchmaking, a registration and a seat assignment are
+// independent observations. A selected EU region does not prove manual mode.
+type regionLog struct {
+	info                                support.RegionInfo
+	userAt, partyAt, bestAt, assignedAt time.Time
+}
+
+var partyRegionLine = regexp.MustCompile("^LogParty: Verbose: previous party matchmaking regionID '[^']*' is now '([^']*)'")
+var bestRegionLine = regexp.MustCompile("^LogQos: .*OnQosEvaluationComplete.*Best region is '([^']*)'")
+var assignedSite = regexp.MustCompile("Matchmaking:SubRegion:([A-Za-z0-9]+)[, ]")
+
+func regionCode(v string) string {
+	c := strings.ToUpper(strings.TrimSpace(v))
+	if support.RegionName(c) == "" {
+		return ""
+	}
+	return c
+}
+
+func (r regionLog) current(now time.Time) support.RegionInfo {
+	info := r.info
+	if now.Sub(r.bestAt) > 15*time.Minute {
+		info.BestRegion = ""
+	}
+	if now.Sub(r.partyAt) > 30*time.Minute {
+		info.PartyRegion = ""
+	}
+	if now.Sub(r.userAt) > 30*time.Minute {
+		info.UserRegion = ""
+	}
+	return info
+}
+
+// Logs are read with overlap. Snapshot the profile at registration only once,
+// even when later settings changes and a match arrive in the same read.
+func (r *regionLog) read(data []byte, reg *matchRegistration, since, now time.Time) {
+	for line := range bytes.Lines(data) {
+		if len(line) < 30 || len(line) > 65536 || line[0] != '[' {
+			continue
+		}
+		_, msg, ok := bytes.Cut(line[26:], []byte("]"))
+		if !ok || !bytes.HasPrefix(msg, []byte("Log")) {
+			continue
+		}
+		const user = "LogFortSettings: Display: Region User:"
+		if !bytes.HasPrefix(msg, []byte(user)) && !bytes.HasPrefix(msg, []byte("LogParty: Verbose: previous party matchmaking regionID")) && !bytes.HasPrefix(msg, []byte("LogQos:")) && !bytes.HasPrefix(msg, []byte("LogMatchmaking: [MatchmakingClient:")) {
+			continue
+		}
+		at := fortniteTime(line)
+		if at.IsZero() || at.Before(since) || at.After(now.Add(2*time.Second)) {
+			continue
+		}
+		switch {
+		case bytes.HasPrefix(msg, []byte(user)) && at.After(r.userAt):
+			r.info.UserRegion = regionCode(string(msg[len(user):]))
+			r.userAt = at
+		case bytes.HasPrefix(msg, []byte("LogParty:")) && at.After(r.partyAt):
+			if m := partyRegionLine.FindSubmatch(msg); m != nil {
+				r.info.PartyRegion = regionCode(string(m[1]))
+				r.partyAt = at
+			}
+		case bytes.HasPrefix(msg, []byte("LogQos:")) && at.After(r.bestAt):
+			if m := bestRegionLine.FindSubmatch(msg); m != nil {
+				code := regionCode(string(m[1]))
+				if code == "AUTO" {
+					code = ""
+				}
+				r.info.BestRegion = code
+				r.bestAt = at
+			}
+		case at.Equal(reg.at) && bytes.Contains(msg, []byte("][register]")):
+			if !r.userAt.After(at) && !r.partyAt.After(at) && !r.bestAt.After(at) && reg.info.Site == "" {
+				reg.info = r.current(at)
+			}
+		case !reg.at.IsZero() && !at.Before(reg.at) && at.After(r.assignedAt) && bytes.Contains(msg, []byte("][client_match_assigned]")):
+			r.assignedAt = at
+			reg.info.Site = ""
+			if m := assignedSite.FindSubmatch(msg); m != nil && support.KnownSite(string(m[1])) {
+				reg.info.Site = string(m[1])
+			}
+		}
+	}
+}
+
+func regionSummary(info support.RegionInfo) string {
+	var labels []string
+	if info.UserRegion != "" {
+		labels = append(labels, "Регион Fortnite — "+support.RegionName(info.UserRegion))
+	}
+	if info.PartyRegion != "" {
+		labels = append(labels, "группа — "+support.RegionName(info.PartyRegion))
+	}
+	if info.Site != "" {
+		labels = append(labels, "площадка "+info.Site)
+	}
+	if info.BestRegion != "" {
+		labels = append(labels, "по тесту Fortnite — "+support.RegionName(info.BestRegion))
+	}
+	return strings.Join(labels, " · ")
+}
+
+func regionHint(l matchLogCursor, m matchEvent, h matchHealth, now time.Time) string {
+	if l.unavailable || l.previous == nil || now.Sub(l.modified) > 2*time.Minute {
+		return ""
+	}
+	info := l.regions.current(now)
+	reg := l.registration
+	best := info.BestRegion
+	info.BestRegion = ""
+	if info.PartyRegion == info.UserRegion {
+		info.PartyRegion = ""
+	}
+	label := regionSummary(info)
+	if reg.at.IsZero() || now.Sub(reg.at) > 30*time.Minute {
+		if label == "" && best != "" {
+			return "По тесту Fortnite быстрее всего — " + support.RegionName(best) + ". Регион подбора уточним при поиске."
+		}
+		return label
+	}
+	var parts []string
+	if label != "" {
+		parts = append(parts, label)
+	}
+	if reg.region != "" {
+		prefix := "Подбор"
+		if m.phase == returnedMatch || m.phase == failedMatch || m.phase == waitingMatch {
+			prefix = "Последний подбор"
+		}
+		if reg.region == "AUTO" {
+			prefix += " (запрос)"
+		}
+		parts = append(parts, prefix+" — "+support.RegionName(reg.region))
+	}
+	if reg.info.Site != "" {
+		parts = append(parts, "площадка "+reg.info.Site)
+	}
+	result := strings.Join(parts, " · ")
+	if reg.region == "" || reg.region == "AUTO" || l.regions.userAt.After(reg.at) && info.UserRegion != "" && info.UserRegion != "AUTO" && info.UserRegion != reg.region {
+		return result
+	}
+	high := m.entered() && h.quality.hasPing && h.quality.ping >= 90 && !h.quality.at.Before(reg.at)
+	if (high || m.repair && !m.at.Before(reg.at)) && best != "" && best != reg.region && !strings.HasPrefix(reg.region, best) && !strings.HasPrefix(best, reg.region) {
+		result += "\nПо тесту Fortnite быстрее регион «" + support.RegionName(best) + "». В лобби попробуйте его в настройках подбора."
+	}
+	return result
+}

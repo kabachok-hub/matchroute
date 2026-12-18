@@ -207,6 +207,7 @@ func (e *engine) confirmsTravel(m matchEvent, now time.Time) bool {
 
 type matchLogCursor struct {
 	registration matchRegistration
+	regions      regionLog
 	unavailable  bool
 	incomplete   bool
 	guide        gameGuide
@@ -261,11 +262,25 @@ func (l *matchLogCursor) read(path string, since, now time.Time) (matchEvent, bo
 	event := latestMatchEvent(data, cutoff, now)
 	if reset {
 		l.registration = matchRegistration{}
+		l.regions = regionLog{}
 		l.quality = phaseQuality{}
 		l.content = contentHealth{}
 		l.guide = gameGuide{}
 	}
+	// A player can enable MatchRoute in the lobby after the initial QoS
+	// results have scrolled out of the usual log tail. Only recover region
+	// hints from the older prefix. Never revive an old matchmaking attempt.
+	if first && stat.Size() > length && !stat.ModTime().Before(cutoff) {
+		end := stat.Size() - length
+		prefix := make([]byte, min(end, int64(12<<20)))
+		if _, err := f.ReadAt(prefix, end-int64(len(prefix))); err == nil {
+			if n := bytes.LastIndexByte(prefix, '\n'); n >= 0 {
+				l.regions.read(prefix[:n+1], &l.registration, cutoff, now)
+			}
+		}
+	}
 	l.registration.read(data, since, now)
+	l.regions.read(data, &l.registration, cutoff, now)
 	l.guide.read(data, since, now)
 	if !first || l.modified.After(since) {
 		l.guide.logAt = now
@@ -380,7 +395,7 @@ func (c *controller) watchMatch(e *engine, started time.Time, stop <-chan struct
 			if save {
 				savedAt = display.at
 			}
-			if c.guide.phaseAt != cursor.guide.phaseAt || c.guide.logAt.IsZero() != cursor.guide.logAt.IsZero() {
+			if c.watchCursor.regions != cursor.regions || c.watchCursor.registration != cursor.registration || c.watchCursor.unavailable != cursor.unavailable || c.guide.phaseAt != cursor.guide.phaseAt || c.guide.logAt.IsZero() != cursor.guide.logAt.IsZero() {
 				changes.Add(1)
 			}
 			c.guide, c.watchPath, c.watchCursor = cursor.guide, path, cursor

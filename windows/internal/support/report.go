@@ -17,9 +17,12 @@ type Selection struct {
 	Fallback             bool
 }
 type Report struct {
-	Selection                                 *Selection `json:",omitempty"`
-	LogState                                  string     `json:",omitempty"`
-	NetworkChanged                            bool       `json:",omitempty"`
+	CurrentRegion                             *RegionInfo `json:",omitempty"`
+	RelayOut                                  int64       `json:",omitempty"`
+	RelayIn                                   int64       `json:",omitempty"`
+	Selection                                 *Selection  `json:",omitempty"`
+	LogState                                  string      `json:",omitempty"`
+	NetworkChanged                            bool        `json:",omitempty"`
 	Version                                   string
 	Active                                    bool
 	Checked                                   bool
@@ -66,6 +69,7 @@ func KnownFailure(stage string) bool {
 }
 
 type Event struct {
+	RegionInfo
 	FailedAt                               string    `json:",omitempty"`
 	Mode                                   string    `json:",omitempty"`
 	Region                                 string    `json:",omitempty"`
@@ -87,6 +91,9 @@ type Event struct {
 var release = regexp.MustCompile(`^(dev|v?[0-9]{1,3}\.[0-9]{1,3}\.[0-9]{1,3}(-rc[0-9]{1,3})?)$`)
 
 func (r Report) Valid() bool {
+	if r.RelayOut < 0 || r.RelayIn < 0 || (r.CurrentRegion != nil && !r.CurrentRegion.valid()) {
+		return false
+	}
 	if !release.MatchString(r.Version) || len(r.Events) > 16 || len(r.Events) == 0 && !r.Checked || r.LossPct < 0 || r.LossPct > 100 {
 		return false
 	}
@@ -124,9 +131,7 @@ func (r Report) Valid() bool {
 		default:
 			return false
 		}
-		switch e.Region {
-		case "", "EU", "NAE", "NAW", "NAC", "OCE", "BR", "ASIA", "ME", "AUTO":
-		default:
+		if !e.RegionInfo.valid() || (e.Region != "" && RegionName(e.Region) == "") {
 			return false
 		}
 		switch e.Evidence {

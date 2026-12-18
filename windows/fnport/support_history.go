@@ -31,6 +31,10 @@ func (h *supportHistory) observe(now time.Time, m matchEvent, health matchHealth
 		h.lastEvidence = ""
 		h.lastAt = time.Time{}
 	}
+	if !reg.at.IsZero() && reg.at.Equal(h.registration.at) && reg.info != h.registration.info {
+		h.registration.info = reg.info
+		h.lastAt = time.Time{}
+	}
 	if !reg.at.IsZero() && (m.at.IsZero() || m.at.Before(reg.at)) {
 		m = matchEvent{at: reg.at, phase: searchingMatch}
 	}
@@ -100,6 +104,7 @@ func (h *supportHistory) record(now time.Time, m matchEvent, health matchHealth,
 	}
 	e.Evidence, e.Repair = evidence, m.repair
 	if !reg.at.IsZero() {
+		e.RegionInfo = reg.info
 		e.Mode, e.Region, e.Attempt = reg.mode, reg.region, h.attempt
 		e.ElapsedSec = min(86400, max(0, int(now.Sub(reg.at).Seconds())))
 	}
@@ -167,15 +172,18 @@ func formatEvents(events []supportEvent) string {
 	b.WriteString("\nСобытия MatchRoute за последние 30 минут. Время указано до создания отчёта.\n")
 	for _, e := range events {
 		s := e.AgeSec
-		fmt.Fprintf(&b, "−%02d:%02d · %s · %s", s/60, s%60, e.Stage, e.Route)
+		fmt.Fprintf(&b, "−%02d:%02d · %s · выбран маршрут — %s", s/60, s%60, e.Stage, e.Route)
 		if e.Attempt > 0 {
 			fmt.Fprintf(&b, " · попытка %d (+%d с)", e.Attempt, e.ElapsedSec)
 			if e.Mode != "" {
 				b.WriteString(" · " + e.Mode)
 			}
 			if e.Region != "" {
-				b.WriteString(" · " + e.Region)
+				b.WriteString(" · подбор " + e.Region)
 			}
+		}
+		if info := regionSummary(e.RegionInfo); info != "" {
+			b.WriteString(" · " + info)
 		}
 		if e.Evidence != "" {
 			b.WriteString(" · " + e.Evidence)
