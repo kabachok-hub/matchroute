@@ -1527,9 +1527,9 @@ func runWarpSession(ws warpSettings, t *tcpRelay,
 	if ws.servicesOff {
 		logf("WARP подключён через %s: для выбранных сервисов и приложений", w.where())
 	} else if t.always.Load() {
-		logf("WARP подключён через %s. Сервисы Epic сначала через WARP, игра напрямую", w.where())
+		logf("WARP подключён через %s. Сервисы Epic сначала через WARP", w.where())
 	} else {
-		logf("WARP подключён через %s. Сервисы Epic сначала напрямую, WARP при сбое. Игра напрямую", w.where())
+		logf("WARP подключён через %s. Сервисы Epic сначала напрямую, WARP при сбое", w.where())
 	}
 	rememberEndpoint(w)
 	if ex, _ := w.exitInfo.Load().(string); ex != "" {

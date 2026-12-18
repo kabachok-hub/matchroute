@@ -1,16 +1,24 @@
 module github.com/YUNGSLXRD/fnport/windows
 
-go 1.25.0
+go 1.26.0
 
 require (
 	gioui.org v0.10.3
 	github.com/amnezia-vpn/amneziawg-go/v3 v3.1.20261116
+	github.com/quic-go/masque-go v0.6.0
+	github.com/quic-go/quic-go v0.63.0
 	github.com/refraction-networking/utls v1.8.2
-	golang.org/x/net v0.48.0
-	golang.org/x/sys v0.39.0
+	github.com/yosida95/uritemplate/v3 v3.0.2
+	golang.org/x/net v0.56.0
+	golang.org/x/sys v0.47.0
 	golang.zx2c4.com/wireguard v0.0.0-20250521234502-f333402bd9cb
 	golang.zx2c4.com/wireguard/windows v0.5.3
 	gvisor.dev/gvisor v0.0.0-20250606233247-e3c4c4cad86f
+)
+
+require (
+	github.com/dunglas/httpsfv v1.1.0 // indirect
+	github.com/quic-go/qpack v0.6.0 // indirect
 )
 
 require (
@@ -20,10 +28,10 @@ require (
 	github.com/godbus/dbus/v5 v5.2.2 // indirect
 	github.com/google/btree v1.1.3 // indirect
 	github.com/klauspost/compress v1.17.4 // indirect
-	golang.org/x/crypto v0.46.0 // indirect
-	golang.org/x/exp/shiny v0.0.0-20250408133849-7e4ce0ab07d0 // indirect
+	golang.org/x/crypto v0.54.0 // indirect
+	golang.org/x/exp/shiny v0.0.0-20250408133849-7e4ce0ab07d0
 	golang.org/x/image v0.26.0
-	golang.org/x/text v0.32.0 // indirect
+	golang.org/x/text v0.40.0 // indirect
 	golang.org/x/time v0.9.0 // indirect
 	golang.zx2c4.com/wintun v0.0.0-20230126152724-0fa3db229ce2 // indirect
 )

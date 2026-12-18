@@ -209,14 +209,16 @@ func (k *checker) startGuided(ctl *controller, skipConflict bool, guard retryGua
 	}
 	// User explicitly asked for another route after entry. Exclude only
 	// for this search, even if a high ping was not recorded by Fortnite.
-	if !automatic && ctl.matchState().entered() {
+	if !automatic && !ctl.changedNetwork() && ctl.matchState().entered() {
 		if plan.failed == nil {
 			plan.failed = make(map[string]bool)
 		}
-		plan.failed[gameRouteID(ctl.settings())] = true
+		ctl.mu.Lock()
+		plan.failed[ctl.activeGameIDLocked()] = true
+		ctl.mu.Unlock()
 	}
 	k.mu.Lock()
-	cooling := !k.finished.IsZero() && time.Since(k.finished) < checkCooldown
+	cooling := !ctl.changedNetwork() && !k.finished.IsZero() && time.Since(k.finished) < checkCooldown
 	if cooling {
 		plan.prior = k.result
 	}
@@ -231,6 +233,15 @@ func (k *checker) startGuided(ctl *controller, skipConflict bool, guard retryGua
 	}
 	wasOn := st == stateOn
 	cur := ctl.settings()
+	if wasOn && !automatic && len(plan.failed) > 0 {
+		ctl.mu.Lock()
+		if ctl.eng != nil && ctl.eng.trial != nil && !ctl.networkChanged {
+			for id := range plan.failed {
+				ctl.failedRoutes = noteFailed(ctl.failedRoutes, ctl.eng.sessionNetwork, id, time.Now())
+			}
+		}
+		ctl.mu.Unlock()
+	}
 	k.auto.Gen++
 	k.auto.Running = true
 	k.auto.Stage = "Подготовка"
@@ -348,6 +359,24 @@ func (k *checker) startGuided(ctl *controller, skipConflict bool, guard retryGua
 					out.res.ActionHint += " Восстановление не удалось: " + err.Error()
 				} else if wasOn {
 					out.res.ActionHint += " Предыдущий профиль снова включён."
+				} else if saved && !automatic && !skipConflict && ctx.Err() == nil && cur.LastMatch != nil {
+					fallback, ok := recoveryTarget(cur, *out.nextSettings, currentNetwork(cur.Adapter), time.Now(), plan)
+					if ok {
+						progress("Восстановление", "Пробую подключение из последнего успешного матча…")
+						if err = ctl.update(func(s *settings) error { applyAutoSetupTarget(s, fallback); return nil }); err == nil {
+							if err = start(); err == nil {
+								out.nextSettings = &fallback
+								out.res = &autoSetupResult{Success: true, AutoStarted: true, ChosenMode: "recovered", Headline: "Восстановлено подключение из последнего матча", ActionHint: "Проверьте вход в Fortnite. Качество этого маршрута ещё не измерено."}
+							} else if undo := ctl.update(func(s *settings) error { applyAutoSetupTarget(s, cur); s.Warp = cur.Warp; return nil }); undo != nil {
+								out.res.ActionHint += " Не удалось вернуть настройки."
+							}
+						}
+						if err != nil {
+							out.res.ActionHint += " Резервный запуск не удался."
+						}
+					} else {
+						out.res.ActionHint += " Прежние настройки восстановлены."
+					}
 				} else {
 					out.res.ActionHint += " Прежние настройки восстановлены."
 				}
@@ -498,6 +527,16 @@ func runAutoSetup(ctx context.Context, k *checker, cur settings, wasOn bool, dep
 	var bestVPN *vpnEvalResult
 	var tested []vpnEvalResult
 	network := networkID(ifaceInfo)
+	history := readMatches(matchFile())
+	for id, score := range gameScores(history, network, time.Now()) {
+		if score.bad >= 2 && score.bad*2 >= score.n {
+			if plan.slow == nil {
+				plan.slow = map[routeKey]bool{}
+			}
+			plan.slow[routeKey{network, id}] = true
+		}
+	}
+	ctx = context.WithValue(ctx, repairKey{}, plan)
 	if skippedConflict != "" {
 		network = ""
 	}
@@ -554,7 +593,7 @@ func runAutoSetup(ctx context.Context, k *checker, cur settings, wasOn bool, dep
 
 		hints := cur.RouteHints
 		if network != "" {
-			if id := provenHint(readMatches(matchFile()), network, time.Now()); id != "" && !plan.failed[id] {
+			if id := provenHint(history, network, time.Now()); id != "" && !plan.failed[id] && !plan.slow[routeKey{network, id}] {
 				hints = rememberRoute(hints, network, id)
 				progress("История", "Сначала проверяю узел с игровым обменом за последние семь дней")
 			}

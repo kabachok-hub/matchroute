@@ -103,6 +103,12 @@ try {
     Invoke-Go test -count=1 ./fnport
     $app = Join-Path $bundle.FullName 'MatchRoute.exe'
     $ldflags = "-s -w -H windowsgui -X main.version=$Version -X main.devTrace=off"
+    if ($env:MR_RELAY_ADDR -or $env:MR_RELAY_TRUST -or $env:MR_RELAY_TOKEN) {
+        if ($env:MR_RELAY_ADDR -notmatch '^[0-9.]+:[0-9]{1,5}$' -or $env:MR_RELAY_TRUST -notmatch '^[A-Za-z0-9+/]{100,}={0,2}$' -or $env:MR_RELAY_TOKEN -notmatch '^[a-f0-9]{64}$') {
+            throw 'Invalid MASQUE build settings'
+        }
+        $ldflags += " -X main.trialEndpoint=$($env:MR_RELAY_ADDR) -X main.relayTrust=$($env:MR_RELAY_TRUST) -X main.relayBootstrap=$($env:MR_RELAY_TOKEN)"
+    }
     if ($env:WARP_RELAY_URL) { $ldflags += " -X github.com/YUNGSLXRD/fnport/windows/internal/vpn.warpRelayURL=$($env:WARP_RELAY_URL)" }
     if ($env:WARP_RELAY_HOST) { $ldflags += " -X github.com/YUNGSLXRD/fnport/windows/internal/vpn.warpRelayHost=$($env:WARP_RELAY_HOST)" }
     if ($env:WARP_RELAY_ADDR) { $ldflags += " -X github.com/YUNGSLXRD/fnport/windows/internal/vpn.warpRelayAddr=$($env:WARP_RELAY_ADDR)" }

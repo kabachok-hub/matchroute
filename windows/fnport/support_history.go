@@ -48,6 +48,8 @@ func (h *supportHistory) record(now time.Time, m matchEvent, health matchHealth,
 	}
 	e := supportEvent{When: now, Stage: stage, Route: "неизвестно"}
 	switch health.route {
+	case relayPath:
+		e.Route = "через ВПН"
 	case "напрямую", "WARP", "через ВПН":
 		e.Route = health.route
 	}

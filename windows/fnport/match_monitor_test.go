@@ -16,7 +16,7 @@ func TestMatchMonitorLog(t *testing.T) {
 	now := time.Date(2026, 12, 6, 21, 0, 10, 0, time.UTC)
 	since := now.Add(-6 * time.Second)
 	prefix := "[2026.12.06-21.00.07:961][522]LogFortUI: "
-	for label, code := range map[string]string{"Matchmaking Error (#1)": "1", "Ошибка подбора игроков (№5)": "5", "HTTP 405": "", "Matchmaking Error (#405)": "", "token #1": ""} {
+	for label, code := range map[string]string{"ОШИБКА ПОДКЛЮЧЕНИЯ К СЕРВЕРУ (#5)": "5", "Server Connection Error (#5)": "5", "Matchmaking Error (#1)": "1", "Ошибка подбора игроков (№5)": "5", "HTTP 405": "", "Matchmaking Error (#405)": "", "token #1": ""} {
 		m := latestMatchEvent([]byte(prefix+label+"\n"), since, now)
 		if m.code != code || m.repair != (code != "") {
 			t.Errorf("%s %+v", label, m)
@@ -154,5 +154,22 @@ func TestMatchSilence(t *testing.T) {
 	f.lastGameReply = f.last
 	if silence.observe(&e, matchEvent{}, f.last).repair {
 		t.Fatal("stale warning")
+	}
+}
+
+func TestNoEntryOffersManualHelpOnly(t *testing.T) {
+	now := time.Now()
+	e := &engine{}
+	m := matchEvent{phase: joinedSession, at: now.Add(-41 * time.Second)}
+	if e.entryHelp(m, now.Add(-3*time.Second)).repair {
+		t.Fatal("too soon")
+	}
+	h := e.entryHelp(m, now)
+	if !h.canRetry() || h.phase != joinedSession || h.code != "" || !(offerMatchReport(stateOn, false, h, matchHealth{}, contentHealth{}, autoSetupSnapshot{}, now)) {
+		t.Fatal(h)
+	}
+	e.flows = map[flowKey]*uflow{{}: {match: true, last: now}}
+	if e.entryHelp(m, now).repair {
+		t.Fatal("active game")
 	}
 }

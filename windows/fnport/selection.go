@@ -113,6 +113,8 @@ func serviceSummary(r vpnEvalResult) string {
 }
 
 type matchRecord struct {
+	Session       time.Time
+	Ping, Stalls  int
 	Network, Node string
 	When          time.Time
 	Replies       int64
@@ -131,7 +133,13 @@ func saveMatch(path string, r matchRecord) error {
 	if r.Network == "" || r.Node == "" || r.Replies < qos.PassMin {
 		return nil
 	}
-	all := append([]matchRecord{r}, readMatches(path)...)
+	all := []matchRecord{r}
+	for _, old := range readMatches(path) {
+		if !r.Session.IsZero() && old.Network == r.Network && old.Node == r.Node && old.Session.Equal(r.Session) {
+			continue
+		}
+		all = append(all, old)
+	}
 	data, err := json.Marshal(all[:min(24, len(all))])
 	if err != nil {
 		return err
@@ -142,13 +150,46 @@ func saveMatch(path string, r matchRecord) error {
 	}
 	return os.Rename(tmp, path)
 }
-func provenHint(records []matchRecord, network string, now time.Time) string {
+
+type routeScore struct{ sum, n, bad int }
+
+func gameScores(records []matchRecord, network string, now time.Time) map[string]routeScore {
+	scores := map[string]routeScore{}
 	for _, r := range records {
-		if network != "" && r.Network == network && r.Replies >= qos.PassMin && now.Sub(r.When) >= 0 && now.Sub(r.When) < 7*24*time.Hour {
-			return r.Node
+		if network == "" || r.Network != network || r.Node == "" || r.Replies < qos.PassMin || now.Before(r.When) || now.Sub(r.When) >= 7*24*time.Hour {
+			continue
+		}
+		v := scores[r.Node]
+		if v.n >= 5 {
+			continue
+		}
+		ms := r.Ping
+		if ms <= 0 {
+			ms = 85
+		}
+		v.sum += min(ms, 1500) + min(3, max(0, r.Stalls))*100
+		v.n++
+		if ms >= 90 || r.Stalls > 0 {
+			v.bad++
+		}
+		scores[r.Node] = v
+	}
+	return scores
+}
+func provenHint(records []matchRecord, network string, now time.Time) string {
+	scores := gameScores(records, network, now)
+	best, id := 9999, ""
+	for _, r := range records {
+		v := scores[r.Node]
+		if v.n == 0 || r.Network != network || r.Node == "direct" {
+			continue
+		}
+		cost := v.sum/v.n - min(v.n-1, 3)*3
+		if cost < best {
+			best, id = cost, r.Node
 		}
 	}
-	return ""
+	return id
 }
 
 func gameCandidate(s settings) (connectionSettings, bool) {

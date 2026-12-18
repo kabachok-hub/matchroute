@@ -87,6 +87,9 @@ func matchNotice(on bool, m matchEvent, i matchIncident, now time.Time) (string,
 			title := "Не удалось войти в матч"
 			if m.code != "" {
 				title = "Ошибка подбора №" + m.code
+				if m.code == "5" {
+					title = "Ошибка подключения №5"
+				}
 			}
 			if m.repair {
 				return title, m.detail + " Вернитесь в лобби и нажмите «Решить проблему». Подберём другой маршрут."
@@ -97,6 +100,9 @@ func matchNotice(on bool, m matchEvent, i matchIncident, now time.Time) (string,
 		case searchingMatch:
 			return "Идёт подбор матча", "Оставьте MatchRoute включённым. Здесь появится результат подключения."
 		case joinedSession, traveledSession:
+			if m.repair {
+				return "Вход пока не подтверждён", "Если Fortnite показал ошибку №5 и вы в лобби, нажмите «Решить проблему». Если игра ещё загружается, дождитесь входа."
+			}
 			return "Проверяем вход в матч", m.description()
 		}
 	}
@@ -131,7 +137,7 @@ func offerMatchReport(st state, startupFailed bool, m matchEvent, h matchHealth,
 	if st != stateOn {
 		return false
 	}
-	if assets.problem(now) || m.phase == failedMatch || m.phase == silentMatch {
+	if m.pendingEntry() && m.repair || assets.problem(now) || m.phase == failedMatch || m.phase == silentMatch {
 		return true
 	}
 	return m.phase == confirmedMatch && (m.detail != "" || h.stalls > 0 || (h.quality.hasPing && h.quality.ping >= 90 && !h.quality.at.Before(m.at) && now.Sub(h.quality.at) >= 4*time.Second))
@@ -140,6 +146,7 @@ func offerMatchReport(st state, startupFailed bool, m matchEvent, h matchHealth,
 func (v *view) matchNoticeCard(gtx C) D {
 	c := v.ctl
 	c.mu.Lock()
+	eng := c.eng
 	st, startupFailed := c.st, c.err != ""
 	on, m, i := c.st == stateOn, c.match, c.incident
 	tcp := c.tcp
@@ -178,6 +185,9 @@ func (v *view) matchNoticeCard(gtx C) D {
 		title, body = "WARP подключается", "Дождитесь подключения, затем запустите поиск матча в Fortnite."
 	}
 	snap, _ := v.check.autoState()
+	if on && c.changedNetwork() {
+		title, body = "Сеть изменилась", "В лобби нажмите «Настроить для новой сети». Во время матча подключение не переключается."
+	}
 	offer := offerMatchReport(st, startupFailed, m, health, assets, snap, gtx.Now)
 	if offer && !on && startupFailed && (snap.Result == nil || snap.Result.Success) {
 		title, body = "Не удалось подключиться", "Проверьте подключение к интернету и повторите запуск MatchRoute."
@@ -194,6 +204,17 @@ func (v *view) matchNoticeCard(gtx C) D {
 		body += "\n" + assets.summary() + " Если скины или эмоции не появились, проверьте файлы Fortnite в Epic Games Launcher."
 		if m.phase == waitingMatch {
 			title = "Загрузка ресурсов задерживается"
+		}
+	}
+	if relayEnabled() && allowAutoGame(c.settings()) {
+		if !on {
+			body += "\nПри включении сравним маршруты игры. Подождите перед входом в матч."
+		} else if eng != nil && eng.trial != nil {
+			if !m.repair {
+				body += "\n" + eng.trial.status()
+			}
+		} else {
+			body += "\nMASQUE недоступен. Работает обычный маршрут."
 		}
 	}
 	if offer {

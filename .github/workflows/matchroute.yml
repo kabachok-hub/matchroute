@@ -27,6 +27,9 @@ jobs:
         shell: pwsh
         env:
           MATCHROUTE_VERSION_INPUT: ${{ inputs.version }}
+          MR_RELAY_ADDR: ${{ secrets.MR_RELAY_ADDR }}
+          MR_RELAY_TRUST: ${{ secrets.MR_RELAY_TRUST }}
+          MR_RELAY_TOKEN: ${{ secrets.MR_RELAY_TOKEN }}
           WARP_RELAY_URL: ${{ secrets.WARP_RELAY_URL }}
           WARP_RELAY_HOST: ${{ secrets.WARP_RELAY_HOST }}
           WARP_RELAY_ADDR: ${{ secrets.WARP_RELAY_ADDR }}
@@ -38,6 +41,9 @@ jobs:
               $env:MATCHROUTE_VERSION_INPUT
           }
           if ($version -notmatch '^v\d+\.\d+\.\d+$') { throw 'Expected a version such as v0.1.4.' }
+          if ($env:GITHUB_REF_TYPE -eq 'tag' -and (!$env:MR_RELAY_ADDR -or !$env:MR_RELAY_TRUST -or !$env:MR_RELAY_TOKEN)) {
+              throw "Missing MASQUE configuration for tagged installer"
+          }
           if ($env:GITHUB_REF_TYPE -eq 'tag' -and !$env:WARP_RELAY_URL) {
               throw "Missing WARP relay URL for tagged installer"
           }
@@ -63,7 +69,7 @@ jobs:
           & ./windows/build-matchroute.ps1 -Version $version -Go $go -MakeNSIS $nsis -OutputDirectory dist/matchroute-release
       - name: Check Windows networking helpers
         working-directory: windows
-        run: go test -count=1 ./internal/...
+        run: go test -count=1 ./internal/... ./tools/...
       - name: Verify installer and uninstaller
         working-directory: windows
         shell: pwsh

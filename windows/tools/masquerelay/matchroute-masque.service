@@ -1,0 +1,43 @@
+[Unit]
+Description=MatchRoute MASQUE and device enrollment
+After=network-online.target
+Wants=network-online.target
+StartLimitIntervalSec=120
+StartLimitBurst=5
+
+[Service]
+Type=simple
+DynamicUser=yes
+ExecStart=/usr/local/bin/matchroute-masque
+EnvironmentFile=/etc/matchroute-masque/relay.env
+Environment=GOMEMLIMIT=32MiB GOMAXPROCS=1
+LoadCredential=server.key:/etc/matchroute-masque/server.key
+LoadCredential=server.crt:/etc/matchroute-masque/server.crt
+LoadCredential=issuer.crt:/etc/matchroute-masque/issuer.crt
+LoadCredential=issuer.key:/etc/matchroute-masque/issuer.key
+LoadCredential=bootstrap:/etc/matchroute-masque/bootstrap
+Restart=always
+RestartSec=10
+CPUQuota=15%
+CPUWeight=20
+IOWeight=20
+Nice=10
+MemoryHigh=48M
+MemoryMax=64M
+MemorySwapMax=0
+TasksMax=32
+LimitNOFILE=256
+NoNewPrivileges=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectSystem=strict
+ProtectHome=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictAddressFamilies=AF_INET AF_UNIX
+CapabilityBoundingSet=
+LogRateLimitIntervalSec=60s
+LogRateLimitBurst=40
+[Install]
+WantedBy=multi-user.target

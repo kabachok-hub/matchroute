@@ -13,6 +13,7 @@ import (
 
 // Temporary and legacy profiles use only rules. Saved snapshots add encrypted credentials.
 type routeProfile struct {
+	SavedAt    time.Time
 	Standalone bool   `json:"standalone,omitempty"`
 	Name       string `json:"name,omitempty"`
 	Protected  []byte `json:"protected,omitempty"`
@@ -43,7 +44,7 @@ func networkID(i wnet.IfaceInfo) string {
 	if !i.Addr.IsValid() || i.Tunnel {
 		return ""
 	}
-	return fmt.Sprintf("%x", sha256.Sum256([]byte(i.Alias+"\x00"+i.Desc+"\x00"+i.Addr.String())))
+	return fmt.Sprintf("%x", sha256.Sum256([]byte(i.Alias+"\x00"+i.Desc+"\x00"+i.Addr.String()+networkSignature(i.Index))))
 }
 
 func rememberRoute(hints []routeHint, network, node string) []routeHint {
@@ -228,4 +229,41 @@ func completeProfile(s settings) (routeProfile, error) {
 		return routeProfile{}, fmt.Errorf("Windows не удалось защитить профиль: %w", err)
 	}
 	return p, nil
+}
+
+// Restore only the transport. Keep today's exclusions, credentials and
+// subscription, and never broaden routing or resurrect a removed node.
+func recoveryTarget(cur, failed settings, network string, now time.Time, plan repairPlan) (settings, bool) {
+	p := cur.LastMatch
+	if p == nil || network == "" || p.Network != network || now.Before(p.SavedAt) || now.Sub(p.SavedAt) >= 7*24*time.Hour || len(p.Protected) == 0 {
+		return cur, false
+	}
+	old := cur
+	if p.apply(&old) != nil || old.Connection.GameNode != "" || cur.Connection.GameNode != "" || old.Connection.Enabled != cur.Connection.Enabled || old.Connection.tunnelsAllIPv4() != cur.Connection.tunnelsAllIPv4() {
+		return cur, false
+	}
+	id := gameRouteID(old)
+	if plan.failed[id] || plan.slow[routeKey{network, id}] || id == gameRouteID(failed) && routeID(old.Connection) == routeID(failed.Connection) && failed.Fake == old.Fake && old.FakeTTL == failed.FakeTTL {
+		return cur, false
+	}
+	candidate := cur
+	candidate.Fake, candidate.FakeTTL = old.Fake, old.FakeTTL
+	if old.Connection.Enabled {
+		found := false
+		for _, c := range collectProfileCandidates(context.Background(), cur, false, 0, false) {
+			if routeID(c.conn) != routeID(old.Connection) {
+				continue
+			}
+			candidate.Connection.Protocol, candidate.Connection.Config, candidate.Connection.Final, candidate.Connection.SourceText = c.conn.Protocol, c.conn.Config, c.conn.Final, c.conn.SourceText
+			if c.conn.Subscription != nil {
+				candidate.Connection.Subscription = c.conn.Subscription
+			}
+			found = true
+			break
+		}
+		if !found {
+			return cur, false
+		}
+	}
+	return candidate, gameRouteID(candidate) == id
 }

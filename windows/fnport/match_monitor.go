@@ -39,7 +39,7 @@ type matchEvent struct {
 
 // Only accept explicit matchmaking UI labels. HTTP status codes, internal
 // service suffixes and arbitrary numbers in log lines are not UI error codes.
-var matchCode = regexp.MustCompile(`(?i)(?:\bmatchmaking\s*error|ошибка\s+подбора\s+игроков|ошибка\s+поиска\s+матча)\s*[:(]?\s*[#№]\s*([1-9][0-9]?)(?:\)|\s|:|$)`)
+var matchCode = regexp.MustCompile(`(?i)(?:\bmatchmaking\s*error|ошибка\s+подбора\s+игроков|ошибка\s+поиска\s+матча|ошибка\s+подключения\s+к\s+серверу|server\s+connection\s+error)\s*[:(]?\s*[#№]\s*([1-9][0-9]?)(?:\)|\s|:|$)`)
 
 func latestMatchEvent(data []byte, since, now time.Time) matchEvent {
 	var event matchEvent
@@ -73,7 +73,11 @@ func latestMatchEvent(data []byte, since, now time.Time) matchEvent {
 		}
 		if m := matchCode.FindSubmatch(body); m != nil {
 			codeAt, code = at, string(m[1])
-			event = matchEvent{at: at, phase: failedMatch, code: code, detail: "Fortnite не удалось подобрать матч.", repair: true}
+			detail := "Fortnite не удалось подобрать матч."
+			if code == "5" {
+				detail = "Fortnite не удалось связаться с сервером матча."
+			}
+			event = matchEvent{at: at, phase: failedMatch, code: code, detail: detail, repair: true}
 		}
 	}
 	for _, a := range parseFortniteAttempts(data, now) {
@@ -113,7 +117,18 @@ func latestMatchEvent(data []byte, since, now time.Time) matchEvent {
 	return event
 }
 
-func (m matchEvent) entered() bool  { return m.phase == confirmedMatch || m.phase == returnedMatch }
+func (m matchEvent) entered() bool { return m.phase == confirmedMatch || m.phase == returnedMatch }
+func (m matchEvent) pendingEntry() bool {
+	return m.phase == joinedSession || m.phase == traveledSession
+}
+
+// A delayed load is not proof of failure. Only offer a manual retry.
+func (e *engine) entryHelp(m matchEvent, now time.Time) matchEvent {
+	if m.pendingEntry() && !m.at.IsZero() && now.Sub(m.at) >= 40*time.Second && !e.gameActive(now) {
+		m.repair = true
+	}
+	return m
+}
 func (m matchEvent) canRetry() bool { return m.repair || m.entered() }
 
 // A return to the frontend ends live diagnostics, even if the socket remains open.
@@ -303,6 +318,7 @@ func (c *controller) watchMatch(e *engine, started time.Time, stop <-chan struct
 			} else {
 				display = silence.observe(e, current, now)
 			}
+			display = e.entryHelp(display, now)
 			if silence.showing != silence.wasShowing {
 				changed = true
 			}
@@ -312,6 +328,10 @@ func (c *controller) watchMatch(e *engine, started time.Time, stop <-chan struct
 				c.mu.Unlock()
 				return
 			}
+			if display.repair != c.match.repair {
+				changed = true
+			}
+			finished := display.phase == returnedMatch && c.match.phase != returnedMatch && savedAt.Equal(display.at) && !c.networkChanged
 			if display.phase == returnedMatch && c.match.phase != returnedMatch {
 				changed = true
 			}
@@ -325,8 +345,13 @@ func (c *controller) watchMatch(e *engine, started time.Time, stop <-chan struct
 				}
 				if q != c.health.quality {
 					c.health.quality = q
-					c.observePing(routeKey{e.sessionNetwork, e.sessionNode}, q, now)
+					c.observePing(routeKey{e.sessionNetwork, c.activeGameIDLocked()}, q, now)
 					changed = true
+				}
+			}
+			if e.trial != nil {
+				if pick := e.trial.pick.Load(); pick != nil {
+					c.health.route = pick.route
 				}
 			}
 			c.health.sample(silence, now)
@@ -339,7 +364,7 @@ func (c *controller) watchMatch(e *engine, started time.Time, stop <-chan struct
 					changed = true
 				}
 			}
-			save := display.phase == confirmedMatch && !savedAt.Equal(display.at) && silence.stable(now)
+			save := c.activeGameIDLocked() == e.sessionNode && !c.networkChanged && display.phase == confirmedMatch && !savedAt.Equal(display.at) && silence.stable(now)
 			if save {
 				savedAt = display.at
 			}
@@ -364,14 +389,20 @@ func (c *controller) watchMatch(e *engine, started time.Time, stop <-chan struct
 				continue
 			}
 			c.match = display
-			node := gameRouteID(c.set)
-			if display.repair && !display.repairAssets(c.set) {
+			node := c.activeGameIDLocked()
+			if !c.networkChanged && !display.pendingEntry() && display.repair && !display.repairAssets(c.set) {
 				c.failedRoutes = noteFailed(c.failedRoutes, e.sessionNetwork, node, now)
 			}
 			if save {
 				delete(c.failedRoutes, routeKey{e.sessionNetwork, node})
 			}
+			finalHealth := c.health
 			c.mu.Unlock()
+			if finished {
+				c.applyMu.Lock()
+				recordQuality(e, display.at, finalHealth)
+				c.applyMu.Unlock()
+			}
 			if changed {
 				c.recordIncident(e, display)
 			}
@@ -419,26 +450,35 @@ func (c *controller) matchState() matchEvent {
 	}
 	return c.match
 }
+func recordQuality(e *engine, at time.Time, h matchHealth) {
+	if e.sessionNode == "direct" {
+		return
+	}
+	r := matchRecord{Network: e.sessionNetwork, Node: e.sessionNode, Session: at, When: time.Now(), Replies: e.matchReplies.Load(), Stalls: h.stalls}
+	if h.quality.hasPing && !h.quality.at.Before(at) {
+		r.Ping = int(h.quality.ping + 0.5)
+	}
+	if err := saveMatch(matchFile(), r); err != nil {
+		logf("Не удалось обновить историю игровых подключений")
+	}
+}
 func (c *controller) saveConfirmed(e *engine) error {
 	c.applyMu.Lock()
 	defer c.applyMu.Unlock()
 	c.mu.Lock()
-	if c.eng != e || c.st != stateOn || c.match.phase != confirmedMatch {
+	if c.eng != e || c.st != stateOn || c.networkChanged || c.match.phase != confirmedMatch || c.activeGameIDLocked() != e.sessionNode {
 		c.mu.Unlock()
 		return nil
 	}
 	s := c.set
+	at, h := c.match.at, c.health
 	c.mu.Unlock()
-	if replies := e.matchReplies.Load(); e.sessionNode != "direct" && replies >= qos.PassMin && e.sessionNetwork != "" && e.sessionNode != "" {
-		if err := saveMatch(matchFile(), matchRecord{e.sessionNetwork, e.sessionNode, time.Now(), replies}); err != nil {
-			logf("Не удалось обновить историю игровых подключений")
-		}
-	}
-
+	recordQuality(e, at, h)
 	p, err := completeProfile(s)
 	if err != nil {
 		return err
 	}
+	p.SavedAt = time.Now()
 	p.Network = e.sessionNetwork
 	p.Name = "Последний успешный матч"
 	s.LastMatch = &p
@@ -459,10 +499,31 @@ type repairPlan struct {
 	recent map[routeKey]time.Time
 }
 
+func (c *controller) activeGameIDLocked() string {
+	if c.eng != nil && c.eng.trial != nil {
+		if p := c.eng.trial.pick.Load(); p != nil {
+			switch p.route {
+			case directPath:
+				return "direct"
+			case warpPath:
+				return "warp"
+			case relayPath:
+				return "masque"
+			}
+		}
+	}
+	if c.eng != nil && c.eng.sessionNode != "" {
+		return c.eng.sessionNode
+	}
+	return gameRouteID(c.set)
+}
 func (c *controller) repairPlan(now time.Time) repairPlan {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	var plan repairPlan
+	if c.networkChanged {
+		return plan
+	}
 	for key, h := range c.latency {
 		if h.high >= 2 && now.Sub(h.last) < 30*time.Minute {
 			if plan.slow == nil {
@@ -486,7 +547,7 @@ func (c *controller) repairPlan(now time.Time) repairPlan {
 	if c.match.repairAssets(c.set) {
 		plan.assets = true
 	} else if c.match.repair {
-		plan.failed[gameRouteID(c.set)] = true
+		plan.failed[c.activeGameIDLocked()] = true
 	}
 	for key, until := range c.failedRoutes {
 		if key.network == c.eng.sessionNetwork && now.Before(until) {

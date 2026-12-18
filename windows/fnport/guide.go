@@ -203,7 +203,7 @@ func (n *guideNotifications) update(c *controller, k *checker, now time.Time) (s
 	on, m, guide, h := c.st == stateOn, c.match, c.guide, c.health
 	repeatedHigh := false
 	if c.eng != nil {
-		repeatedHigh = c.latency[routeKey{c.eng.sessionNetwork, c.eng.sessionNode}].high >= 2
+		repeatedHigh = c.latency[routeKey{c.eng.sessionNetwork, c.activeGameIDLocked()}].high >= 2
 	}
 	c.mu.Unlock()
 	if finished && result != nil {

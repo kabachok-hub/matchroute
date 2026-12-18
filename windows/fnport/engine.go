@@ -130,6 +130,7 @@ type uflow struct {
 
 // flowInfo: a game flow for the summary
 type flowInfo struct {
+	Tunnel        bool
 	Server        netip.AddrPort
 	GamePort      uint16 // the game's own source port
 	Port          int    // the port the server sees
@@ -145,11 +146,12 @@ type flowInfo struct {
 func (f *uflow) info(active bool) flowInfo {
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	return flowInfo{Server: f.key.dst, GamePort: f.key.cport, Port: f.port, Out: f.totalOut.Load(), In: f.totalIn.Load(),
+	return flowInfo{Tunnel: f.tunnel != nil, Server: f.key.dst, GamePort: f.key.cport, Port: f.port, Out: f.totalOut.Load(), In: f.totalIn.Load(),
 		Remaps: f.remaps, Frozen: f.frozen, Match: f.match, NoGood: f.noGood, Started: f.started, Last: f.last, Active: active}
 }
 
 type engine struct {
+	trial                       *gameTrial
 	sessionNetwork, sessionNode string
 	matchReplies                atomic.Int64
 	connection                  *connectionRouter
@@ -267,6 +269,9 @@ func (e *engine) udp(p wnet.UDPPacket) {
 	e.mu.Unlock()
 	if isNew {
 		e.stat.add(&e.stat.flows, 1)
+		if f.game {
+			e.stat.add(&e.stat.gameFlows, 1)
+		}
 		if e.connection != nil {
 			e.connection.observe(17, p.Src, p.Dst, "", "")
 		}
@@ -359,12 +364,34 @@ func (e *engine) assign(f *uflow) {
 		f.mu.Unlock()
 		return
 	}
+	if e.trialMatch(f) {
+		route := e.trial.routeForFlow()
+		if route == relayPath {
+			if c, err := e.trial.dial(e.tcp.ctx, dst); err == nil {
+
+				e.attachTunnel(f, c)
+				return
+			}
+			e.trial.failed.Add(1)
+			prev := e.trial.pick.Load()
+			route = prev.backup
+			e.trial.pick.CompareAndSwap(prev, &gamePick{route: route, backup: route, detail: "MASQUE недоступен. Использую резерв."})
+			logf("MASQUE недоступен. Резерв — %s", route)
+			changes.Add(1)
+		}
+		if route == warpPath {
+			e.assignConnection(f)
+			return
+		}
+		if route == directPath {
+
+			e.assignDirect(f)
+			return
+		}
+	}
 	if e.connection != nil && e.connection.selectedUDP(src, dst, f.game) {
 		e.assignConnection(f)
 		return
-	}
-	if f.game {
-		e.stat.add(&e.stat.gameFlows, 1)
 	}
 	e.assignDirect(f)
 }
@@ -642,6 +669,9 @@ func (e *engine) expireFlow(f *uflow) {
 		}
 	}
 	if tunnel != nil {
+		if f.game && e.gone != nil {
+			e.gone(f.info(false))
+		}
 		tunnel.Close()
 	}
 }
@@ -716,7 +746,7 @@ func (e *engine) gameFlows() []flowInfo {
 	var fs []*uflow
 	for _, f := range e.flows {
 		f.mu.Lock()
-		game := f.game && f.tunnel == nil
+		game := f.game
 		f.mu.Unlock()
 		if game {
 			fs = append(fs, f)

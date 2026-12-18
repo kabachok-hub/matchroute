@@ -11,7 +11,9 @@ import (
 
 func (e *engine) assignConnection(f *uflow) {
 	router := e.connection
-	if f.game && router.game != nil {
+	if e.trialMatch(f) && e.trial.routeForFlow() == warpPath && e.trial.standalone != nil {
+		router = e.trial.standalone
+	} else if f.game && router.game != nil {
 		router = router.game
 	}
 	ctx, cancel := router.flowContext(e.tcp.ctx, 12*time.Second)
@@ -31,6 +33,9 @@ func (e *engine) assignConnection(f *uflow) {
 		return
 	}
 
+	e.attachTunnel(f, c)
+}
+func (e *engine) attachTunnel(f *uflow, c net.Conn) {
 	if !e.lockLiveFlow(f) {
 		c.Close()
 		return
@@ -86,10 +91,14 @@ func (e *engine) backConnection(f *uflow, c net.Conn) {
 	defer c.Close()
 	defer func() {
 		e.mu.Lock()
-		if e.flows[f.key] == f {
+		removed := e.flows[f.key] == f
+		if removed {
 			delete(e.flows, f.key)
 		}
 		e.mu.Unlock()
+		if removed && f.game && e.gone != nil {
+			e.gone(f.info(false))
+		}
 	}()
 	buf := make([]byte, 65535)
 	client := netip.AddrPortFrom(f.key.srcIP, f.key.cport)

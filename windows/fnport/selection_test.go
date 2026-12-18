@@ -69,12 +69,58 @@ func TestMatchHistoryPrivateAndBounded(t *testing.T) {
 	file := filepath.Join(t.TempDir(), "history.json")
 	now := time.Now()
 	for i := 0; i < 30; i++ {
-		if err := saveMatch(file, matchRecord{"net", fmt.Sprint(i), now, 30}); err != nil {
+		if err := saveMatch(file, matchRecord{Network: "net", Node: fmt.Sprint(i), When: now, Replies: 30}); err != nil {
 			t.Fatal(err)
 		}
 	}
 	rec := readMatches(file)
 	if len(rec) != 24 || provenHint(rec, "net", now) != "29" || provenHint(rec, "other", now) != "" || provenHint(rec, "net", now.Add(8*24*time.Hour)) != "" {
 		t.Fatal("bad history")
+	}
+}
+
+func TestStableRoutes(t *testing.T) {
+	now := time.Now()
+	path := filepath.Join(t.TempDir(), "history")
+	r := matchRecord{Network: "a", Node: "steady", Session: now, When: now, Replies: 50, Ping: 55}
+	for _, name := range []string{"steady", "lag", "lag"} {
+		r.Node = name
+		if name == "lag" {
+			r.Ping = 30
+			r.Stalls = 1
+		}
+		if err := saveMatch(path, r); err != nil {
+			t.Fatal(err)
+		}
+	}
+	records := readMatches(path)
+	if len(records) != 2 || provenHint(records, "a", now) != "steady" {
+		t.Fatal(records)
+	}
+}
+
+func TestRecoveryBoundaries(t *testing.T) {
+	now := time.Now()
+	cur := settings{Fake: "old"}
+	failed := settings{Fake: "failed"}
+	p, err := completeProfile(cur)
+	if err != nil {
+		t.Fatal(err)
+	}
+	p.Network = "here"
+	p.SavedAt = now
+	cur.LastMatch = &p
+	cur.Fake = "new"
+	if got, ok := recoveryTarget(cur, failed, "here", now, repairPlan{}); !ok || got.Fake != "old" {
+		t.Fatal("missing recovery")
+	}
+	for _, test := range []struct {
+		network string
+		at      time.Time
+		plan    repairPlan
+	}{{"elsewhere", now, repairPlan{}}, {"here", now.Add(8 * 24 * time.Hour), repairPlan{}}, {"here", now, repairPlan{failed: map[string]bool{"direct": true}}}} {
+		if _, ok := recoveryTarget(cur, failed, test.network, test.at, test.plan); ok {
+			t.Fatal("unsafe recovery")
+		}
 	}
 }

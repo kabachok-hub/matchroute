@@ -46,12 +46,18 @@ func (h *matchHealth) sample(s matchSilence, now time.Time) {
 }
 func (c *controller) shortReport() string {
 	c.mu.Lock()
+	eng := c.eng
 	assets := c.content
 	h, m, on := c.health, c.match, c.st == stateOn
 	c.mu.Unlock()
 	state := "выключен"
 	if on {
 		state = "включён"
+	}
+	if on && eng != nil && eng.trial != nil {
+		if pick := eng.trial.pick.Load(); pick != nil {
+			h.route = pick.route
+		}
 	}
 	if h.route == "" {
 		h.route = "нет замера"
@@ -98,6 +104,9 @@ func (c *controller) shortReport() string {
 	}
 	if info := assets.summary(); info != "" {
 		report += " " + info
+	}
+	if on && eng != nil && eng.trial != nil {
+		report += " " + eng.trial.status()
 	}
 	return report
 }

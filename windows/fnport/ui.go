@@ -108,6 +108,7 @@ type startupResult struct {
 }
 
 type view struct {
+	lab            masqueLab
 	supportUI      reportPanel
 	foreground     func() bool
 	retry          retryCountdown
@@ -243,7 +244,9 @@ func newView(ctl *controller, ping *pinger, check *checker, open func(string), o
 	th.Face = fonts.UI
 	th.TextSize = unit.Sp(14)
 	v := &view{ctl: ctl, ping: ping, check: check, open: open, onQuit: onQuit, th: th}
-	v.firstRun = needsInitialSetup(ctl)
+	v.firstRun = trialFolder == "" && needsInitialSetup(ctl)
+	v.lab.address.SingleLine = true
+	v.lab.address.MaxLen = 255
 	v.profileCheck.fortnite.Value = true
 	v.profileCheck.youtube.Value = true
 	v.profileCheck.discord.Value = true
@@ -806,7 +809,9 @@ func (v *view) mainTab(gtx C) D {
 	case stateOn:
 		sub = "MatchRoute включён. Оставьте приложение открытым или сверните его в трей."
 		if allIPv4 {
-			if conn.BypassGames {
+			if relayEnabled() {
+				sub = "Маршрут матча подбирается отдельно. Результат показан ниже."
+			} else if conn.BypassGames {
 				sub = "Публичные IPv4-соединения идут через ВПН, выбранные игры — напрямую."
 			} else {
 				sub = "Публичные IPv4-соединения TCP и UDP направляются через выбранное подключение."
@@ -815,6 +820,9 @@ func (v *view) mainTab(gtx C) D {
 	}
 	if st == stateOff {
 		sub = "Нажмите круглую кнопку, чтобы включить сохранённые настройки."
+		if relayEnabled() {
+			sub = "Нажмите круглую кнопку и дождитесь выбора маршрута игры."
+		}
 		if v.firstRun {
 			sub = "MatchRoute проверит сеть и подберёт подключение автоматически."
 			if _, wait := v.check.autoState(); wait > 0 {
@@ -1372,7 +1380,9 @@ func (v *view) summary(gtx C) D {
 								tc = colMuted
 							}
 							port := fmt.Sprintf("%d → …", f.GamePort)
-							if f.Port != 0 {
+							if f.Tunnel {
+								port = fmt.Sprintf("%d → туннель", f.GamePort)
+							} else if f.Port != 0 {
 								port = fmt.Sprintf("%d → %d", f.GamePort, f.Port)
 							}
 							return layout.Inset{Top: 7, Bottom: 7}.Layout(gtx, func(gtx C) D {
@@ -1555,7 +1565,7 @@ func (v *view) settingsTab(gtx C) D {
 	v.updatePresetActions(gtx)
 	running, lines, res, wait = v.check.state()
 	autoSnap, _ := v.check.autoState()
-	if v.runCheck.Clicked(gtx) && !running && wait <= 0 && v.checkDone == nil && !v.profileCheck.busy() && !autoSnap.Running {
+	if v.runCheck.Clicked(gtx) && v.lab.done == nil && !running && wait <= 0 && v.checkDone == nil && !v.profileCheck.busy() && !autoSnap.Running {
 		v.foreignTunnel = activeNetworkConflict()
 		v.check.start(v.ctl.settings())
 		v.reportMsg, v.checkMsg = "", ""
@@ -1611,6 +1621,7 @@ func (v *view) settingsTab(gtx C) D {
 			})
 		},
 		func(gtx C) D { return v.autoSetupCard(gtx, false, showManual) },
+		v.labCard,
 	}
 	if showManual {
 		sections = append(sections,
@@ -1745,6 +1756,9 @@ func checkNextStep(r *checkResult, st state) (string, string) {
 }
 
 func (v *view) autoBusy() bool {
+	if v.lab.done != nil {
+		return true
+	}
 	snap, _ := v.check.autoState()
 	return snap.Running || v.autoActionDone != nil || v.conflictCleanupDone != nil
 }
@@ -1817,7 +1831,9 @@ func (v *view) syncAutoSetup(gtx C) {
 		}
 	}
 	running, _, _, _ := v.check.state()
-	busy := snap.Running || running || v.checkDone != nil || v.profileCheck.busy() || v.autoActionDone != nil || v.conflictCleanupDone != nil
+	stLab, _ := v.ctl.state()
+	v.updateLab(gtx, running || v.autoBusy() || v.profileCheck.busy() || stLab != stateOff)
+	busy := v.lab.done != nil || snap.Running || running || v.checkDone != nil || v.profileCheck.busy() || v.autoActionDone != nil || v.conflictCleanupDone != nil
 
 	if snap.Result != nil && snap.Result.Success {
 		v.firstRun = false
@@ -1828,7 +1844,7 @@ func (v *view) syncAutoSetup(gtx C) {
 	if v.routeActions(gtx, snap.Result, busy) {
 		return
 	}
-	if v.autoSetupBtn.Clicked(gtx) && !busy && (wait <= 0 || v.ctl.matchState().canRetry()) {
+	if v.autoSetupBtn.Clicked(gtx) && !busy && (wait <= 0 || v.ctl.changedNetwork() || v.ctl.matchState().canRetry()) {
 		v.showAutoDetails = false
 		v.foreignTunnel = activeNetworkConflict()
 		v.reportMsg, v.checkMsg, v.autoActionMsg, v.autoActionErr = "", "", "", false
@@ -1949,7 +1965,7 @@ func (v *view) syncAutoSetup(gtx C) {
 func (v *view) autoSetupCard(gtx C, compact, manualExpanded bool) D {
 	snap, wait := v.check.autoState()
 	running, checkLines, _, _ := v.check.state()
-	busy := snap.Running || running || v.checkDone != nil || v.profileCheck.busy() || v.autoActionDone != nil || v.conflictCleanupDone != nil
+	busy := v.lab.done != nil || snap.Running || running || v.checkDone != nil || v.profileCheck.busy() || v.autoActionDone != nil || v.conflictCleanupDone != nil
 	st, _ := v.ctl.state()
 
 	hint := "Сначала проверим игру напрямую. Если понадобится, подберём ВПН, в том числе для всего IPv4 с исключениями."
@@ -1960,7 +1976,8 @@ func (v *view) autoSetupCard(gtx C, compact, manualExpanded bool) D {
 			hint = ""
 		}
 	}
-	if match.canRetry() {
+	newNetwork := v.ctl.changedNetwork()
+	if match.canRetry() || newNetwork {
 		wait = 0
 		hint = strings.TrimSpace(hint + " Проверка прервёт соединение.")
 	}
@@ -1983,7 +2000,7 @@ func (v *view) autoSetupCard(gtx C, compact, manualExpanded bool) D {
 		} else if snap.Running {
 			mainBtnLabel = "Идёт настройка…"
 		} else if wait > 0 {
-			mainBtnLabel = fmt.Sprintf("Повтор через %d с", int(wait.Seconds())+1)
+			mainBtnLabel = fmt.Sprintf("Кнопка доступна через %d с", int(wait.Seconds())+1)
 		} else if snap.Result != nil && snap.Result.Success {
 			mainBtnLabel = "Настроить заново"
 		}
@@ -1996,7 +2013,25 @@ func (v *view) autoSetupCard(gtx C, compact, manualExpanded bool) D {
 			mainBtnLabel = "Решить проблему"
 			mainPrimary = true
 		}
+		if newNetwork && !busy {
+			mainBtnLabel = "Настроить для новой сети"
+			mainPrimary = true
+		}
 		res := snap.Result
+		if st == stateOn && res != nil && res.Success {
+			v.ctl.mu.Lock()
+			eng := v.ctl.eng
+			v.ctl.mu.Unlock()
+			if eng != nil && eng.trial != nil {
+				copyResult := *res
+				copyResult.Headline = "Базовое подключение настроено"
+				copyResult.ActionHint = "Маршрут матча показан выше."
+				res = &copyResult
+			}
+		}
+		if newNetwork {
+			res = nil
+		}
 		if (match.phase == failedMatch || match.repair || (match.phase == confirmedMatch && match.detail != "")) && res != nil && res.Conflict == "" {
 			res = nil
 		}

@@ -92,6 +92,7 @@ const (
 )
 
 type controller struct {
+	networkChanged bool
 	support        supportHistory
 	latency        map[routeKey]latencyHistory
 	guide          gameGuide
@@ -402,6 +403,20 @@ func (c *controller) startLocked() {
 	router.game, router.closeGame = game, closeGame
 	e.sessionNetwork = networkID(info)
 	e.sessionNode = gameRouteID(set)
+	// Do not replace a custom game tunnel or a manually selected game node.
+	if allowAutoGame(set) {
+		e.trial = loadTrial()
+	}
+	if e.trial != nil {
+		e.trial.excluded = map[string]bool{}
+		c.mu.Lock()
+		for k, until := range c.failedRoutes {
+			if k.network == e.sessionNetwork && time.Now().Before(until) {
+				e.trial.excluded[k.node] = true
+			}
+		}
+		c.mu.Unlock()
+	}
 	router.transport.Store(helper)
 	alwaysEpic := set.Connection.EpicAlways || (set.Connection.Epic && !set.Connection.EpicAlways && networkFreezes())
 	router.always.Store(alwaysEpic)
@@ -483,17 +498,25 @@ func (c *controller) startLocked() {
 
 	stop := make(chan struct{})
 	c.mu.Lock()
+	c.networkChanged = false
 	c.st, c.cfg, c.iface, c.dev, c.tcp, c.eng, c.since, c.ticker = stateOn, cfg, info, dev, tcp, e, time.Now(), stop
 	c.match = matchEvent{}
 	c.content = contentHealth{}
 	c.guide = gameGuide{}
 	c.retryArmed = false
 	c.health = matchHealth{route: matchRouteLabel(set)}
+	if e.trial != nil {
+		c.health.route = "автоподбор"
+	}
 	started := c.since
 	c.support.lastPhase = returnedMatch
 	c.support.record(started, c.match, c.health, c.content)
 	c.mu.Unlock()
+	if e.trial != nil {
+		go e.selectGame(life, set)
+	}
 	go c.watchMatch(e, started, stop)
+	go c.watchNetwork(e, set.Adapter, stop)
 	logf("включено: адаптер «%s», %d сетей; %s", wnet.AdapterName, len(routed), c.fakeLabel())
 	go func() {
 		if err := e.run(); err != nil {
@@ -555,6 +578,12 @@ func (c *controller) stopLocked() {
 	logf("выключено: %s", e.summary())
 	e.close()
 	tcp.close()
+	if e.trial != nil && e.trial.done != nil {
+		<-e.trial.done
+		if e.trial.release != nil {
+			e.trial.release()
+		}
+	}
 	close(ticker)
 
 	c.mu.Lock()
@@ -562,7 +591,7 @@ func (c *controller) stopLocked() {
 	c.stats = addStats(c.stats, s)
 	for _, f := range flows {
 		f.Active = false
-		c.history = append(c.history, f)
+		c.appendHistory(f)
 	}
 	c.trimHistory()
 	c.st, c.eng, c.tcp, c.dev, c.ticker = stateOff, nil, nil, nil, nil
@@ -587,12 +616,21 @@ func (c *controller) toggle() {
 
 func (c *controller) addHistory(f flowInfo) {
 	c.mu.Lock()
-	c.history = append(c.history, f)
+	c.appendHistory(f)
 	c.trimHistory()
 	c.mu.Unlock()
 	changes.Add(1)
 }
 
+// The reader can close at the same time as the shutdown snapshot.
+func (c *controller) appendHistory(f flowInfo) {
+	for _, old := range c.history {
+		if old.Started == f.Started && old.Server == f.Server && old.GamePort == f.GamePort {
+			return
+		}
+	}
+	c.history = append(c.history, f)
+}
 func (c *controller) trimHistory() {
 	if len(c.history) > historyKeep {
 		c.history = append([]flowInfo(nil), c.history[len(c.history)-historyKeep:]...)

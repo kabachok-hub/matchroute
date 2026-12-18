@@ -420,3 +420,29 @@ func TestRejectIncompleteWarpBeforeSaving(t *testing.T) {
 		t.Fatal("disabled WARP requires a key", err)
 	}
 }
+
+func TestCountGameTunnelOnce(t *testing.T) {
+	dev := newChanDev()
+	tcp := &tcpRelay{ctx: context.Background()}
+	e := newEngine(testConfig(), dev, clientIP, tcp)
+	m := newTransportMock(t)
+	m.start()
+	router := &connectionRouter{settings: connectionSettings{Enabled: true, Protocol: "custom", AllIPv4: true}, tcp: tcp}
+	router.transport.Store(transportClient(m))
+	defer router.transport.Load().close()
+	e.connection = router
+	defer e.close()
+	dst := netip.MustParseAddrPort("18.157.12.238:9095")
+	e.cfg.routes = []netip.Prefix{netip.PrefixFrom(dst.Addr(), 32)}
+	for range 3 {
+		e.udp(wnet.UDPPacket{Src: netip.AddrPortFrom(clientIP, 54001), Dst: dst, Payload: []byte("match")})
+		select {
+		case <-dev.out:
+		case <-time.After(2 * time.Second):
+			t.Fatal("no reply")
+		}
+	}
+	if e.stat.snapshot().GameFlows != 1 || len(e.gameFlows()) != 1 {
+		t.Fatal("wrong tunnel count")
+	}
+}
