@@ -11,6 +11,25 @@ import (
 	"time"
 )
 
+func TestExpandedReceiver(t *testing.T) {
+	s := receiver{dir: t.TempDir()}
+	good := `{"Version":"v0.10.1","LogState":"читается","Selection":{"Relay":"проверен","Masque":{"Sent":30,"Received":29}},"Events":[{"Attempt":1,"Mode":"КБ","Region":"EU","Stage":"Ошибка входа","FailedAt":"переход в игру","Route":"MASQUE","Evidence":"UDP не замечен","Repair":true}]}`
+	for _, token := range []string{"", "КБ", "EU", "переход в игру", "проверен", "UDP не замечен"} {
+		body := good
+		want := 201
+		if token != "" {
+			body = strings.Replace(body, token, "private", 1)
+			want = 400
+		}
+		r := httptest.NewRequest("POST", support.Path, strings.NewReader(body))
+		r.Header.Set("Content-Type", "application/json")
+		w := httptest.NewRecorder()
+		s.ServeHTTP(w, r)
+		if w.Code != want {
+			t.Fatalf("%s got %d", token, w.Code)
+		}
+	}
+}
 func TestReceiver(t *testing.T) {
 	s := receiver{dir: t.TempDir()}
 	post := func(body string) *httptest.ResponseRecorder {

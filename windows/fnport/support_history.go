@@ -12,16 +12,63 @@ import (
 type supportEvent = support.Event
 
 type supportHistory struct {
-	events            []supportEvent
-	lastPhase         matchPhase
-	lastAt, qualityAt time.Time
-	slow              bool
+	events                  []supportEvent
+	registration            matchRegistration
+	attempt                 int
+	lastRepair              bool
+	lastEvidence, lastRoute string
+	lastOut, lastIn         int64
+	lastPhase               matchPhase
+	lastAt, qualityAt       time.Time
+	slow                    bool
+}
+
+func (h *supportHistory) observe(now time.Time, m matchEvent, health matchHealth, assets contentHealth, reg matchRegistration) {
+	if reg.at.After(h.registration.at) && !reg.at.IsZero() {
+		h.registration = reg
+		h.attempt++
+		h.lastOut, h.lastIn = 0, 0
+		h.lastEvidence = ""
+		h.lastAt = time.Time{}
+	}
+	if !reg.at.IsZero() && (m.at.IsZero() || m.at.Before(reg.at)) {
+		m = matchEvent{at: reg.at, phase: searchingMatch}
+	}
+	if reg.at.IsZero() {
+		h.registration = matchRegistration{}
+	}
+	h.record(now, m, health, assets)
 }
 
 func (h *supportHistory) record(now time.Time, m matchEvent, health matchHealth, assets contentHealth) {
 	q := health.quality
+	reg := h.registration
+	if m.phase == waitingMatch || (m.phase == searchingMatch && h.lastPhase != searchingMatch) {
+		h.lastOut, h.lastIn = 0, 0
+	}
+	if !reg.at.IsZero() && health.observed.Before(reg.at) {
+		health.sent, health.received = 0, 0
+	}
+	if health.sent > 0 {
+		h.lastOut, h.lastIn = health.sent, health.received
+	}
+	if m.phase == failedMatch && health.sent == 0 && !reg.at.IsZero() {
+		health.sent, health.received = h.lastOut, h.lastIn
+	}
+	evidence := ""
+	switch {
+	case m.phase == silentMatch && health.received > 0:
+		evidence = "ответы прекратились"
+	case health.received > 0:
+		evidence = "обмен в обе стороны"
+	case health.sent > 0:
+		evidence = "отправка без ответа"
+	case m.pendingEntry() || m.phase == failedMatch:
+		evidence = "UDP не замечен"
+	}
+
 	stage := ""
-	if len(h.events) == 0 || m.phase != h.lastPhase || !h.lastAt.Equal(m.at) {
+	if h.lastRepair != m.repair || h.lastEvidence != evidence || h.lastRoute != health.route || len(h.events) == 0 || m.phase != h.lastPhase || !h.lastAt.Equal(m.at) {
 		stage = map[matchPhase]string{waitingMatch: "Подключение включено", searchingMatch: "Поиск матча", joinedSession: "Сессия найдена", traveledSession: "Переход в игру", confirmedMatch: "Вход подтверждён", failedMatch: "Ошибка входа", silentMatch: "Нет ответов", previousMatch: "Игра до запуска", returnedMatch: "Возврат в лобби"}[m.phase]
 		if m.assetsFailed {
 			stage = "Ошибка загрузки при входе"
@@ -41,16 +88,23 @@ func (h *supportHistory) record(now time.Time, m matchEvent, health matchHealth,
 			stage = "Загрузка восстановилась"
 		}
 	}
+	h.lastEvidence, h.lastRepair, h.lastRoute = evidence, m.repair, health.route
 	h.slow = slow
 	h.lastPhase, h.lastAt = m.phase, m.at
 	if stage == "" {
 		return
 	}
 	e := supportEvent{When: now, Stage: stage, Route: "неизвестно"}
+	if support.KnownFailure(m.failedAt) {
+		e.FailedAt = m.failedAt
+	}
+	e.Evidence, e.Repair = evidence, m.repair
+	if !reg.at.IsZero() {
+		e.Mode, e.Region, e.Attempt = reg.mode, reg.region, h.attempt
+		e.ElapsedSec = min(86400, max(0, int(now.Sub(reg.at).Seconds())))
+	}
 	switch health.route {
-	case relayPath:
-		e.Route = "через ВПН"
-	case "напрямую", "WARP", "через ВПН":
+	case relayPath, "напрямую", "WARP", "через ВПН":
 		e.Route = health.route
 	}
 	if code, err := strconv.Atoi(m.code); err == nil && code > 0 && code < 100 {
@@ -86,11 +140,12 @@ func (c *controller) supportEvents(now time.Time) []supportEvent {
 		}
 	}
 	if c.st == stateOn && !c.health.observed.IsZero() && now.Sub(c.health.observed) < 15*time.Second {
-		var current supportHistory
+		current := c.support
+		current.events = nil
 		current.record(now, c.match, c.health, c.content)
 		if len(current.events) > 0 {
 			sample := current.events[0]
-			if n := len(events); n > 0 && events[n-1].Stage == sample.Stage && events[n-1].Route == sample.Route {
+			if n := len(events); n > 0 && events[n-1].Stage == sample.Stage && events[n-1].Route == sample.Route && events[n-1].Attempt == sample.Attempt && events[n-1].Evidence == sample.Evidence && events[n-1].Repair == sample.Repair {
 				sample.AgeSec = 0
 				events[n-1] = sample
 			} else {
@@ -113,6 +168,24 @@ func formatEvents(events []supportEvent) string {
 	for _, e := range events {
 		s := e.AgeSec
 		fmt.Fprintf(&b, "−%02d:%02d · %s · %s", s/60, s%60, e.Stage, e.Route)
+		if e.Attempt > 0 {
+			fmt.Fprintf(&b, " · попытка %d (+%d с)", e.Attempt, e.ElapsedSec)
+			if e.Mode != "" {
+				b.WriteString(" · " + e.Mode)
+			}
+			if e.Region != "" {
+				b.WriteString(" · " + e.Region)
+			}
+		}
+		if e.Evidence != "" {
+			b.WriteString(" · " + e.Evidence)
+		}
+		if e.Repair {
+			b.WriteString(" · доступно исправление")
+		}
+		if e.FailedAt != "" {
+			b.WriteString(" · сбой на этапе «" + e.FailedAt + "»")
+		}
 		if e.ErrorCode > 0 {
 			fmt.Fprintf(&b, " · №%d", e.ErrorCode)
 		}

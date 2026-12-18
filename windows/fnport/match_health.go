@@ -55,7 +55,7 @@ func (c *controller) shortReport() string {
 		state = "включён"
 	}
 	if on && eng != nil && eng.trial != nil {
-		if pick := eng.trial.pick.Load(); pick != nil {
+		if pick := eng.trial.pick.Load(); pick != nil && pick.route != originalPath {
 			h.route = pick.route
 		}
 	}

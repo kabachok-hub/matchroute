@@ -33,6 +33,7 @@ type reportPanel struct {
 func (c *controller) supportSnapshot(now time.Time, r *autoSetupResult) support.Report {
 	st, why := c.state()
 	s := support.Report{Version: version, Active: st == stateOn, Events: c.supportEvents(now)}
+	c.addDiagnostics(&s, now)
 	if st == stateOff && why != "" {
 		if len(s.Events) == 16 {
 			s.Events = s.Events[1:]
@@ -62,9 +63,9 @@ func previewText(s support.Report) string {
 		if s.SetupOK {
 			result = "успешна"
 		}
-		text += fmt.Sprintf("\nАвтонастройка %s · узлов %d · напрямую %d мс · ВПН %d мс · потери %d%% · разброс %d мс. Нулевое время означает отсутствие замера.", result, s.Nodes, s.DirectMS, s.VPNMS, s.LossPct, s.JitterMS)
+		text += fmt.Sprintf("\nАвтонастройка %s · узлов %d · напрямую %d мс · ВПН %d мс · потери ВПН %d%% · разброс ВПН %d мс. Нулевое время означает отсутствие замера.", result, s.Nodes, s.DirectMS, s.VPNMS, s.LossPct, s.JitterMS)
 	}
-	return text + formatEvents(s.Events)
+	return text + diagnosticText(s) + formatEvents(s.Events)
 }
 
 // The exact numeric snapshot shown in the preview is the only upload source.
@@ -156,9 +157,9 @@ func (p *reportPanel) update(gtx C, v *view, r *autoSetupResult) {
 }
 func (p *reportPanel) layout(gtx C, v *view) D {
 	home := v.tab == tabMain
-	label := "Показать отчёт для автора"
+	label := "Показать расширенный отчёт"
 	if home {
-		label = "Отправить отчёт автору…"
+		label = "Отправить расширенный отчёт…"
 	}
 	if p.snapshot != nil {
 		label = "Отмена"

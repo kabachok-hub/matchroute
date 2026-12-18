@@ -3,6 +3,7 @@ package main
 import (
 	"bytes"
 	"fmt"
+	"github.com/YUNGSLXRD/fnport/windows/internal/support"
 	"net/netip"
 	"os"
 	"path/filepath"
@@ -42,30 +43,7 @@ func recentFortniteAttempts(now time.Time) []fortniteAttempt {
 
 // No text supplied by the game (names, IDs, URLs, tokens) goes into a report.
 // Even an unfamiliar failed step gets a fixed label.
-var fortniteStages = map[string]string{
-	"Matchmaking Begin":                              "начало подбора",
-	"Refresh MCP Profiles":                           "обновление профиля",
-	"Validity Checks":                                "проверка условий входа",
-	"QosUpdate":                                      "проверка качества связи",
-	"Anticheat":                                      "проверка античита",
-	"Install Game Features":                          "установка компонентов игры",
-	"Request Reservation":                            "запрос места",
-	"Wait For World Session":                         "ожидание игровой сессии",
-	"Find World Session":                             "поиск игровой сессии",
-	"Request World Token":                            "запрос доступа к сессии",
-	"Call Matchmaking Service":                       "подбор игроков",
-	"Find Session":                                   "поиск сессии",
-	"Query Session Encryption Key":                   "получение ключа сессии",
-	"Query User Session ID Tokens":                   "получение токенов сессии",
-	"Reserve Position Within Existing Session":       "бронирование места в сессии",
-	"Refresh Auth Tokens":                            "обновление авторизации",
-	"Join Session":                                   "подключение к сессии",
-	"Download Content":                               "загрузка контента",
-	"Wait For Server Initialization":                 "ожидание запуска сервера",
-	"Wait For Non Local Party Members Before Travel": "ожидание участников группы",
-	"Loading Screen":                                 "экран загрузки",
-	"Travel To Session":                              "переход в игру",
-}
+var fortniteStages = support.FortniteStages
 
 type fortniteAttempt struct {
 	completed, postTravel                   bool

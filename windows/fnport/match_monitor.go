@@ -28,6 +28,7 @@ const (
 )
 
 type matchEvent struct {
+	failedAt     string
 	at           time.Time
 	phase        matchPhase
 	code         string
@@ -92,6 +93,7 @@ func latestMatchEvent(data []byte, since, now time.Time) matchEvent {
 		switch {
 		case a.failed != "":
 			next.phase = failedMatch
+			next.failedAt = a.failed
 			next.detail = a.description()
 			next.assetsFailed = a.failed == "загрузка контента"
 			if near {
@@ -204,22 +206,26 @@ func (e *engine) confirmsTravel(m matchEvent, now time.Time) bool {
 }
 
 type matchLogCursor struct {
-	incomplete bool
-	guide      gameGuide
-	content    contentHealth
-	quality    phaseQuality
-	size       int64
-	modified   time.Time
-	previous   os.FileInfo
+	registration matchRegistration
+	unavailable  bool
+	incomplete   bool
+	guide        gameGuide
+	content      contentHealth
+	quality      phaseQuality
+	size         int64
+	modified     time.Time
+	previous     os.FileInfo
 }
 
 func (l *matchLogCursor) read(path string, since, now time.Time) (matchEvent, bool) {
+	l.unavailable = true
 	stat, err := os.Stat(path)
 	if err != nil || !stat.Mode().IsRegular() {
 		return matchEvent{}, false
 	}
 	same := l.previous != nil && os.SameFile(stat, l.previous)
 	if same && l.size == stat.Size() && l.modified.Equal(stat.ModTime()) {
+		l.unavailable = false
 		return matchEvent{}, false
 	}
 	reset := l.previous != nil && (!same || stat.Size() < l.size)
@@ -239,6 +245,7 @@ func (l *matchLogCursor) read(path string, since, now time.Time) (matchEvent, bo
 			return matchEvent{}, false
 		}
 	}
+	l.unavailable = false
 	l.incomplete = len(data) == 0 || data[len(data)-1] != '\n'
 	first := l.previous == nil
 	l.size, l.modified, l.previous = stat.Size(), stat.ModTime(), stat
@@ -253,10 +260,12 @@ func (l *matchLogCursor) read(path string, since, now time.Time) (matchEvent, bo
 	}
 	event := latestMatchEvent(data, cutoff, now)
 	if reset {
+		l.registration = matchRegistration{}
 		l.quality = phaseQuality{}
 		l.content = contentHealth{}
 		l.guide = gameGuide{}
 	}
+	l.registration.read(data, since, now)
 	l.guide.read(data, since, now)
 	if !first || l.modified.After(since) {
 		l.guide.logAt = now
@@ -352,6 +361,9 @@ func (c *controller) watchMatch(e *engine, started time.Time, stop <-chan struct
 			if e.trial != nil {
 				if pick := e.trial.pick.Load(); pick != nil {
 					c.health.route = pick.route
+					if pick.route == originalPath {
+						c.health.route = matchRouteLabel(c.set)
+					}
 				}
 			}
 			c.health.sample(silence, now)
@@ -383,7 +395,7 @@ func (c *controller) watchMatch(e *engine, started time.Time, stop <-chan struct
 				}
 				changes.Add(1)
 			}
-			c.support.record(now, display, c.health, c.content)
+			c.support.observe(now, display, c.health, c.content, cursor.registration)
 			if !changed && !save {
 				c.mu.Unlock()
 				continue

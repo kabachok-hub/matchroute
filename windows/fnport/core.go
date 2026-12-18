@@ -509,6 +509,8 @@ func (c *controller) startLocked() {
 		c.health.route = "автоподбор"
 	}
 	started := c.since
+	c.watchCursor = matchLogCursor{}
+	c.support.registration = matchRegistration{}
 	c.support.lastPhase = returnedMatch
 	c.support.record(started, c.match, c.health, c.content)
 	c.mu.Unlock()

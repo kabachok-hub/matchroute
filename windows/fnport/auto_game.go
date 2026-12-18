@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"github.com/YUNGSLXRD/fnport/windows/internal/qos"
+	"github.com/YUNGSLXRD/fnport/windows/internal/support"
 	"github.com/YUNGSLXRD/fnport/windows/internal/wnet"
 	"net"
 	"net/netip"
@@ -11,7 +12,10 @@ import (
 	"time"
 )
 
-type gamePick struct{ route, backup, detail string }
+type gamePick struct {
+	diagnostics           *support.Selection
+	route, backup, detail string
+}
 
 const (
 	originalPath = "сохранённый маршрут"
@@ -103,23 +107,32 @@ func (e *engine) selectGame(parent context.Context, s settings) {
 		end()
 	}
 	_, cost := pickBase(d, w)
+	relay := "не требовался"
 	reason := "проверка не понадобилась"
 	if g.excluded["masque"] {
+		relay = "исключён после ошибки"
 		reason = "пропущен после ошибки"
 	} else if cost >= 85 && ctx.Err() == nil && g.pick.Load() == nil {
 		// Isolate probe counters from the actual game.
 		if relayTrust != "" && g.device(ctx, filepath.Join(filepath.Dir(warpStatePath()), "masque-device.bin")) != nil {
+			relay = "нет доступа"
 			reason = "не удалось получить доступ, сохранён резерв"
 		} else {
 			probe := &gameTrial{conf: g.conf, endpoint: g.endpoint}
 			m = measureGame(ctx, probe.dial)
+			relay = "проверен"
 			reason = gameMetric(m)
 			if m.Sent == 0 {
+				relay = "нет ответа"
 				reason = "занят или недоступен"
 			}
 		}
 	}
 	p := chooseGame(d, w, m)
+	if ctx.Err() != nil && cost >= 85 && !g.excluded["masque"] {
+		relay = "проверка прервана"
+	}
+	p.diagnostics = &support.Selection{Direct: probeStats(d), Warp: probeStats(w), Masque: probeStats(m), Relay: relay}
 	p.detail = fmt.Sprintf("Напрямую %s · WARP %s · MASQUE %s", gameMetric(d), gameMetric(w), reason)
 	if g.release != nil && (p.backup != warpPath || g.pick.Load() != nil) {
 		g.release()

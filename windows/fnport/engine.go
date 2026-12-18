@@ -375,7 +375,14 @@ func (e *engine) assign(f *uflow) {
 			e.trial.failed.Add(1)
 			prev := e.trial.pick.Load()
 			route = prev.backup
-			e.trial.pick.CompareAndSwap(prev, &gamePick{route: route, backup: route, detail: "MASQUE недоступен. Использую резерв."})
+			next := *prev
+			next.route, next.detail = route, "MASQUE недоступен. Использую резерв."
+			if prev.diagnostics != nil {
+				stats := *prev.diagnostics
+				stats.Fallback = true
+				next.diagnostics = &stats
+			}
+			e.trial.pick.CompareAndSwap(prev, &next)
 			logf("MASQUE недоступен. Резерв — %s", route)
 			changes.Add(1)
 		}
