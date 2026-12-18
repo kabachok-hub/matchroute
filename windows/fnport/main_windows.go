@@ -27,6 +27,9 @@ import (
 
 func main() {
 	atLogon := slices.Contains(os.Args[1:], startupArgument)
+	if atLogon && isPrivatePreview() {
+		return
+	}
 	if otherInstance(!atLogon) {
 		return
 	}
@@ -118,6 +121,9 @@ func (g *gui) quitApp() {
 const appID = "kabachok-hub.matchroute"
 
 func registerAppID() {
+	if isPrivatePreview() {
+		return
+	}
 	dir, err := os.UserCacheDir() // %LOCALAPPDATA%
 	if err != nil {
 		return

@@ -51,6 +51,16 @@ func (g gameGuide) eligible(m matchEvent, now time.Time) bool {
 	return m.phase == failedMatch && m.repair && !m.at.IsZero() && now.Sub(m.at) < 2*time.Minute && g.returned(m, now)
 }
 
+const retryObservationGap = 2500 * time.Millisecond
+
+// A countdown is valid only while we have consecutive observations.
+// Check wall time as well: some monotonic clocks pause during sleep.
+func continuousRetryObservation(from, now time.Time) bool {
+	elapsed := now.Sub(from)
+	wall := now.Round(0).Sub(from.Round(0))
+	return !from.IsZero() && elapsed >= 0 && elapsed <= retryObservationGap && wall >= 0 && wall <= retryObservationGap
+}
+
 type retryCountdown struct {
 	at, last, failure time.Time
 }
@@ -60,7 +70,7 @@ func (r *retryCountdown) tick(now, failure time.Time, allowed bool) int {
 		*r = retryCountdown{}
 		return -1
 	}
-	if !failure.Equal(r.failure) || now.Sub(r.last) > 2500*time.Millisecond || now.Before(r.last) {
+	if !failure.Equal(r.failure) || !continuousRetryObservation(r.last, now) {
 		*r = retryCountdown{at: now, failure: failure}
 	}
 	r.last = now
@@ -95,25 +105,52 @@ type retryGuard struct {
 func (c *controller) retryCandidate(now time.Time) retryGuard {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	if c.st != stateOn || !c.retryArmed || !c.guide.eligible(c.match, now) {
+	return c.retryCandidateLocked(now)
+}
+
+// Called under c.mu. Missing network or log evidence never arms an auto stop.
+func (c *controller) retryCandidateLocked(now time.Time) retryGuard {
+	if c.st != stateOn || !c.retryArmed || c.eng == nil || c.eng.sessionNetwork == "" || c.networkChanged ||
+		c.watchPath == "" || c.watchCursor.previous == nil || c.watchCursor.unavailable || c.watchCursor.incomplete ||
+		!c.guide.eligible(c.match, now) {
 		return retryGuard{}
 	}
 	return retryGuard{c.eng, c.match.at}
 }
+
 func (c *controller) stopForRetry(expected retryGuard, now time.Time) bool {
+	return c.stopForRetryChecked(expected, now, currentNetwork, time.Now)
+}
+
+func (c *controller) stopForRetryChecked(expected retryGuard, now time.Time, network func(string) string, clock func() time.Time) bool {
 	c.applyMu.Lock()
 	defer c.applyMu.Unlock()
-	if expected.eng == nil || expected != c.retryCandidate(now) {
-		return false
-	}
 	c.mu.Lock()
-	path, cursor := c.watchPath, c.watchCursor
+	allowed := expected.eng != nil && expected == c.retryCandidateLocked(now)
+	path, cursor, adapter := c.watchPath, c.watchCursor, c.set.Adapter
 	c.mu.Unlock()
-	if !cursor.safeToRetry(path, expected.failed, now) || expected.eng.gameActive(now) || expected != c.retryCandidate(now) {
+	if !allowed || network(adapter) != expected.eng.sessionNetwork || !cursor.safeToRetry(path, expected.failed, now) {
 		return false
 	}
-	c.stopLocked()
-	return true
+	fresh := clock()
+	if !continuousRetryObservation(now, fresh) || expected.eng.gameActive(fresh) {
+		return false
+	}
+	return c.commitRetry(expected, fresh, path, cursor, adapter)
+}
+
+// The final controller decision and stateOn -> stateStopping happen under
+// one lock. No network lookup, log read, or resource teardown runs in it.
+func (c *controller) commitRetry(expected retryGuard, now time.Time, path string, cursor matchLogCursor, adapter string) bool {
+	return c.stopIfLocked(func() bool {
+		return c.retrySnapshotCurrentLocked(expected, now, path, cursor, adapter)
+	})
+}
+
+func (c *controller) retrySnapshotCurrentLocked(expected retryGuard, now time.Time, path string, cursor matchLogCursor, adapter string) bool {
+	return expected.eng != nil && expected == c.retryCandidateLocked(now) &&
+		c.watchPath == path && c.watchCursor.previous == cursor.previous &&
+		c.watchCursor.modified.Equal(cursor.modified) && c.watchCursor.size == cursor.size && c.set.Adapter == adapter
 }
 
 func (v *view) guideText(now time.Time, on bool, m matchEvent, g gameGuide, title, body string) (string, string) {
@@ -133,8 +170,21 @@ func (v *view) guideText(now time.Time, on bool, m matchEvent, g gameGuide, titl
 		}
 		return title, body
 	}
-	if !v.retry.at.IsZero() && m.phase == failedMatch && v.retry.failure.Equal(m.at) {
-		return "Повторная настройка", fmt.Sprintf("Через %d с связь временно прервётся. Оставайтесь в лобби. Чтобы отменить повтор, перейдите на другую вкладку.", max(0, 12-int(now.Sub(v.retry.at)/time.Second)))
+	if m.phase == failedMatch && m.repair {
+		guard := v.ctl.retryCandidate(now)
+		if guard.eng != nil && guard.failed.Equal(m.at) && !v.retry.at.IsZero() && v.retry.failure.Equal(m.at) {
+			return "Повторная настройка", fmt.Sprintf("Через %d с связь временно прервётся. Оставайтесь в лобби. Чтобы отменить повтор, перейдите на другую вкладку.", max(0, 12-int(now.Sub(v.retry.at)/time.Second)))
+		}
+		if guard.eng == nil {
+			hint := "Маршрут оставлен без изменений. После возвращения в лобби можно нажать «Решить проблему»."
+			if m.detail != "" {
+				hint = m.detail + " " + hint
+			}
+			return title, hint
+		}
+	}
+	if m.phase == silentMatch || (m.pendingEntry() && m.repair) {
+		return title, "Вход не подтверждён. Маршрут не меняется автоматически. Если в игре появилась ошибка, вернитесь в лобби и нажмите «Решить проблему»."
 	}
 	if m.phase == waitingMatch && !g.logAt.IsZero() && now.Sub(g.logAt) < 45*time.Second {
 		if g.lobby {
@@ -175,7 +225,7 @@ func (l matchLogCursor) safeToRetry(path string, failed, now time.Time) bool {
 	}
 	prev := l.previous
 	next, _ := l.read(path, failed, now)
-	if l.incomplete || !os.SameFile(prev, l.previous) {
+	if l.unavailable || l.incomplete || !os.SameFile(prev, l.previous) {
 		return false
 	}
 	if next.at.After(failed) || !l.guide.lobby || !l.guide.phaseAt.After(failed) {
@@ -223,7 +273,7 @@ func (n *guideNotifications) update(c *controller, k *checker, now time.Time) (s
 	}
 	if repeatedHigh && m.phase == returnedMatch && guide.returned(m, now) && h.quality.hasPing && h.quality.ping >= 90 && h.quality.at.After(n.lastPing) && !h.quality.at.Before(m.at) {
 		n.lastPing = h.quality.at
-		return "Повышенный пинг в Fortnite", fmt.Sprintf("По итогам этапа %.0f мс. В лобби откройте MatchRoute и нажмите «Проверить другой маршрут».", h.quality.ping)
+		return "Повышенный пинг в Fortnite", fmt.Sprintf("По итогам этапа %.0f мс. В лобби откройте MatchRoute и нажмите «%s».", h.quality.ping, setupRecheckLabel)
 	}
 	return "", ""
 }

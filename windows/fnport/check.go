@@ -368,9 +368,14 @@ func formatSystemProxyConflict(enabled uint64, server string) string {
 	return fmt.Sprintf("системный прокси Windows (%s)", s)
 }
 
-func activeNetworkConflict() string {
+func activeNetworkConflict() string { return networkConflictFor("") }
+
+func networkConflictFor(adapter string) string {
 	if tunnel := activeForeignTunnel(); tunnel != "" {
-		return "ВПН «" + tunnel + "»"
+		info, err := physical(adapter)
+		if err != nil || !preferUplink(info, 0, wnet.IfaceInfo{}, 0) {
+			return "ВПН «" + tunnel + "»"
+		}
 	}
 	if bypass := activeBypassConflict(); bypass != "" {
 		return bypass
@@ -388,7 +393,7 @@ func (k *checker) run(cur settings) *checkResult {
 			w.close()
 		}
 	}()
-	r := &checkResult{PortKept: "unknown", Settings: cur, ForeignVPN: activeNetworkConflict()}
+	r := &checkResult{PortKept: "unknown", Settings: cur, ForeignVPN: networkConflictFor(cur.Adapter)}
 	if r.ForeignVPN != "" {
 		k.say("ВНИМАНИЕ: обнаружен активный %s — проверка провайдера и обход могут конфликтовать.", r.ForeignVPN)
 	}

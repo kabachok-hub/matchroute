@@ -4,6 +4,7 @@
 package qos
 
 import (
+	"context"
 	"crypto/rand"
 	"encoding/binary"
 	"math/bits"
@@ -227,11 +228,32 @@ func probe(host netip.Addr, n int, fake []byte, ttl int, gap time.Duration) (Rou
 // Ping: the best RTT of a few echo packets from a fresh socket on the physical interface;
 // 0 without replies. Far below the 25 packets that freeze a flow.
 func Ping(host netip.Addr, packets int) time.Duration {
+	return PingContext(context.Background(), host, packets)
+}
+
+// PingContext stops a pending echo read when the owning window closes.
+func PingContext(ctx context.Context, host netip.Addr, packets int) time.Duration {
+	if ctx.Err() != nil {
+		return 0
+	}
 	c, err := wnet.ListenUDP(0, true)
 	if err != nil {
 		return 0
 	}
+	return pingSocket(ctx, c, host, packets)
+}
+
+type echoSocket interface {
+	WriteToUDPAddrPort([]byte, netip.AddrPort) (int, error)
+	ReadFromUDPAddrPort([]byte) (int, netip.AddrPort, error)
+	SetReadDeadline(time.Time) error
+	Close() error
+}
+
+func pingSocket(ctx context.Context, c echoSocket, host netip.Addr, packets int) time.Duration {
 	defer c.Close()
+	stop := context.AfterFunc(ctx, func() { _ = c.Close() })
+	defer stop()
 	dst := netip.AddrPortFrom(host, EchoPort)
 	var tag [2]byte
 	rand.Read(tag[:])
@@ -239,6 +261,9 @@ func Ping(host netip.Addr, packets int) time.Duration {
 	var best time.Duration
 	buf := make([]byte, 2048)
 	for i := range sent {
+		if ctx.Err() != nil {
+			return 0
+		}
 		payload := Packet(tag, i)
 		sent[i] = time.Now()
 		if _, err := c.WriteToUDPAddrPort(payload, dst); err != nil {

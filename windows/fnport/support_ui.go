@@ -136,7 +136,7 @@ func (p *reportPanel) update(gtx C, v *view, r *autoSetupResult) {
 			p.status = "Пока нет данных. Включите MatchRoute или выполните автонастройку."
 			return
 		}
-		p.short = v.ctl.shortReport()
+		p.short = fallbackSnapshotText(s)
 		p.snapshot = &s
 	}
 	if p.copyID.Clicked(gtx) && p.id != "" {

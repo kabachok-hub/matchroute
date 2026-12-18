@@ -2,12 +2,15 @@ package main
 
 import (
 	"fmt"
+	"github.com/YUNGSLXRD/fnport/windows/internal/support"
 	"time"
 )
 
 // Diagnostic snapshot for this launch only. No raw log lines, endpoints,
 // account names, custom node labels or credentials.
 type matchHealth struct {
+	channel                     string
+	peers                       peerUDPStats
 	quality                     phaseQuality
 	matchAt, repeated           time.Time
 	peakGap, queue, write       time.Duration
@@ -45,10 +48,20 @@ func (h *matchHealth) sample(s matchSilence, now time.Time) {
 	}
 }
 func (c *controller) shortReport() string {
+	return c.shortReportAt(time.Now())
+}
+
+func (c *controller) shortReportAt(now time.Time) string {
 	c.mu.Lock()
 	eng := c.eng
 	assets := c.content
+	reg := c.watchCursor.registration
+	fresh := !c.networkChanged && !c.watchCursor.unavailable
 	h, m, on := c.health, c.match, c.st == stateOn
+	allIPv4 := c.set.Connection.Enabled && c.set.Connection.tunnelsAllIPv4()
+	bypassGames := c.set.Connection.Enabled && c.set.Connection.BypassGames
+	isWarp := c.set.Connection.Enabled && c.set.Connection.Protocol == "warp"
+	warpMTU := c.set.Warp.MTU
 	c.mu.Unlock()
 	state := "выключен"
 	if on {
@@ -59,8 +72,10 @@ func (c *controller) shortReport() string {
 			h.route = pick.route
 		}
 	}
-	if h.route == "" {
-		h.route = "нет замера"
+	switch h.route {
+	case directPath, warpPath, relayPath, originalPath, "через ВПН", "автоподбор":
+	default:
+		h.route = "неизвестно"
 	}
 	status := "нет подтверждения"
 	switch m.phase {
@@ -72,25 +87,49 @@ func (c *controller) shortReport() string {
 		status = "нет ответов"
 	case failedMatch:
 		status = "ошибка входа"
-		if m.code != "" {
-			status += " №" + m.code
+		if code := reportErrorCode(m.code); code != "" {
+			status += " №" + code
 		}
 	case searchingMatch, joinedSession, traveledSession:
 		status = "подключение"
 	case previousMatch:
 		status = "вход до запуска"
 	}
-	report := fmt.Sprintf("MatchRoute %s, %s. Игра: %s. Матч: %s.", version, state, h.route, status)
+	report := fmt.Sprintf("MatchRoute %s, %s. Выбран для игры: %s. Матч: %s.", version, state, h.route, status)
+	if allIPv4 {
+		if bypassGames {
+			report += " Режим: весь IPv4 (игры напрямую)."
+		} else {
+			report += " Режим: весь IPv4."
+		}
+	}
+	if isWarp && warpMTU > 0 {
+		report += fmt.Sprintf(" WARP MTU %d.", warpMTU)
+	}
+	if on && fresh && !reg.at.IsZero() && !m.at.Before(reg.at) && now.Sub(reg.at) <= 30*time.Minute && now.After(reg.at) {
+		if region := regionCode(reg.region); region != "" {
+			report += " Подбор " + region + "."
+		}
+		if support.KnownSite(reg.info.Site) {
+			report += " Площадка " + reg.info.Site + "."
+			if reg.siteMS > 0 {
+				report += fmt.Sprintf(" Тест Fortnite до матча %d мс.", reg.siteMS)
+			}
+		}
+	}
+	if channel := liveChannel(now, m, h); on && channel != "" {
+		report += " Обмен MatchRoute — " + channel + "."
+	}
 	if !h.observed.IsZero() {
-		report += fmt.Sprintf(" В %s UDP исх/вх %d/%d.", h.observed.Format("15:04:05"), h.sent, h.received)
+		report += fmt.Sprintf(" UDP исх/вх %d/%d (%s).", h.sent, h.received, reportAge(h.observed, now))
 		if !h.lastReply.IsZero() {
-			report += " Ответ в " + h.lastReply.Format("15:04:05") + "."
+			report += " Последний ответ: " + reportAge(h.lastReply, now) + "."
 		}
 	}
 	if h.stalls > 0 {
-		report += fmt.Sprintf(" Пауз без ответа: %d, последняя в %s.", h.stalls, h.lossAt.Format("15:04:05"))
+		report += fmt.Sprintf(" Пауз без ответа: %d, последняя: %s.", h.stalls, reportAge(h.lossAt, now))
 	}
-	if stats := h.quality.summary(); stats != "" {
+	if stats := h.quality.summaryTimes(func(at time.Time) string { return reportAge(at, now) }); stats != "" {
 		report += " " + stats
 	}
 	if h.quality.repeat.After(h.matchAt) {
@@ -102,11 +141,26 @@ func (c *controller) shortReport() string {
 	if h.queue > 0 || h.write > 0 || h.drops > 0 {
 		report += fmt.Sprintf(" Очередь/запись до %d/%d мс, сбросов %d.", h.queue.Milliseconds(), h.write.Milliseconds(), h.drops)
 	}
-	if info := assets.summary(); info != "" {
+	if info := assets.summaryWithPrefix("Ресурсы (" + reportAge(assets.at, now) + ")"); info != "" {
 		report += " " + info
 	}
+	if h.received == 0 && h.peers.Peers > 0 && (h.peers.Matched > 0 || m.entered() || m.phase == returnedMatch) {
+		report += fmt.Sprintf(" UDP к адресам матча: адресов %d, потоков %d (в awsEU %d, 9k=%d/15k=%d/др=%d), исх/вх %d/%d.",
+			h.peers.Peers, h.peers.Matched, h.peers.InRoutes, h.peers.Port9k, h.peers.Port15k, h.peers.PortOther, h.peers.Out, h.peers.In)
+	}
 	if on && eng != nil && eng.trial != nil {
-		report += " " + eng.trial.status()
+		sent, received := eng.trial.sent.Load(), eng.trial.received.Load()
+		if sent != 0 || received != 0 {
+			report += fmt.Sprintf(" MASQUE за запуск, исх/вх %d/%d.", sent, received)
+		} else if h.route == relayPath {
+			report += " Игровые пакеты через MASQUE не зафиксированы (исх/вх 0/0)."
+		}
+		if eng.trial.manualSkip.Load() {
+			report += " MASQUE пропущен вручную."
+		}
+		if sk := eng.trial.skippedNon9k.Load(); sk > 0 {
+			report += fmt.Sprintf(" Потоков игры вне 9000-9999: %d.", sk)
+		}
 	}
 	return report
 }

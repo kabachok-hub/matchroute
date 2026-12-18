@@ -184,7 +184,7 @@ func (r *connectionRouter) dropsQUIC(src, dst netip.AddrPort, game bool) bool {
 }
 
 func (s connectionSettings) selects(owner wnet.ProcessOwner, domain string) bool {
-	if !s.Enabled {
+	if !s.Enabled || s.previewOpenAIHost(domain) {
 		return false
 	}
 	if s.preferIslandTunnel(domain) || (s.Epic && vpn.MatchEpic(domain, nil)) {

@@ -27,12 +27,12 @@ func TestFortniteReportStagesAndPrivacy(t *testing.T) {
 	}
 	s := defaultSettings()
 	report := fortniteSnapshot{}.withFortniteAttempts(newController(s).report(&checkResult{Settings: s, Freeze: "no"}), got)
-	for _, want := range []string{"23:59:50", "Этап перехода в игру завершён", "00:00:07", "Истекло время подбора игроков (77,9 с)", "Подключение к сессии не начиналось"} {
+	for _, want := range []string{"Fortnite, попытка 1", "Этап перехода в игру завершён", "Fortnite, попытка 2", "Истекло время подбора игроков (77,9 с)", "Подключение к сессии не начиналось"} {
 		if !strings.Contains(report, want) {
 			t.Errorf("report missing %q", want)
 		}
 	}
-	for _, private := range []string{"PrivatePlayer", "PrivateValue", "192.0.2.15", "?token=PrivateValue", "1111-2222-3333", "LinkId", "MatchmakingLog"} {
+	for _, private := range []string{"23:59:50", "00:00:07", "PrivatePlayer", "PrivateValue", "192.0.2.15", "?token=PrivateValue", "1111-2222-3333", "LinkId", "MatchmakingLog"} {
 		if strings.Contains(report, private) {
 			t.Error("raw game data leaked into report")
 		}

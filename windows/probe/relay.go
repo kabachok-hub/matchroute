@@ -144,8 +144,9 @@ func (r *relay) run() {
 		if plan.fake != nil && f.out.Load() == 1 {
 			read2 = time.Now() // the pause after the fake is not the relay's speed
 		}
-		f.conn.WriteToUDPAddrPort(p.Payload, p.Dst)
+		// A loopback reply can arrive before WriteToUDPAddrPort returns.
 		f.timeOut(p.Payload, read2)
+		f.conn.WriteToUDPAddrPort(p.Payload, p.Dst)
 	}
 }
 

@@ -7,6 +7,7 @@ import (
 	"net"
 	"os"
 	"path/filepath"
+	"sort"
 	"strings"
 	"time"
 
@@ -90,7 +91,7 @@ func mergeSeries(a, b tunnelUDPReport) tunnelUDPReport {
 	}
 	if b.Cutoff > 0 {
 		a.Cutoff = a.Sent + b.Cutoff
-	} else if b.Got == 0 {
+	} else if b.Sent > 0 && b.Got == 0 {
 		a.Cutoff = a.Sent
 	}
 	a.OK = a.OK && b.OK
@@ -151,45 +152,132 @@ func saveMatch(path string, r matchRecord) error {
 	return os.Rename(tmp, path)
 }
 
-type routeScore struct{ sum, n, bad int }
+type routeScore struct {
+	sum, n, bad int
+	lastGood    time.Time
+}
 
+// A preference must come from separate real matches, never from a saved
+// selection, a partial record, or multiple updates to one game session.
 func gameScores(records []matchRecord, network string, now time.Time) map[string]routeScore {
 	scores := map[string]routeScore{}
+	if network == "" {
+		return scores
+	}
+	var fresh []matchRecord
+	routes := map[time.Time]string{}
+	ambiguous := map[time.Time]bool{}
 	for _, r := range records {
-		if network == "" || r.Network != network || r.Node == "" || r.Replies < qos.PassMin || now.Before(r.When) || now.Sub(r.When) >= 7*24*time.Hour {
+		if r.Network != network || r.Node == "" || r.Session.IsZero() || r.When.IsZero() ||
+			r.Session.After(r.When) || now.Before(r.When) || now.Sub(r.Session) >= 7*24*time.Hour ||
+			r.Replies < qos.PassMin {
 			continue
 		}
+		session := r.Session.UTC()
+		if node, exists := routes[session]; exists && node != r.Node {
+			ambiguous[session] = true
+		}
+		routes[session] = r.Node
+		fresh = append(fresh, r)
+	}
+	sort.SliceStable(fresh, func(i, j int) bool { return fresh[i].When.After(fresh[j].When) })
+	seen := map[time.Time]bool{}
+	for _, r := range fresh {
+		session := r.Session.UTC()
+		if ambiguous[session] || seen[session] {
+			continue
+		}
+		seen[session] = true
 		v := scores[r.Node]
-		if v.n >= 5 {
+		if v.n >= 5 || ((r.Ping <= 0 || r.Ping > 1500) && r.Stalls <= 0) {
 			continue
 		}
 		ms := r.Ping
-		if ms <= 0 {
-			ms = 85
+		if ms <= 0 || ms > 1500 {
+			ms = 90 // Stalls still count as negative evidence without a measured ping.
 		}
-		v.sum += min(ms, 1500) + min(3, max(0, r.Stalls))*100
+		v.sum += ms + min(3, max(0, r.Stalls))*100
 		v.n++
 		if ms >= 90 || r.Stalls > 0 {
 			v.bad++
+		} else if r.Session.After(v.lastGood) {
+			v.lastGood = r.Session
 		}
 		scores[r.Node] = v
 	}
 	return scores
 }
+
 func provenHint(records []matchRecord, network string, now time.Time) string {
 	scores := gameScores(records, network, now)
 	best, id := 9999, ""
-	for _, r := range records {
-		v := scores[r.Node]
-		if v.n == 0 || r.Network != network || r.Node == "direct" {
+	for node, v := range scores {
+		if node == "direct" || v.n < 2 || v.bad != 0 || now.Sub(v.lastGood) > 72*time.Hour {
 			continue
 		}
-		cost := v.sum/v.n - min(v.n-1, 3)*3
-		if cost < best {
-			best, id = cost, r.Node
+		cost := v.sum / v.n
+		other := scores[id]
+		if cost < best || cost == best && (v.n > other.n ||
+			v.n == other.n && (v.lastGood.After(other.lastGood) || v.lastGood.Equal(other.lastGood) && node < id)) {
+			best, id = cost, node
 		}
 	}
 	return id
+}
+
+// First determine the synthetic winner without history. A proven route may
+// then win a near tie with that fixed baseline; applying a historical bonus
+// inside a pairwise fold makes the result depend on the probe order.
+func bestGameRoute(checked []vpnEvalResult, proven string, eligible func(vpnEvalResult) bool) *vpnEvalResult {
+	var baseline, historical *vpnEvalResult
+	for i := range checked {
+		v := &checked[i]
+		if eligible != nil && !eligible(*v) {
+			continue
+		}
+		if baseline == nil || strictlyBetterProbe(*v, *baseline) {
+			baseline = v
+		}
+		if proven != "" && routeID(v.Candidate.conn) == proven &&
+			(historical == nil || strictlyBetterProbe(*v, *historical)) {
+			historical = v
+		}
+	}
+	if baseline != nil && historical != nil && historical != baseline && gameHistoryNearTie(*historical, *baseline) {
+		return historical
+	}
+	return baseline
+}
+
+func strictlyBetterProbe(a, b vpnEvalResult) bool {
+	if betterVPNEval(a, b) {
+		return true
+	}
+	if betterVPNEval(b, a) {
+		return false
+	}
+	if a.UDP.primary != b.UDP.primary {
+		return a.UDP.primary
+	}
+	aID, bID := routeID(a.Candidate.conn), routeID(b.Candidate.conn)
+	if aID != bID {
+		if aID == "" || bID == "" {
+			return aID != ""
+		}
+		return aID < bID
+	}
+	return a.Candidate.label < b.Candidate.label
+}
+
+// History doesn't make a failed or degraded check usable. Measure both
+// routes on the primary beacon and require matching service coverage.
+func gameHistoryNearTie(historical, baseline vpnEvalResult) bool {
+	healthy := func(v vpnEvalResult) bool {
+		return v.RequiredOK && !v.slowInGame && v.UDP.OK && v.UDP.primary &&
+			v.UDP.MedianRTT > 0 && v.UDP.LossPct <= 3 && v.UDP.Jitter <= 50*time.Millisecond
+	}
+	return historical.AllServicesOK == baseline.AllServicesOK && healthy(historical) && healthy(baseline) &&
+		gameCost(historical)-gameCost(baseline) <= 15
 }
 
 func gameCandidate(s settings) (connectionSettings, bool) {

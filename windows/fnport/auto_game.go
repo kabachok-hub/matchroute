@@ -44,7 +44,21 @@ func pickBase(d, w tunnelUDPReport) (string, int) {
 	return originalPath, 10000
 }
 func chooseGame(d, w, m tunnelUDPReport) gamePick {
-	route, cost := pickBase(d, w)
+	return chooseGameFor(d, w, m, true)
+}
+
+func chooseGameFor(d, w, m tunnelUDPReport, allowDirect bool) gamePick {
+	var route string
+	var cost int
+	if allowDirect {
+		route, cost = pickBase(d, w)
+	} else {
+		cost = qualityCost(w)
+		route = originalPath
+		if cost < 10000 {
+			route = warpPath
+		}
+	}
 	pick := gamePick{route: route, backup: route}
 	if cost >= 85 && qualityCost(m)+12 < cost {
 		pick.route = relayPath
@@ -58,18 +72,21 @@ func measureGame(ctx context.Context, dial gameDial) tunnelUDPReport {
 	var sum tunnelUDPReport
 	for _, ip := range beaconFallback[:2] {
 		if ctx.Err() != nil {
-			return tunnelUDPReport{}
+			sum.OK = false
+			return sum
 		}
 		c, err := dial(ctx, netip.AddrPortFrom(netip.MustParseAddr(ip), qos.EchoPort))
 		if err != nil {
-			return tunnelUDPReport{}
+			sum.OK = false
+			return sum
 		}
 		r := probeUDPConn(ctx, c)
 		c.Close()
-		if ctx.Err() != nil || !r.OK {
-			return r
-		}
 		sum = mergeSeries(sum, r)
+		if ctx.Err() != nil || !r.OK {
+			sum.OK = false
+			return sum
+		}
 	}
 	return sum
 }
@@ -85,9 +102,17 @@ func (e *engine) selectGame(parent context.Context, s settings) {
 	ctx, cancel := context.WithTimeout(parent, 33*time.Second)
 	defer cancel()
 	var d, w, m tunnelUDPReport
-	// Respect a full-tunnel profile that does not allow direct game traffic.
-	if !g.excluded["direct"] && gameRouteID(s) == "direct" {
-		d = measureGame(ctx, wnet.DialUDP)
+	allowDirect := gameRouteID(s) == "direct"
+	// Always measure direct (via physical interface) when not excluded so full-IPv4
+	// profiles still record whether direct is markedly faster, without auto-forcing it.
+	if !g.excluded["direct"] {
+		if allowDirect {
+			d = measureGame(ctx, wnet.DialUDP)
+		} else {
+			dc, dend := context.WithTimeout(ctx, 8*time.Second)
+			d = measureGame(dc, wnet.DialUDP)
+			dend()
+		}
 	}
 	if !g.excluded["warp"] && !s.Connection.Enabled && s.Warp.ready() && qualityCost(d) >= 85 && g.pick.Load() == nil {
 		life, stop := context.WithCancel(parent)
@@ -106,12 +131,21 @@ func (e *engine) selectGame(parent context.Context, s settings) {
 		w = measureGame(wc, func(c context.Context, dst netip.AddrPort) (net.Conn, error) { return e.connection.dial(c, dst, true) })
 		end()
 	}
-	_, cost := pickBase(d, w)
+	cost := qualityCost(w)
+	if allowDirect {
+		_, cost = pickBase(d, w)
+	}
 	relay := "не требовался"
 	reason := "проверка не понадобилась"
 	if g.excluded["masque"] {
+		// Keep support.Selection.Relay within the v0.10.2 reportserver allowlist.
 		relay = "исключён после ошибки"
-		reason = "пропущен после ошибки"
+		if g.manualExcluded["masque"] {
+			g.manualSkip.Store(true)
+			reason = "пропущен вручную"
+		} else {
+			reason = "пропущен после ошибки"
+		}
 	} else if cost >= 85 && ctx.Err() == nil && g.pick.Load() == nil {
 		// Isolate probe counters from the actual game.
 		if relayTrust != "" && g.device(ctx, filepath.Join(filepath.Dir(warpStatePath()), "masque-device.bin")) != nil {
@@ -128,7 +162,7 @@ func (e *engine) selectGame(parent context.Context, s settings) {
 			}
 		}
 	}
-	p := chooseGame(d, w, m)
+	p := chooseGameFor(d, w, m, allowDirect)
 	if ctx.Err() != nil && cost >= 85 && !g.excluded["masque"] {
 		relay = "проверка прервана"
 	}

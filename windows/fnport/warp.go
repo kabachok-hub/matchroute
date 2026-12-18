@@ -302,7 +302,16 @@ func warpEndpoints(first string) []string {
 	return vpn.WarpEndpoints(first, lastEndpoint())
 }
 
+// Only the settings of the successfully returned attempt, not the contents
+// of remembered state. This is written before the tunnel is published.
+type warpAttemptConfig struct {
+	mtu    int
+	strong bool
+	i1     string
+}
+
 type warpTunnel struct {
+	attempt   warpAttemptConfig
 	closeOnce sync.Once
 	release   func()
 	dev       *device.Device
@@ -685,23 +694,38 @@ func warpFallbackAttempts(ws warpSettings, cands []quicFakeCandidate) []warpAtte
 // avoiding minutes of failed standard attempts on every reconnect or quick-setup check.
 // Only real startWarp() consults disk memory so unit tests of startWarpWithPlan stay deterministic.
 func startWarp(ws warpSettings) (*warpTunnel, error) {
+	var hint *rememberedWarpAdaptive
 	if !ws.StrongObfuscation && ws.MTU == 0 && ws.I1 == "" {
 		if v, ok := loadWarpAdaptiveFrom(warpAdaptivePath(), networkKey()); ok {
-			fastWS := ws
-			fastWS.StrongObfuscation = v.StrongObfuscation
-			if v.MTU != 0 {
-				fastWS.MTU = v.MTU
-			}
-			fastWS.I1 = v.I1
-			if fastWS.maxProbeEndpoints == 0 {
-				fastWS.maxProbeEndpoints = 5
-			}
-			if w, err := startWarpWith(fastWS); err == nil && w != nil {
-				return w, nil
-			}
+			hint = &v
 		}
 	}
-	return startWarpWithPlan(ws, startWarpWith)
+	return startWarpWithRemembered(ws, hint, startWarpWith)
+}
+
+func startWarpWithRemembered(ws warpSettings, hint *rememberedWarpAdaptive, connect func(warpSettings) (*warpTunnel, error)) (*warpTunnel, error) {
+	verified := func(attempt warpSettings) (*warpTunnel, error) {
+		w, err := connect(attempt)
+		if w != nil && err == nil {
+			w.attempt = warpAttemptConfig{mtu: attempt.MTU, strong: attempt.StrongObfuscation, i1: attempt.I1}
+		}
+		return w, err
+	}
+	if hint != nil {
+		fast := ws
+		fast.StrongObfuscation = hint.StrongObfuscation
+		if hint.MTU != 0 {
+			fast.MTU = hint.MTU
+		}
+		fast.I1 = hint.I1
+		if fast.maxProbeEndpoints == 0 {
+			fast.maxProbeEndpoints = 5
+		}
+		if w, err := verified(fast); err == nil && w != nil {
+			return w, nil
+		}
+	}
+	return startWarpWithPlan(ws, verified)
 }
 
 func startWarpWithPlan(ws warpSettings, connect func(warpSettings) (*warpTunnel, error)) (*warpTunnel, error) {
@@ -1513,7 +1537,10 @@ func runWarpSession(ws warpSettings, t *tcpRelay,
 		stop := startRouteRefresh(t.ctx, refresh)
 		defer stop()
 	}
-	w := t.connectWarp(ws, connect)
+	w := t.warp.Load()
+	if w == nil {
+		w = t.connectWarp(ws, connect)
+	}
 	if w == nil {
 		return
 	}
@@ -1598,6 +1625,11 @@ func runWarpSession(ws warpSettings, t *tcpRelay,
 // would forget the network otherwise. warp-freezes.json, not warp-state.json: that one was
 // written after a single site, false alarms among them, and kept everything in WARP for days
 func warpStatePath() string {
+	if isPrivatePreview() {
+		path := previewStatePath("warp-freezes.json")
+		_ = os.MkdirAll(filepath.Dir(path), 0700)
+		return path
+	}
 	dir, err := os.UserCacheDir()
 	if err != nil {
 		return filepath.Join(appDir(), "warp-freezes.json")
@@ -1710,7 +1742,7 @@ func (t *tcpRelay) connectWarp(ws warpSettings, connect func(warpSettings) (*war
 		}
 		t.state.Store(status)
 		changes.Add(1)
-		if ws.servicesOff {
+		if ws.servicesOff || (t.connection != nil && t.connection.settings.tunnelsAllIPv4()) {
 			logf("WARP %s. Подключение выбранных сервисов и приложений недоступно.", status)
 		} else {
 			logf("WARP %s. Сервисы Epic идут напрямую.", status)

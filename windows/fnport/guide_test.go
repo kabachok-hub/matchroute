@@ -29,7 +29,7 @@ func TestGuideRetryNeedsFreshLobby(t *testing.T) {
 	if !ok || !cursor.guide.eligible(m, now) || !cursor.safeToRetry(path, m.at, now) {
 		t.Fatal(m, cursor.guide)
 	}
-	c := controller{st: stateOn, eng: &engine{}, guide: cursor.guide, match: m}
+	c := controller{st: stateOn, eng: &engine{sessionNetwork: "fixture-wifi"}, guide: cursor.guide, match: m, watchPath: path, watchCursor: cursor}
 	if c.retryCandidate(now).eng != nil {
 		t.Fatal("manual route was armed")
 	}

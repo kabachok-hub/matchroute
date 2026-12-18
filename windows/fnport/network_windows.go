@@ -30,9 +30,20 @@ func currentNetwork(adapter string) string {
 		}
 		return networkID(info)
 	}
+	return networkID(defaultUplink())
+}
+
+// Only consider connected IPv4 default routes, never VPN /1s, game
+// prefixes or a local subnet. Keep metric addition wide and ties stable.
+func preferUplink(i wnet.IfaceInfo, metric uint64, best wnet.IfaceInfo, cost uint64) bool {
+	return i.Index != 0 && i.Addr.Is4() && i.Addr.IsGlobalUnicast() && !i.Tunnel && !wnet.IsAppAdapter(i.Alias) &&
+		(best.Index == 0 || metric < cost || metric == cost && i.Index < best.Index)
+}
+
+func defaultUplink() wnet.IfaceInfo {
 	routes, err := winipcfg.GetIPForwardTable2(windows.AF_INET)
 	if err != nil {
-		return ""
+		return wnet.IfaceInfo{}
 	}
 	var best wnet.IfaceInfo
 	var cost uint64
@@ -50,12 +61,12 @@ func currentNetwork(adapter string) string {
 				continue
 			}
 			metric := uint64(ip.Metric) + uint64(r.Metric)
-			if best.Index == 0 || metric < cost {
+			if preferUplink(i, metric, best, cost) {
 				best, cost = i, metric
 			}
 		}
 	}
-	return networkID(best)
+	return best
 }
 func (c *controller) changedNetwork() bool {
 	c.mu.Lock()

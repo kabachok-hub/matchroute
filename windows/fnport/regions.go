@@ -2,7 +2,9 @@ package main
 
 import (
 	"bytes"
+	"fmt"
 	"regexp"
+	"strconv"
 	"strings"
 	"time"
 
@@ -11,7 +13,18 @@ import (
 
 // Settings, party matchmaking, a registration and a seat assignment are
 // independent observations. A selected EU region does not prove manual mode.
+// Bounded values from Fortnite's own QoS pass. These are not game RTTs.
+type siteProbe struct {
+	site, region string
+	at           time.Time
+	ms           int
+}
+
+var siteResult = regexp.MustCompile(`^LogQos: Verbose:\s+([A-Z0-9]{2,5}) \(([A-Z]+)\): ([0-9]{1,2})/([0-9]{1,2}) queries succeeded, average ping: ([0-9]{1,4})ms`)
+
 type regionLog struct {
+	sites                               [24]siteProbe
+	round                               time.Time
 	info                                support.RegionInfo
 	userAt, partyAt, bestAt, assignedAt time.Time
 }
@@ -19,6 +32,43 @@ type regionLog struct {
 var partyRegionLine = regexp.MustCompile("^LogParty: Verbose: previous party matchmaking regionID '[^']*' is now '([^']*)'")
 var bestRegionLine = regexp.MustCompile("^LogQos: .*OnQosEvaluationComplete.*Best region is '([^']*)'")
 var assignedSite = regexp.MustCompile("Matchmaking:SubRegion:([A-Za-z0-9]+)[, ]")
+
+func (r *regionLog) readSite(msg []byte, at time.Time) {
+	if at.Before(r.round) {
+		return
+	}
+	if bytes.Contains(msg, []byte("ping average detail per datacenter:")) && at.After(r.round) {
+		r.round = at
+		r.sites = [24]siteProbe{}
+		return
+	}
+	match := siteResult.FindSubmatch(msg)
+	if match == nil || !support.KnownSite(string(match[1])) {
+		return
+	}
+	ms, _ := strconv.Atoi(string(match[5]))
+	got, _ := strconv.Atoi(string(match[3]))
+	if got < 2 || !bytes.Equal(match[3], match[4]) || ms <= 0 || ms >= 9999 {
+		ms = 0
+	}
+	for i, s := range r.sites {
+		if s.site == "" || s.site == string(match[1]) {
+			if !at.Before(s.at) {
+				r.sites[i] = siteProbe{string(match[1]), regionCode(string(match[2])), at, ms}
+			}
+			return
+		}
+	}
+}
+func (r *regionLog) sitePing(reg matchRegistration) int {
+	for _, s := range r.sites {
+		if s.site != "" && s.site == reg.info.Site && s.region != "" && (reg.region == s.region || reg.region == "AUTO") &&
+			!s.at.After(reg.at) && reg.at.Sub(s.at) <= 15*time.Minute {
+			return s.ms
+		}
+	}
+	return 0
+}
 
 func regionCode(v string) string {
 	c := strings.ToUpper(strings.TrimSpace(v))
@@ -61,6 +111,9 @@ func (r *regionLog) read(data []byte, reg *matchRegistration, since, now time.Ti
 		if at.IsZero() || at.Before(since) || at.After(now.Add(2*time.Second)) {
 			continue
 		}
+		if bytes.HasPrefix(msg, []byte("LogQos:")) {
+			r.readSite(msg, at)
+		}
 		switch {
 		case bytes.HasPrefix(msg, []byte(user)) && at.After(r.userAt):
 			r.info.UserRegion = regionCode(string(msg[len(user):]))
@@ -86,8 +139,10 @@ func (r *regionLog) read(data []byte, reg *matchRegistration, since, now time.Ti
 		case !reg.at.IsZero() && !at.Before(reg.at) && at.After(r.assignedAt) && bytes.Contains(msg, []byte("][client_match_assigned]")):
 			r.assignedAt = at
 			reg.info.Site = ""
+			reg.siteMS = 0
 			if m := assignedSite.FindSubmatch(msg); m != nil && support.KnownSite(string(m[1])) {
 				reg.info.Site = string(m[1])
+				reg.siteMS = r.sitePing(*reg)
 			}
 		}
 	}
@@ -102,7 +157,7 @@ func regionSummary(info support.RegionInfo) string {
 		labels = append(labels, "группа — "+support.RegionName(info.PartyRegion))
 	}
 	if info.Site != "" {
-		labels = append(labels, "площадка "+info.Site)
+		labels = append(labels, "назначенная площадка "+info.Site)
 	}
 	if info.BestRegion != "" {
 		labels = append(labels, "по тесту Fortnite — "+support.RegionName(info.BestRegion))
@@ -114,17 +169,14 @@ func regionHint(l matchLogCursor, m matchEvent, h matchHealth, now time.Time) st
 	if l.unavailable || l.previous == nil || now.Sub(l.modified) > 2*time.Minute {
 		return ""
 	}
-	info := l.regions.current(now)
+	current := l.regions.current(now)
 	reg := l.registration
-	best := info.BestRegion
+	info := current
 	info.BestRegion = ""
-	if info.PartyRegion == info.UserRegion {
-		info.PartyRegion = ""
-	}
 	label := regionSummary(info)
 	if reg.at.IsZero() || now.Sub(reg.at) > 30*time.Minute {
-		if label == "" && best != "" {
-			return "По тесту Fortnite быстрее всего — " + support.RegionName(best) + ". Регион подбора уточним при поиске."
+		if label == "" && current.BestRegion != "" {
+			return "Лучшая оценка в тесте Fortnite — " + support.RegionName(current.BestRegion) + ". Фактический регион подбора пока неизвестен."
 		}
 		return label
 	}
@@ -133,25 +185,36 @@ func regionHint(l matchLogCursor, m matchEvent, h matchHealth, now time.Time) st
 		parts = append(parts, label)
 	}
 	if reg.region != "" {
-		prefix := "Подбор"
-		if m.phase == returnedMatch || m.phase == failedMatch || m.phase == waitingMatch {
-			prefix = "Последний подбор"
-		}
-		if reg.region == "AUTO" {
-			prefix += " (запрос)"
+		prefix := "Запрос подбора"
+		if m.phase == returnedMatch || m.phase == failedMatch || m.phase == waitingMatch || m.phase == previousMatch {
+			prefix = "Последний запрос подбора"
 		}
 		parts = append(parts, prefix+" — "+support.RegionName(reg.region))
 	}
 	if reg.info.Site != "" {
-		parts = append(parts, "площадка "+reg.info.Site)
+		site := "назначенная площадка " + reg.info.Site
+		if reg.siteMS > 0 {
+			site += fmt.Sprintf(" (тест Fortnite %d мс)", reg.siteMS)
+		}
+		parts = append(parts, site)
 	}
 	result := strings.Join(parts, " · ")
-	if reg.region == "" || reg.region == "AUTO" || l.regions.userAt.After(reg.at) && info.UserRegion != "" && info.UserRegion != "AUTO" && info.UserRegion != reg.region {
+	best := reg.info.BestRegion
+	if reg.region == "" || reg.region == "AUTO" || best == "" || current.BestRegion != best ||
+		strings.HasPrefix(reg.region, best) || strings.HasPrefix(best, reg.region) {
 		return result
 	}
-	high := m.entered() && h.quality.hasPing && h.quality.ping >= 90 && !h.quality.at.Before(reg.at)
-	if (high || m.repair && !m.at.Before(reg.at)) && best != "" && best != reg.region && !strings.HasPrefix(reg.region, best) && !strings.HasPrefix(best, reg.region) {
-		result += "\nПо тесту Fortnite быстрее регион «" + support.RegionName(best) + "». В лобби попробуйте его в настройках подбора."
+	if l.regions.userAt.After(reg.at) && current.UserRegion != reg.info.UserRegion ||
+		l.regions.partyAt.After(reg.at) && current.PartyRegion != reg.info.PartyRegion {
+		return result
 	}
-	return result
+	// A failed or delayed entry does not measure match RTT. Compare only a
+	// recent Fortnite phase sample after entry in this registration, when
+	// the current QoS observation agrees with the registration snapshot.
+	q := h.quality
+	if !m.entered() || m.at.Before(reg.at) || !q.hasPing || q.ping < 90 ||
+		q.at.Before(m.at) || q.at.After(now.Add(2*time.Second)) || now.Sub(q.at) > 15*time.Minute {
+		return result
+	}
+	return result + fmt.Sprintf("\nRTT матча — %.0f мс. Лучшая оценка в тесте Fortnite — «%s». В лобби можно сравнить этот регион вручную; задержка в следующем матче может отличаться.", q.ping, support.RegionName(best))
 }

@@ -25,6 +25,9 @@ var trialFolder, trialEndpoint, trialUntil string
 
 type gameTrial struct {
 	excluded               map[string]bool
+	manualExcluded         map[string]bool
+	manualSkip             atomic.Bool
+	skippedNon9k           atomic.Int64
 	standalone             *connectionRouter
 	release                func()
 	pick                   atomic.Pointer[gamePick]

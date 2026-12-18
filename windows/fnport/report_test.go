@@ -24,7 +24,7 @@ func TestReportHidesAddresses(t *testing.T) {
 		Scans: []fakeScan{{Fake: "quic_initial_vk_com.bin", Steps: []ttlReplies{{3, []int{30, 25, 25, 30}}}}}, Settings: defaultSettings()}, defaultSettings())
 	rep := c.report(r)
 	for _, want := range []string{"**Роутер сохраняет порт**: да", "Франкфурт 25, 25", "проба 1 — только первые 25", "Лондон 12, 25", "медленный повтор 30, 30", "медленный повтор нет измерения", "TTL 3: 30, 25, 25, 30", "TTL 4 (две полные серии)",
-		"aws-london:9082", "ПК x.x.x.x"} {
+		"Исходный журнал и имена адаптеров в отчёт не включены"} {
 		if !strings.Contains(rep, want) {
 			t.Errorf("no %q in\n%s", want, rep)
 		}
@@ -48,8 +48,8 @@ func TestReportKeepsSystemTunnelAtCheckTime(t *testing.T) {
 			t.Fatal("system tunnel reported as a direct connection", s)
 		}
 	}
-	if !strings.Contains(header, "happ-tun") {
-		t.Fatal("report lost the original adapter")
+	if strings.Contains(header, "happ-tun") || !strings.Contains(header, "имя скрыто") {
+		t.Fatal("adapter alias exposed or check-time evidence lost")
 	}
 }
 

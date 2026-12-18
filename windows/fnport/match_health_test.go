@@ -12,10 +12,7 @@ func TestMatchLossAfterEntry(t *testing.T) {
 	dst := netip.MustParseAddrPort("192.0.2.1:9017")
 	ctrl := netip.MustParseAddrPort("192.0.2.1:15017")
 	for _, tunnel := range []bool{false, true} {
-		event := matchEvent{at: start, phase: confirmedMatch}
-		if tunnel {
-			event.peers = []netip.AddrPort{dst, ctrl}
-		}
+		event := matchEvent{at: start, phase: confirmedMatch, peers: []netip.AddrPort{dst, ctrl}}
 		f, other := &uflow{match: !tunnel}, &uflow{match: true}
 		e := engine{flows: map[flowKey]*uflow{{dst: dst}: f, {dst: ctrl}: other}}
 		var watch matchSilence

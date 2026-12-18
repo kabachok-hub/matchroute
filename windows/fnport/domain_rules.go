@@ -123,7 +123,7 @@ func (b *winDNSBroker) refreshDomains(ctx context.Context, names []string) {
 		if ctx.Err() != nil {
 			return
 		}
-		if !vpn.MatchDomain(host, b.router.domainNames()) {
+		if b.router.settings.previewOpenAIHost(host) || !vpn.MatchDomain(host, b.router.domainNames()) {
 			continue
 		}
 		ips := b.dohPrimary.LookupA(ctx, host)

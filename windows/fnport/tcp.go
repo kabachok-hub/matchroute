@@ -151,16 +151,17 @@ func (t *tcpRelay) accept(r *tcp.ForwarderRequest) {
 		src := netip.AddrPortFrom(netip.AddrFrom4(id.RemoteAddress.As4()), id.RemotePort)
 		throughTunnel = !t.connection.directProcess(6, src, dst)
 	}
-	if throughTunnel && t.connection != nil && t.connection.settings.BypassRU {
+	if throughTunnel && t.connection != nil {
+		cs := t.connection.settings
 		svc := ""
-		if t.connection.leases != nil {
+		if cs.BypassRU && t.connection.leases != nil {
 			svc = t.connection.leases.ServiceOf(dst.Addr())
 		}
-		if dst.Port() == 443 {
-			t.acceptAllIPv4BypassRU(r, dst, svc)
+		if dst.Port() == 443 && (cs.BypassRU || previewDirectOpenAI == "on") {
+			t.acceptAllIPv4NamedTLS(r, dst, svc)
 			return
 		}
-		if svc == "direct_ru" {
+		if cs.BypassRU && svc == "direct_ru" {
 			throughTunnel = false
 		}
 	}
@@ -201,7 +202,7 @@ func (t *tcpRelay) accept(r *tcp.ForwarderRequest) {
 	splice(in, out)
 }
 
-func (t *tcpRelay) acceptAllIPv4BypassRU(r *tcp.ForwarderRequest, dst netip.AddrPort, existingSvc string) {
+func (t *tcpRelay) acceptAllIPv4NamedTLS(r *tcp.ForwarderRequest, dst netip.AddrPort, existingSvc string) {
 	var wq waiter.Queue
 	ep, terr := r.CreateEndpoint(&wq)
 	if terr != nil {
@@ -215,15 +216,10 @@ func (t *tcpRelay) acceptAllIPv4BypassRU(r *tcp.ForwarderRequest, dst netip.Addr
 
 	throughTunnel := true
 	if t.connection != nil {
-		if sni != "" {
-			if t.connection.settings.shouldBypassRU(sni) {
-				throughTunnel = false
-				if existingSvc == "" && t.connection.leases != nil {
-					t.connection.leases.AddStatic("direct_ru", []netip.Addr{dst.Addr()}, 10*time.Minute)
-				}
-			}
-		} else if existingSvc == "direct_ru" {
-			throughTunnel = false
+		direct, learnRU := t.connection.settings.fullIPv4DirectTLS(sni, existingSvc)
+		throughTunnel = !direct
+		if learnRU && t.connection.leases != nil {
+			t.connection.leases.AddStatic("direct_ru", []netip.Addr{dst.Addr()}, 10*time.Minute)
 		}
 	}
 
@@ -302,8 +298,9 @@ func (t *tcpRelay) acceptSplit(r *tcp.ForwarderRequest, dst netip.AddrPort) {
 	var owner wnet.ProcessOwner
 	isEpicConn, preferIsland := false, false
 	useNonWarpTunnel := false
+	openAIDirect := t.connection != nil && t.connection.settings.previewOpenAIHost(name)
 
-	if t.connection != nil && (t.connection.settings.Enabled || t.connection.trace != nil) {
+	if !openAIDirect && t.connection != nil && (t.connection.settings.Enabled || t.connection.trace != nil) {
 		t.connection.observe(6, src, dst, name, "tls_sni")
 		cs := t.connection.settings
 		if t.captureAll || t.connection.ownerLookup != nil || t.connection.trace != nil {
@@ -362,11 +359,11 @@ func (t *tcpRelay) acceptSplit(r *tcp.ForwarderRequest, dst netip.AddrPort) {
 	sent := false
 	var counted *countConn
 	var w *warpTunnel
-	listed := isEpicConn || t.warpName(name) || (name == "" && t.epicIP(dst.Addr()))
+	listed := !openAIDirect && (isEpicConn || t.warpName(name) || (name == "" && t.epicIP(dst.Addr())))
 	epic := listed
 	viaTunnel := false
 	tunnelLabel := t.epicTunnelLabel()
-	splitDirect := t.connection != nil && t.connection.settings.Enabled && t.connection.settings.DirectSplitTLS
+	splitDirect := !openAIDirect && t.connection != nil && t.connection.settings.Enabled && t.connection.settings.DirectSplitTLS
 	var cut atomic.Bool
 	if listed && t.warpBadRecently(shown) {
 		listed = false
@@ -458,7 +455,7 @@ func (t *tcpRelay) acceptSplit(r *tcp.ForwarderRequest, dst netip.AddrPort) {
 		}
 	}
 	serviceConn := t.fortniteRoutes.open(name, route, flowStarted)
-	if t.connection != nil && t.connection.trace != nil {
+	if !openAIDirect && t.connection != nil && t.connection.trace != nil {
 		var finish func()
 		out, finish = t.connection.trace.tcpConn(out, src, dst, name, route, flowStarted, len(first))
 		defer finish()

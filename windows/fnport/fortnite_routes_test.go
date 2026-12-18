@@ -29,7 +29,7 @@ func TestFortniteCopyWithoutProviderCheck(t *testing.T) {
 	old := s
 	old.Connection.Protocol = "vless"
 	rep = c.report(&checkResult{Settings: old, Adapter: "prior adapter", Freeze: "no"})
-	if !strings.Contains(rep, "prior adapter") || !strings.Contains(rep, "Подключение при копировании (WARP)") || strings.Contains(rep, "при копировании (VLESS)") {
+	if strings.Contains(rep, "prior adapter") || !strings.Contains(rep, "Сетевой адаптер при проверке") || !strings.Contains(rep, "Подключение при копировании (WARP)") || strings.Contains(rep, "при копировании (VLESS)") {
 		t.Fatal("current connection mixed up with settings at check time")
 	}
 }
@@ -134,7 +134,7 @@ func TestFortniteEntryAndRouteReport(t *testing.T) {
 	c.fortniteRoutes.open("links-public-service-live.ol.epicgames.com", "direct", prior)
 	c.fortniteRoutes.open("fortnite-matchmaking-public-service-live-eu.ol.epicgames.com", "direct", prior.Add(8*time.Second))
 	rep := c.fortniteSnapshot().withFortniteAttempts(c.report(nil), parseFortniteAttempts([]byte(log), now))
-	_, entry, ok := strings.Cut(rep, "**Fortnite, 21:00:20**")
+	_, entry, ok := strings.Cut(rep, "**Fortnite, попытка 1**")
 	if !ok {
 		t.Fatal("no recent attempt in report")
 	}

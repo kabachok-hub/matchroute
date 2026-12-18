@@ -43,6 +43,9 @@ var remoteDomains = struct {
 }{}
 
 func domainListsPath() string {
+	if isPrivatePreview() {
+		return previewStatePath("domain-lists.json")
+	}
 	dir, err := os.UserConfigDir()
 	if err != nil || dir == "" {
 		return ""

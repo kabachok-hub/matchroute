@@ -22,6 +22,14 @@ code{display:block;overflow-wrap:anywhere;padding:12px;background:#11141c;border
 <button id="copy">Скопировать отчёт</button>
 <p><small>Пик — самый высокий пинг за этап. Он не показывает, сколько времени держалась задержка. Серии потерь измеряются в пакетах, не в процентах.</small></p></div></section>
 <p>Для поддержки достаточно текста отчёта. Не отправляйте сам журнал, в нём могут быть личные данные.</p>
+<section aria-labelledby="safeReportsTitle" style="margin-top:20px">
+<h2 id="safeReportsTitle">Сводка обезличенных отчётов MatchRoute</h2>
+<p>Выберите готовый JSON-отчёт MatchRoute или массив не более чем из 16 таких отчётов. Не выбирайте необработанный журнал или настройки. Файл остаётся на этом компьютере.</p>
+<p><label>Локальный файл отчёта <input type="file" id="safeReports" accept=".json,application/json"></label></p>
+<div role="status" id="safeReportsStatus"></div>
+<textarea id="safeReportsOut" readonly rows="12" aria-label="Обезличенная сводка MatchRoute" hidden></textarea>
+<small>Считаются отчёты, а не люди. Маршрут из настроек и маршрут, по которому прошли пакеты, могут различаться.</small>
+</section>
 </main>
 <script>
 "use strict";
@@ -98,5 +106,212 @@ el("file").onchange=async e=>{
 el("copy").onclick=async()=>{
  el("out").select();
  try{await navigator.clipboard.writeText(el("out").value);el("copy").textContent="Скопировано"}catch{el("copy").textContent="Нажмите Ctrl+C"}
+};
+
+const MAX_REDACTED_BATCH=16, MAX_REDACTED_BYTES=16*16*1024;
+const SAFE_REPORT_VERSIONS=/^(?:dev|v?[0-9]{1,3}\.[0-9]{1,3}\.[0-9]{1,3}(?:-rc[0-9]{1,3})?)$/;
+const SAFE_REPORT_STAGES=new Set(["Ошибка подключения","Подключение включено","Поиск матча","Сессия найдена","Переход в игру","Вход подтверждён","Ошибка входа","Нет ответов","Игра до запуска","Возврат в лобби","Ошибка загрузки при входе","Итоги этапа","Задержка загрузки","Загрузка восстановилась"]);
+const SAFE_REPORT_PROBE_STATES=new Set(["не требовался","исключён после ошибки","нет доступа","нет ответа","проверен","проверка прервана"]);
+const SAFE_REPORT_ROUTES=new Set(["напрямую","WARP","MASQUE","через ВПН","неизвестно"]);
+const safeObject=value=>value!==null&&typeof value==="object"&&!Array.isArray(value);
+const boundedInt=(value,lo,hi)=>Number.isSafeInteger(value)&&value>=lo&&value<=hi;
+function packetEvidence(e){
+ if(e.Evidence==="ответы прекратились"&&boundedInt(e.In,1,Number.MAX_SAFE_INTEGER))return "Ответы прекратились";
+ if(e.Evidence==="обмен в обе стороны"&&boundedInt(e.Out,1,Number.MAX_SAFE_INTEGER)&&boundedInt(e.In,1,Number.MAX_SAFE_INTEGER))return "Двусторонний обмен по UDP-счётчикам";
+ if(e.Evidence==="отправка без ответа"&&boundedInt(e.Out,1,Number.MAX_SAFE_INTEGER)&&e.In===0)return "Отправки есть, ответов в счётчике нет";
+ return "Данных об обмене недостаточно"
+}
+// Only these stages explicitly certify a game phase. A probe, packet gap, or
+// stale value on a search event must not become a Fortnite RTT sample.
+const MEASURED_PHASES=new Set(["Вход подтверждён","Итоги этапа","Возврат в лобби"]);
+function qualityEvidence(events){
+ let minRTT=Infinity,maxRTT=0,peak=0,resourceSample=false,partialAssets=false,slow=false,errors=false;
+ for(const e of events){
+  if(MEASURED_PHASES.has(e.Stage)&&boundedInt(e.RTT,1,9999)&&boundedInt(e.Peak,e.RTT,9999)){
+   minRTT=Math.min(minRTT,e.RTT);maxRTT=Math.max(maxRTT,e.RTT);peak=Math.max(peak,e.Peak)
+  }
+  if(e.HasAssets!==true)continue;
+  if(![e.Pending,e.Errors].every(n=>boundedInt(n,0,100000000))||
+     !boundedInt(e.LoadMS,0,100000000)||(e.Pending===0&&e.LoadMS!==0)){
+   partialAssets=true;continue
+  }
+  resourceSample=true;
+  if(e.Errors>0)errors=true;
+  // MatchRoute emits the delay stage for either 3 new errors or a queue
+  // persisting for 30 s. Only the latter proves duration; both may coexist.
+  if(e.Stage==="Задержка загрузки"&&e.Errors<3&&e.Pending>0&&e.LoadMS>=5000)slow=true
+ }
+ return {minRTT,maxRTT,peak,resourceSample,partialAssets,slow,errors}
+}
+const CHECK_ROUTES=[["Direct","Напрямую"],["Warp","WARP"],["Masque","MASQUE"]];
+// The selector measures two 30-packet series at the same test nodes.
+// This coverage check is conservative, not a reconstruction of its decision.
+const COMPARISON_SERIES_SIZE=60, MIN_REPLY_PCT=95, LARGE_SPREAD_MS=90;
+function testSample(p){
+ if(p==null)return {state:"missing"};
+ if(!safeObject(p)||!boundedInt(p.Sent,0,10000)||!boundedInt(p.Received,0,p.Sent))return {state:"partial"};
+ if(!p.Sent)return {state:"missing"};
+ const sample={sent:p.Sent,got:p.Received,state:"partial"};
+ if(!sample.got){sample.state="silent";return sample}
+ if(boundedInt(p.MedianMS,1,100000))sample.median=p.MedianMS;
+ if(sample.got>=2&&boundedInt(p.JitterMS,0,100000))sample.spread=p.JitterMS;
+ if(sample.median!==undefined&&sample.spread!==undefined&&sample.sent>=COMPARISON_SERIES_SIZE&&sample.got*100>=sample.sent*MIN_REPLY_PCT)
+  sample.state="covered";
+ return sample
+}
+function testChecks(report,samples){
+ if(!safeObject(report.Selection))return;
+ const [direct,warp,masque]=CHECK_ROUTES.map(([key],i)=>{
+  const sample=testSample(report.Selection[key]);
+  samples.routes[i].push(sample);
+  return sample
+ });
+ if(report.NetworkChanged===true||report.Selection.Relay==="проверка прервана"){
+  samples.excluded++;
+  return
+ }
+ if(direct.state==="covered"&&(warp.state==="covered"||masque.state==="covered"))samples.paired++
+}
+function testSummary(lines,samples){
+ const {routes,paired,excluded}=samples;
+ const checks=routes[0].length;
+ lines.push("","UDP-пробы до тестовых узлов · не пинг в игре");
+ if(!checks){
+  lines.push("Маршруты нельзя сравнить: результатов одной проверки нет.");
+  return
+ }
+ if(paired)lines.push("В "+paired+" из "+checks+" проверок есть достаточные серии напрямую и через туннель. Это сравнение проб, не матчей.");
+ else lines.push("Маршруты нельзя сравнить: нет достаточных серий напрямую и через туннель в одной проверке.");
+ if(excluded)lines.push("Вне сравнения из-за смены сети или прерванной проверки: "+excluded+".");
+ lines.push("Достаточная серия: не менее 60 проб, от 95% ответов и оба замера. Разные отчёты не объединяются в одну проверку.",
+  "«Напрямую» означает без туннеля MatchRoute. Сторонний VPN или сетевой адаптер сводка не исключает.");
+ const msRange=values=>Math.min(...values)+(Math.min(...values)===Math.max(...values)?"":"–"+Math.max(...values))+" мс";
+ for(let i=0;i<routes.length;i++){
+  const history=routes[i], counts=state=>history.filter(s=>s.state===state).length;
+  const medians=history.filter(s=>s.median!==undefined).map(s=>s.median);
+  const spreads=history.filter(s=>s.spread!==undefined).map(s=>s.spread);
+  const unstable=spreads.filter(n=>n>=LARGE_SPREAD_MS).length;
+  const parts=["достаточных серий: "+counts("covered"),"неполных: "+counts("partial"),"без ответов: "+counts("silent"),"без замера: "+counts("missing")];
+  const answered=history.filter(s=>s.sent!==undefined);
+  if(answered.length===1)parts.push("ответов "+answered[0].got+"/"+answered[0].sent);
+  if(medians.length)parts.push("медиана "+msRange(medians));
+  if(spreads.length)parts.push("разброс "+msRange(spreads));
+  if(unstable)parts.push("большой разброс (от "+LARGE_SPREAD_MS+" мс) в "+unstable+" проверках");
+  lines.push(CHECK_ROUTES[i][1]+" · "+parts.join("; ")+".")
+ }
+}
+function relayGameEvidence(r){
+ if(r.RelayOut===undefined&&r.RelayIn===undefined)return null;
+ // The Go JSON producer omits zero counters. One present side with the
+ // other omitted is not two-way exchange, and a probe is not a counter.
+ const out=r.RelayOut===undefined?0:r.RelayOut, incoming=r.RelayIn===undefined?0:r.RelayIn;
+ if(!boundedInt(out,0,Number.MAX_SAFE_INTEGER)||!boundedInt(incoming,0,Number.MAX_SAFE_INTEGER))return null;
+ return out>0&&incoming>0
+}
+function summarizeRedactedReports(data){
+ const input=Array.isArray(data)?data:[data];
+ if(input.length<1||input.length>MAX_REDACTED_BATCH)return null;
+ const stages=new Map(),routeLabels=new Map(),versions=new Map(),errors=new Map(),checks=new Map(),packetStates=new Map(),probeStates=new Map(),stageAges=new Map();
+ const inc=(store,label)=>store.set(label,(store.get(label)||0)+1);
+ let valid=0,latestAge=null,fallbacks=0;
+ let gameReports=0,minRTT=Infinity,maxRTT=0,peak=0,assetReports=0,partialReports=0,slowReports=0,errorReports=0;
+ const trial={routes:CHECK_ROUTES.map(()=>[]),paired:0,excluded:0};
+ let relayReports=0,relayExchanges=0,relayMissing=0;
+ for(const r of input){
+  if(!safeObject(r)||typeof r.Version!=="string"||r.Version.trim()!==r.Version||!SAFE_REPORT_VERSIONS.test(r.Version)
+   ||typeof r.Active!=="boolean"||typeof r.Checked!=="boolean"||typeof r.SetupOK!=="boolean"
+   ||(r.Events!==null&&!Array.isArray(r.Events)))continue;
+  if(r.Events&&r.Events.length>16)continue;
+  const events=(r.Events||[]).filter(event=>safeObject(event)&&SAFE_REPORT_STAGES.has(event.Stage)&&boundedInt(event.AgeSec,0,1800));
+  if(!r.Checked&&!events.length)continue;
+  valid++;
+  testChecks(r,trial);
+  const relay=relayGameEvidence(r);
+  if(relay!==null){relayReports++;if(relay)relayExchanges++}
+  else if(safeObject(r.Selection))relayMissing++;
+  const q=qualityEvidence(events);
+  if(q.peak){gameReports++;minRTT=Math.min(minRTT,q.minRTT);maxRTT=Math.max(maxRTT,q.maxRTT);peak=Math.max(peak,q.peak)}
+  if(q.resourceSample)assetReports++;else if(q.partialAssets)partialReports++;
+  if(q.slow)slowReports++;
+  if(q.errors)errorReports++;
+  inc(versions,r.Version);
+  if(r.Checked)inc(checks,r.SetupOK?"Автонастройка прошла":"Автонастройка не прошла");
+  else inc(checks,"Автонастройка не указана");
+  if(safeObject(r.Selection)){
+   if(r.Selection.Fallback===true)fallbacks++;
+   if(SAFE_REPORT_PROBE_STATES.has(r.Selection.Relay))inc(probeStates,r.Selection.Relay)
+  }
+  const stageSet=new Set(),routesSet=new Set(),errorSet=new Set(),statesSet=new Set();
+  for(const event of events){
+   stageSet.add(event.Stage);
+   stageAges.set(event.Stage,Math.min(event.AgeSec,stageAges.get(event.Stage)??1800));
+   routesSet.add(SAFE_REPORT_ROUTES.has(event.Route)?event.Route:"неизвестно");
+   if(boundedInt(event.ErrorCode,1,99))errorSet.add("№"+event.ErrorCode);
+   statesSet.add(packetEvidence(event));
+   latestAge=latestAge===null?event.AgeSec:Math.min(latestAge,event.AgeSec)
+  }
+  if(!routesSet.size)routesSet.add("нет отмеченных событий");
+  if(!statesSet.size)statesSet.add("Данных об обмене недостаточно");
+  for(const name of stageSet)inc(stages,name);
+  for(const route of routesSet)inc(routeLabels,route);
+  for(const code of errorSet)inc(errors,code);
+  for(const state of statesSet)inc(packetStates,state)
+ }
+ if(!valid)return null;
+ const rejected=input.length-valid;
+ const relative=age=>Math.floor(age/60)+" мин "+age%60+" с";
+ const lines=[
+  "Обезличенная сводка · отчётов: "+valid+(rejected?"; пропущено: "+rejected:""),
+  "Выбранный маршрут: в этой схеме не записан.",
+  "Фактический маршрут пакетов: по этому отчёту не подтверждается.",
+  "Метка в событии может отражать настройку; обмен пакетами показан отдельно.",
+  latestAge===null?"Время событий не подтверждено.":"Самое близкое событие: за "+relative(latestAge)+" до отчёта."
+ ];
+ lines.push("","Пинг в игре","Итоги Fortnite с измеренным RTT: "+gameReports+" из "+valid+" отчётов.");
+ if(gameReports)lines.push("RTT за этап: "+minRTT+(minRTT===maxRTT?"":"–"+maxRTT)+" мс. Максимальный зафиксированный пик: "+peak+" мс.");
+ else lines.push("Игровой пинг неизвестен. Проверка соединения и паузы между пакетами его не измеряют.");
+ testSummary(lines,trial);
+ if(relayReports)lines.push(
+  "MASQUE: игровой обмен за подключение зафиксирован в "+relayExchanges+" из "+relayReports+" отчётов со счётчиками.",
+  "Эти счётчики не доказывают маршрут конкретного матча."
+ );
+ if(relayMissing)lines.push("MASQUE: счётчики игрового обмена не переданы (отчётов: "+relayMissing+"). Без них обмен не подтверждён.");
+ lines.push("","Загрузка ресурсов игры",
+  "Снимок очереди: в "+assetReports+" из "+valid+" отчётов. Только неполные снимки: "+partialReports+". Без снимков: "+(valid-assetReports-partialReports)+".");
+ if(assetReports){
+  lines.push("Длительная очередь подтверждена: в "+slowReports+" из "+assetReports+" отчётов со снимками.",
+   "Новые ошибки загрузки отмечены: в "+errorReports+" из "+assetReports+".");
+  if(slowReports<assetReports)lines.push("Единичный снимок очереди не доказывает длительную задержку.")
+ }
+ lines.push("Это наблюдения клиента Fortnite, а не замер нагрузки на сервер.");
+ const add=(title,values,ages)=>{lines.push("",title);if(!values.size)lines.push("Нет подтверждённых полей.");for(const [label,n] of [...values].sort((a,b)=>b[1]-a[1]||a[0].localeCompare(b[0],"ru")))lines.push(label+" · "+n+(ages?" · ближайшее за "+relative(ages.get(label))+" до отчёта":""))};
+ add("Этапы · число отчётов и относительное время",stages,stageAges);
+ add("Коды ошибок · число отчётов",errors);
+ add("Метки маршрута в событиях · не доказательство пути",routeLabels);
+ add("Наблюдения UDP · число отчётов",packetStates);
+ add("Проверка соединения · отдельно от наблюдений игры",checks);
+ if(probeStates.size)add("Результат проверки резервного маршрута · не выбор в игре",probeStates);
+ if(fallbacks)lines.push("В проверке отмечен переход на запасной вариант · "+fallbacks);
+ add("Версии MatchRoute · число отчётов",versions);
+ return {text:lines.join("\n"),valid,rejected}
+}
+let safeReportsGeneration=0;
+el("safeReports").onchange=async e=>{
+ const input=e.target,file=input.files[0];if(!file)return;
+ const generation=++safeReportsGeneration;
+ input.value="";
+ const status=el("safeReportsStatus"),output=el("safeReportsOut");
+ output.hidden=true;output.value="";
+ if(!file.size||file.size>MAX_REDACTED_BYTES){status.textContent="Выберите JSON до 256 КБ.";return}
+ status.textContent="Проверяю допустимые поля…";
+ try{
+  const result=summarizeRedactedReports(JSON.parse((await file.text()).replace(/^\uFEFF/,"")));
+  if(generation!==safeReportsGeneration)return;
+  if(!result){status.textContent="Не найдено обезличенных отчётов подходящего формата.";return}
+  output.value=result.text;output.hidden=false;
+  status.textContent="Показано отчётов: "+result.valid+(result.rejected?". Пропущено: "+result.rejected+".":".")
+ }catch{
+  if(generation===safeReportsGeneration)status.textContent="Не удалось прочитать JSON. Содержимое файла не отображено."
+ }
 };
 </script></html>

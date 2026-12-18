@@ -29,6 +29,9 @@ type startupTask struct {
 }
 
 func installedStartupTask() (*startupTask, error) {
+	if isPrivatePreview() {
+		return nil, errors.New("Автозапуск недоступен в предварительной версии MatchRoute.")
+	}
 	exe, err := os.Executable()
 	if err != nil {
 		return nil, err

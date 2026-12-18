@@ -76,6 +76,9 @@ func (b *winDNSBroker) service(host string) string {
 		return ""
 	}
 	s := b.router.settings
+	if s.previewOpenAIHost(host) {
+		return ""
+	}
 	if s.preferIslandTunnel(host) || (s.Epic && vpn.MatchEpic(host, nil)) {
 		return "epic"
 	}
@@ -192,6 +195,19 @@ func (b *winDNSBroker) answer(parent context.Context, wire []byte, caller dnsCal
 		return vpn.DNSFailure(wire, dnsmessage.RCodeFormatError)
 	}
 	host := q[0].Name.String()
+	ctx, cancel := context.WithTimeout(parent, 6*time.Second)
+	defer cancel()
+
+	if q[0].Class == dnsmessage.ClassINET && b.router.settings.previewOpenAIHost(host) {
+		// Never fall back to the tunnel or learn a shared destination IP.
+		// Keep the resolver's AAAA and HTTPS responses unchanged.
+		reply, err := b.physical(ctx, wire, h, q[0])
+		if err != nil {
+			return vpn.DNSFailure(wire, dnsmessage.RCodeServerFailure)
+		}
+		return reply
+	}
+
 	cleanHost := strings.TrimSuffix(strings.ToLower(host), ".")
 	svc := b.service(host)
 	allIPv4 := b.router.settings.tunnelsAllIPv4()
@@ -201,9 +217,6 @@ func (b *winDNSBroker) answer(parent context.Context, wire []byte, caller dnsCal
 	if tunnelDNS && (q[0].Type == dnsmessage.TypeAAAA || q[0].Type == dnsTypeHTTPS) {
 		return vpn.DNSFailure(wire, dnsmessage.RCodeSuccess)
 	}
-
-	ctx, cancel := context.WithTimeout(parent, 6*time.Second)
-	defer cancel()
 
 	var reply []byte
 	if tunnelDNS {
@@ -364,6 +377,9 @@ func (b *winDNSBroker) refreshServiceRoutes(ctx context.Context, tunnelReady boo
 		for idx, host := range domains {
 			if ctx.Err() != nil {
 				break
+			}
+			if s.previewOpenAIHost(host) {
+				continue
 			}
 			wg.Add(1)
 			go func(i int, h string) {

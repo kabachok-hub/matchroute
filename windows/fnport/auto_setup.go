@@ -25,6 +25,7 @@ import (
 type autoSetupProgress func(stage, detail string)
 
 type autoSetupSnapshot struct {
+	WarpRetry bool
 	Gen       uint64
 	Running   bool
 	Stage     string
@@ -55,6 +56,7 @@ type autoSetupResult struct {
 	DNSOnly          bool
 	Success          bool
 	Conflict         string
+	SkippedConflict  string // detected when setup ran; not a claim about current system state
 	Err              string
 	ReadyPct         int
 	DirectGamePct    int
@@ -156,9 +158,14 @@ type autoSetupDeps struct {
 func defaultAutoSetupDeps(k *checker, ctl *controller, skipConflict bool) autoSetupDeps {
 	return autoSetupDeps{
 		skipConflict: skipConflict,
-		conflict:     activeNetworkConflict,
-		adapterInfo:  usePhysical,
-		beacons:      resolveBeacons,
+		conflict: func() string {
+			if ctl == nil {
+				return activeNetworkConflict()
+			}
+			return networkConflictFor(ctl.settings().Adapter)
+		},
+		adapterInfo: usePhysical,
+		beacons:     resolveBeacons,
 		pingBeacon: func(b netip.Addr) time.Duration {
 			return qos.Ping(b, 5)
 		},
@@ -222,7 +229,7 @@ func (k *checker) startGuided(ctl *controller, skipConflict bool, guard retryGua
 	if cooling {
 		plan.prior = k.result
 	}
-	if k.running || k.auto.Running || (cooling && !plan.assets && len(plan.failed) == 0) {
+	if k.running || k.auto.Running || (cooling && (automatic || !ctl.manualWarpRetry(k.auto)) && !plan.assets && len(plan.failed) == 0) {
 		k.mu.Unlock()
 		return false
 	}
@@ -236,8 +243,10 @@ func (k *checker) startGuided(ctl *controller, skipConflict bool, guard retryGua
 	if wasOn && !automatic && len(plan.failed) > 0 {
 		ctl.mu.Lock()
 		if ctl.eng != nil && ctl.eng.trial != nil && !ctl.networkChanged {
+			now := time.Now()
 			for id := range plan.failed {
-				ctl.failedRoutes = noteFailed(ctl.failedRoutes, ctl.eng.sessionNetwork, id, time.Now())
+				ctl.failedRoutes = noteFailed(ctl.failedRoutes, ctl.eng.sessionNetwork, id, now)
+				ctl.manualExcluded = noteFailed(ctl.manualExcluded, ctl.eng.sessionNetwork, id, now)
 			}
 		}
 		ctl.mu.Unlock()
@@ -280,7 +289,7 @@ func (k *checker) startGuided(ctl *controller, skipConflict bool, guard retryGua
 
 		var out autoSetupOutcome
 		if automatic {
-			if activeNetworkConflict() != "" || !ctl.stopForRetry(guard, time.Now()) {
+			if networkConflictFor(cur.Adapter) != "" || !ctl.stopForRetry(guard, time.Now()) {
 				ctl.mu.Lock()
 				if ctl.eng == guard.eng {
 					ctl.retryArmed = false
@@ -309,9 +318,19 @@ func (k *checker) startGuided(ctl *controller, skipConflict bool, guard retryGua
 		}
 
 		if ctx.Err() != nil {
-			out.res = &autoSetupResult{Headline: "Время проверки истекло", ActionHint: "Повторите проверку позже."}
+			var skipped string
+			if out.res != nil {
+				skipped = out.res.SkippedConflict
+			}
+			out.res = &autoSetupResult{Headline: "Время проверки истекло", ActionHint: "Повторите проверку позже.", SkippedConflict: skipped}
+		}
+		if out.res != nil && out.res.Conflict == "" {
+			ctl.mu.Lock()
+			ctl.lastSkippedConflict = out.res.SkippedConflict
+			ctl.mu.Unlock()
 		}
 		saved := false
+		fullWarpFailed := false
 		if out.nextSettings != nil && out.res != nil && out.res.Success {
 			progress("Сохранение", "Применяю оптимальные настройки…")
 			next := *out.nextSettings
@@ -328,6 +347,7 @@ func (k *checker) startGuided(ctl *controller, skipConflict bool, guard retryGua
 				saved = true
 				progress("Запуск", "Включаю MatchRoute…")
 				if err := start(); err != nil {
+					fullWarpFailed = next.Connection.tunnelsAllIPv4() && next.Connection.Protocol == "warp"
 					out.res.Success = false
 					out.res.Headline = "Не удалось включить MatchRoute"
 					out.res.ActionHint = err.Error()
@@ -388,6 +408,7 @@ func (k *checker) startGuided(ctl *controller, skipConflict bool, guard retryGua
 			out.res.previous = &cur
 		}
 		k.auto.Running = false
+		k.auto.WarpRetry = fullWarpFailed && !out.res.Success
 		k.auto.Stage = "Готово"
 		if out.res != nil {
 			k.auto.StageText = out.res.Headline
@@ -432,13 +453,18 @@ func applyAutoSetupTarget(dst *settings, next settings) {
 	dst.Connection.DirectSplitTLS = next.Connection.DirectSplitTLS
 }
 
-func runAutoSetup(ctx context.Context, k *checker, cur settings, wasOn bool, deps autoSetupDeps, progress autoSetupProgress) autoSetupOutcome {
+func runAutoSetup(ctx context.Context, k *checker, cur settings, wasOn bool, deps autoSetupDeps, progress autoSetupProgress) (out autoSetupOutcome) {
 	migrateLegacyWarp(&cur)
 	conflict := ""
 	if deps.conflict != nil {
 		conflict = deps.conflict()
 	}
 	skippedConflict := ""
+	defer func() {
+		if out.res != nil {
+			out.res.SkippedConflict = skippedConflict
+		}
+	}()
 	if conflict != "" {
 		if !deps.skipConflict {
 			msg := fmt.Sprintf("Закройте %s перед автонастройкой", conflict)
@@ -447,8 +473,8 @@ func runAutoSetup(ctx context.Context, k *checker, cur settings, wasOn bool, dep
 					Success:      false,
 					Conflict:     conflict,
 					Headline:     msg,
-					SummaryLines: []string{"Сторонний обход или ВПН искажает замеры провайдера и конфликтует с адаптером MatchRoute."},
-					ActionHint:   "Нажмите кнопку ниже, чтобы закрыть его автоматически, либо нажмите «Пропустить».",
+					SummaryLines: []string{"Обнаружено стороннее ПО, которое может повлиять на замеры. Даже после закрытия окна программа или её служба может работать в фоне."},
+					ActionHint:   "Закройте программу перед проверкой. Можно продолжить с конфликтом, но чистый замер не гарантирован.",
 				},
 			}
 		}
@@ -457,7 +483,7 @@ func runAutoSetup(ctx context.Context, k *checker, cur settings, wasOn bool, dep
 	}
 
 	if wasOn {
-		progress("Подготовка", "Временно отключаю MatchRoute для чистой проверки линии без ВПН…")
+		progress("Подготовка", "Временно отключаю только MatchRoute для базового замера…")
 		deps.stopEngine()
 	}
 
@@ -592,10 +618,14 @@ func runAutoSetup(ctx context.Context, k *checker, cur settings, wasOn bool, dep
 		}
 
 		hints := cur.RouteHints
+		var preferredGameRoute string
 		if network != "" {
 			if id := provenHint(history, network, time.Now()); id != "" && !plan.failed[id] && !plan.slow[routeKey{network, id}] {
 				hints = rememberRoute(hints, network, id)
-				progress("История", "Сначала проверяю узел с игровым обменом за последние семь дней")
+				if !plan.assets && (directGamePct < 70 || compareLatency) {
+					preferredGameRoute = id
+				}
+				progress("История", "Сначала проверяю узел с измеренной связью в нескольких недавних матчах")
 			}
 		}
 		evaluate := func(probeCtx context.Context, cand profileCheckCandidate) vpnEvalResult {
@@ -616,14 +646,9 @@ func runAutoSetup(ctx context.Context, k *checker, cur settings, wasOn bool, dep
 			progress("Сравниваю задержку", "Сравниваю прямое подключение и сохранённые маршруты до одного сервера Epic.")
 		}
 		tested = searchAutomatically(ctx, cands, hints, network, searchScore, directSvc, progress, evaluate)
-		for i := range tested {
-			if compareLatency && !beatsDirect(tested[i], directPingMs) {
-				continue
-			}
-			if bestVPN == nil || betterVPNEval(tested[i], *bestVPN) {
-				bestVPN = &tested[i]
-			}
-		}
+		bestVPN = bestGameRoute(tested, preferredGameRoute, func(v vpnEvalResult) bool {
+			return !compareLatency || beatsDirect(v, directPingMs)
+		})
 		// If saved profiles could not open required services and WARP is not registered yet, auto-register WARP as rescue fallback.
 		if needVPN && (bestVPN == nil || !bestVPN.RequiredOK || (directGamePct < 70 && !bestVPN.UDP.OK)) && !work.Warp.ready() && warpRegErr == nil && !plan.failed["warp"] && deps.registerWarp != nil && ctx.Err() == nil {
 			progress("Этап 3/3 · Резервный WARP", "Сохранённые профили не подошли — пробую бесплатный ключ WARP…")
@@ -728,9 +753,6 @@ func runAutoSetup(ctx context.Context, k *checker, cur settings, wasOn bool, dep
 	}
 	if len(tested) > 0 {
 		res.SummaryLines = append(res.SummaryLines, fmt.Sprintf("Проверено узлов: %d · Epic и игровой UDP прошли: %d", res.TestedNodes, res.GameNodes))
-	}
-	if skippedConflict != "" && res != nil {
-		res.SummaryLines = append([]string{fmt.Sprintf("Пропущен активный конфликт (%s) — проверка выполнена поверх него.", skippedConflict)}, res.SummaryLines...)
 	}
 	return autoSetupOutcome{
 		res:          res,
@@ -1021,6 +1043,22 @@ func checkDirectServices(parent context.Context, epicResults []epicResult) direc
 	}
 }
 
+func (out *vpnEvalResult) collectWarpAttempt(current warpSettings, w *warpTunnel) {
+	if w == nil {
+		return
+	}
+	attempt := w.attempt
+	if current.MTU == 0 && (attempt.mtu == 1200 || attempt.mtu == 1240) {
+		out.AdaptiveMTU = attempt.mtu
+	}
+	if !current.StrongObfuscation && attempt.strong {
+		out.AdaptiveStrong = true
+	}
+	if current.I1 == "" && attempt.i1 != "" {
+		out.AdaptiveI1 = attempt.i1
+	}
+}
+
 func evaluateVPNCandidate(parent context.Context, s settings, iface string, cand profileCheckCandidate, beacons []netip.Addr, directSvc directServicesReport) vpnEvalResult {
 	out := vpnEvalResult{Candidate: cand, HandshakePing: cand.ping}
 	timeout := 45 * time.Second
@@ -1041,17 +1079,9 @@ func evaluateVPNCandidate(parent context.Context, s settings, iface string, cand
 	}
 	if cand.conn.Protocol == "warp" && router.native != nil && router.native.net != nil && router.native.bind != nil {
 		// Propagate proven adaptive WARP settings (MTU/strong obfuscation/I1 decoy) so normal starts reuse them immediately.
-		if prev, ok := loadWarpAdaptiveFrom(warpAdaptivePath(), networkKey()); ok {
-			if s.Warp.MTU == 0 && (prev.MTU == 1200 || prev.MTU == 1240) {
-				out.AdaptiveMTU = prev.MTU
-			}
-			if !s.Warp.StrongObfuscation && prev.StrongObfuscation {
-				out.AdaptiveStrong = true
-			}
-			if s.Warp.I1 == "" && prev.I1 != "" {
-				out.AdaptiveI1 = prev.I1
-			}
-		}
+		// If a remembered attempt failed, the returned tunnel can belong to
+		// another attempt. The cache is not evidence of this probe's settings.
+		out.collectWarpAttempt(s.Warp, router.native)
 	}
 
 	requiredProbes := []profileProbe{
@@ -1127,6 +1157,9 @@ func probeUDPConn(ctx context.Context, conn net.Conn) tunnelUDPReport {
 		pktGap    = 25 * time.Millisecond
 		tailWait  = 450 * time.Millisecond
 	)
+	// Even a transport that ignores deadlines must not hold setup forever.
+	ctx, cancel := context.WithTimeout(ctx, 4*time.Second)
+	defer cancel()
 	stopWatch := context.AfterFunc(ctx, func() { _ = conn.Close() })
 	defer stopWatch()
 
@@ -1135,6 +1168,7 @@ func probeUDPConn(ctx context.Context, conn net.Conn) tunnelUDPReport {
 	sentAt := make([]time.Time, totalPkts)
 	rtts := make([]time.Duration, 0, totalPkts)
 	var echoes qos.Echoes
+	sent := 0
 	var mu sync.Mutex
 	doneRead := make(chan struct{})
 
@@ -1148,10 +1182,10 @@ func probeUDPConn(ctx context.Context, conn net.Conn) tunnelUDPReport {
 			}
 			now := time.Now()
 			mu.Lock()
-			echoes.Record(tag, buf[:n])
 			if n >= 4 && buf[0] == tag[0] && buf[1] == tag[1] {
 				seq := int(binary.BigEndian.Uint16(buf[2:4]))
-				if seq < totalPkts && !sentAt[seq].IsZero() {
+				if seq < totalPkts && !sentAt[seq].IsZero() && echoes&(1<<seq) == 0 {
+					echoes.Record(tag, buf[:n])
 					rtts = append(rtts, max(time.Millisecond, now.Sub(sentAt[seq])))
 				}
 			}
@@ -1174,23 +1208,28 @@ sendLoop:
 		mu.Lock()
 		sentAt[seq] = time.Now()
 		mu.Unlock()
-		if _, werr := conn.Write(qos.Packet(tag, seq)); werr != nil {
+		pkt := qos.Packet(tag, seq)
+		if n, werr := conn.Write(pkt); werr != nil || n != len(pkt) {
 			break
 		}
+		sent++
 	}
-	_ = conn.SetReadDeadline(time.Now().Add(tailWait))
+	if sent == 0 || conn.SetReadDeadline(time.Now().Add(tailWait)) != nil {
+		_ = conn.Close()
+	}
 	<-doneRead
 
 	mu.Lock()
+	echoes &= (1 << sent) - 1
 	raw := echoes.Result()
 	last := echoes.Last()
 	samples := append([]time.Duration(nil), rtts...)
 	mu.Unlock()
 
 	got := qos.Got(raw)
-	lossPct := (totalPkts - got) * 100 / totalPkts
+	lossPct := (sent - got) * 100 / max(1, sent)
 	cutoff := 0
-	if got < qos.PassMin && last > 0 && got == last {
+	if sent == totalPkts && got < qos.PassMin && last > 0 && got == last {
 		cutoff = last
 	}
 	var median, jitter time.Duration
@@ -1206,9 +1245,9 @@ sendLoop:
 		}
 	}
 	return tunnelUDPReport{
-		OK:        ctx.Err() == nil && qos.Passed(raw) && cutoff == 0,
+		OK:        sent == totalPkts && ctx.Err() == nil && qos.Passed(raw) && cutoff == 0,
 		Got:       got,
-		Sent:      totalPkts,
+		Sent:      sent,
 		Cutoff:    cutoff,
 		MedianRTT: median,
 		Jitter:    jitter,
@@ -1272,23 +1311,19 @@ func decideAutoSetupPlan(base settings, directPingMs int, prov *checkResult, dir
 	if base.Fake != "" {
 		fakeDesc = fmt.Sprintf("%s, TTL %d", fakes.Label(base.Fake), base.FakeTTL)
 	}
-	pingLine := "Прямой пинг до Epic (Европа): не отвечает"
-	if directPingMs > 0 {
-		pingLine = fmt.Sprintf("Прямой пинг до Epic (Европа): %d мс", directPingMs)
-	}
-	res.SummaryLines = append(res.SummaryLines, pingLine)
-	res.SummaryLines = append(res.SummaryLines, fmt.Sprintf("Игра напрямую: %d%% (%s · %s)", directGamePct, directGameNote, fakeDesc))
+	res.SummaryLines = append(res.SummaryLines, autoSetupDirectPingLine(directPingMs))
+	res.SummaryLines = append(res.SummaryLines, fmt.Sprintf("Игра вне ВПН MatchRoute: %d%% (%s · %s)", directGamePct, directGameNote, fakeDesc))
 	status := func(ok bool) string {
 		if ok {
 			return "доступен"
 		}
 		return "нет ответа"
 	}
-	res.SummaryLines = append(res.SummaryLines, fmt.Sprintf("Напрямую · Epic: %s · YouTube CDN: %s · Discord API: %s", status(directSvc.EpicOK), status(directSvc.YouTubeOK), status(directSvc.DiscordOK)))
+	res.SummaryLines = append(res.SummaryLines, fmt.Sprintf("Вне ВПН MatchRoute · Epic: %s · YouTube CDN: %s · Discord API: %s", status(directSvc.EpicOK), status(directSvc.YouTubeOK), status(directSvc.DiscordOK)))
 	if len(directSvc.Blocked) == 0 {
 		res.SummaryLines = append(res.SummaryLines, "Проверка сайтов не измеряет голос и потоковое видео.")
 	} else {
-		res.SummaryLines = append(res.SummaryLines, "Сервисы без ВПН не открылись: "+strings.Join(directSvc.Blocked, ", ")+".")
+		res.SummaryLines = append(res.SummaryLines, "Вне ВПН MatchRoute не открылись: "+strings.Join(directSvc.Blocked, ", ")+".")
 	}
 
 	// Case 1: Direct game >= 70% AND all services open cleanly without VPN.
@@ -1301,8 +1336,8 @@ func decideAutoSetupPlan(base settings, directPingMs int, prov *checkResult, dir
 		res.Success = true
 		res.ChosenMode = "direct"
 		res.ReadyPct = directGamePct
-		res.Headline = "Игра напрямую · проверка сети пройдена"
-		res.SummaryLines = append(res.SummaryLines, "Режим: прямая игра без ВПН («"+fakeDesc+"»).")
+		res.Headline = "Игра вне ВПН MatchRoute · проверка сети пройдена"
+		res.SummaryLines = append(res.SummaryLines, "Режим: игра вне ВПН MatchRoute («"+fakeDesc+"»).")
 		if directGamePct < 90 {
 			res.ActionHint = "Роутер или провайдер меняет порт — если в матч не пустит, добавьте ВПН в «Подключениях»."
 		} else {
@@ -1394,14 +1429,10 @@ func decideAutoSetupPlan(base settings, directPingMs int, prov *checkResult, dir
 			missing := vpnBest.checkedServices && ((!directSvc.DiscordOK && !vpnBest.discord) || (!directSvc.YouTubeOK && !vpnBest.youtube))
 			res.OfferGameVPN = vpnBest.UDP.OK
 			res.SummaryLines = append(res.SummaryLines, vpnSummaryLine(*vpnBest))
-			res.SummaryLines = append(res.SummaryLines, fmt.Sprintf("Режим: игра напрямую (%d мс, %s), выбранные сервисы — через «%s».",
-				max(1, directPingMs), fakeDesc, vpnBest.Candidate.label))
-			if directPingMs == 0 {
-				res.SummaryLines[len(res.SummaryLines)-1] = fmt.Sprintf("Режим: игра напрямую (%s), выбранные сервисы — через «%s».", fakeDesc, vpnBest.Candidate.label)
-			}
-			res.Headline = fmt.Sprintf("Игра напрямую · сервисы через %s", vpnBest.Candidate.label)
+			res.SummaryLines = append(res.SummaryLines, fmt.Sprintf("Режим: игра вне ВПН MatchRoute (%s), выбранные сервисы — через «%s».", fakeDesc, vpnBest.Candidate.label))
+			res.Headline = fmt.Sprintf("Игра вне ВПН MatchRoute · сервисы через %s", vpnBest.Candidate.label)
 			if missing {
-				res.Headline = "Игра напрямую · часть сайтов недоступна"
+				res.Headline = "Игра вне ВПН MatchRoute · часть сайтов недоступна"
 				res.ActionHint = "Для недоступных сервисов можно добавить другое подключение."
 				if directSvc.EpicOK && !((!directSvc.DiscordOK && vpnBest.discord) || (!directSvc.YouTubeOK && vpnBest.youtube)) {
 					res.VPNUsed = false
@@ -1414,7 +1445,7 @@ func decideAutoSetupPlan(base settings, directPingMs int, prov *checkResult, dir
 			if directGamePct < 90 && res.OfferGameVPN {
 				res.ActionHint = "Если на этом провайдере не пустит в матч — нажмите ниже «Переключить игру в ВПН»."
 			} else {
-				res.ActionHint = "Игра подключается напрямую."
+				res.ActionHint = "Для игры выбран маршрут вне ВПН MatchRoute."
 			}
 			return res, &next
 		}

@@ -11,6 +11,7 @@ import (
 )
 
 type matchRegistration struct {
+	siteMS       int
 	info         support.RegionInfo
 	at           time.Time
 	mode, region string

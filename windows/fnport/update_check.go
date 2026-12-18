@@ -39,6 +39,9 @@ var (
 )
 
 func startUpdateChecks() {
+	if isPrivatePreview() {
+		return
+	}
 	current := strings.TrimPrefix(version, "v")
 	if _, ok := semverParts(current); !ok {
 		return

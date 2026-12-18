@@ -126,17 +126,48 @@ func (c *splitConn) Write(b []byte) (int, error) {
 	return len(b), nil
 }
 
-// RegisterWARP generates a local X25519 keypair and registers the public key with Cloudflare.
+// httpStatusError carries only the HTTP status code so callers never leak response bodies.
+type httpStatusError struct {
+	code   int
+	status string
+}
+
+func (e httpStatusError) Error() string {
+	return fmt.Sprintf("Cloudflare ответил %s", e.status)
+}
+
+func newWARPRegPayload() (privB64 string, body []byte, err error) {
+	priv, err := ecdh.X25519().GenerateKey(rand.Reader)
+	if err != nil {
+		return "", nil, err
+	}
+	body, err = json.Marshal(map[string]any{
+		"fcm_token":     "",
+		"install_id":    "",
+		"key":           base64.StdEncoding.EncodeToString(priv.PublicKey().Bytes()),
+		"locale":        "en_US",
+		"model":         "PC",
+		"tos":           time.Now().Format(time.RFC3339Nano),
+		"serial_number": "",
+		"os_version":    "16.0.0",
+		"key_type":      "curve25519",
+		"tunnel_type":   "wireguard",
+	})
+	if err != nil {
+		return "", nil, err
+	}
+	return base64.StdEncoding.EncodeToString(priv.Bytes()), body, nil
+}
+
+// RegisterWARP generates a local X25519 keypair per stage and registers the public key with Cloudflare.
+// Using a fresh keypair on each fallback prevents Cloudflare HTTP 401 ("Invalid public key")
+// when an earlier stage succeeded on the server before its response was dropped.
 // dialTCP connects out of the physical WAN interface; extraIPs provides resolved fallback API IPs.
 func RegisterWARP(
 	ctx context.Context,
 	dialTCP func(context.Context, netip.AddrPort) (net.Conn, error),
 	extraIPs []netip.Addr,
 ) (AWGConfig, error) {
-	priv, err := ecdh.X25519().GenerateKey(rand.Reader)
-	if err != nil {
-		return AWGConfig{}, err
-	}
 	ips := append(append([]netip.Addr(nil), WarpAPIAddrs...), extraIPs...)
 	call := func(ctx context.Context, method, endpointPath, token string, body []byte) ([]byte, error) {
 		tc, err := connectWARPAPI(ctx, dialTCP, ips)
@@ -171,35 +202,46 @@ func RegisterWARP(
 			return nil, err
 		}
 		if resp.StatusCode/100 != 2 {
-			return nil, fmt.Errorf("Cloudflare ответил %s", resp.Status)
+			return nil, httpStatusError{code: resp.StatusCode, status: resp.Status}
 		}
 		return b, nil
 	}
 
-	body, _ := json.Marshal(map[string]any{
-		"fcm_token":     "",
-		"install_id":    "",
-		"key":           base64.StdEncoding.EncodeToString(priv.PublicKey().Bytes()),
-		"locale":        "en_US",
-		"model":         "PC",
-		"tos":           time.Now().Format(time.RFC3339Nano),
-		"serial_number": "",
-		"os_version":    "16.0.0",
-		"key_type":      "curve25519",
-		"tunnel_type":   "wireguard",
-	})
+	var privs [3]string
+	freshBody := func(slot int) ([]byte, error) {
+		privB64, body, err := newWARPRegPayload()
+		if err != nil {
+			return nil, err
+		}
+		privs[slot] = privB64
+		return body, nil
+	}
 	stages := []registrationStage{
-		{"прямой запрос", func(stage context.Context) ([]byte, error) { return call(stage, "POST", "/reg", "", body) }},
+		{"прямой запрос", func(stage context.Context) ([]byte, error) {
+			body, err := freshBody(0)
+			if err != nil {
+				return nil, err
+			}
+			return call(stage, "POST", "/reg", "", body)
+		}},
 		{"системная сеть", func(stage context.Context) ([]byte, error) {
+			body, err := freshBody(1)
+			if err != nil {
+				return nil, err
+			}
 			return postRegURL(stage, "https://"+warpAPIHost+"/"+warpAPIVersion+"/reg", "", "", "", body)
 		}},
 	}
 	if warpRelayURL != "" {
 		stages = append(stages, registrationStage{"резерв", func(stage context.Context) ([]byte, error) {
+			body, err := freshBody(2)
+			if err != nil {
+				return nil, err
+			}
 			return postRegURL(stage, warpRelayURL, warpRelayHost, warpRelayAddr, warpRelayKey, body)
 		}})
 	}
-	reg, err := resolveRegistration(ctx, stages, func(stage context.Context, id, token string) ([]byte, error) {
+	reg, winIdx, err := resolveRegistrationWithIndex(ctx, stages, func(stage context.Context, id, token string) ([]byte, error) {
 		return call(stage, "GET", "/reg/"+id, token, nil)
 	})
 	if err != nil {
@@ -207,7 +249,7 @@ func RegisterWARP(
 	}
 	cfg := AWGConfig{
 		MTU:        1280,
-		PrivateKey: base64.StdEncoding.EncodeToString(priv.Bytes()),
+		PrivateKey: privs[winIdx],
 		PeerKey:    reg.Config.Peers[0].PublicKey,
 		Address:    reg.Config.Interface.Addresses.V4,
 		Jc:         4,
@@ -227,10 +269,15 @@ type registrationStage struct {
 }
 
 func resolveRegistration(ctx context.Context, stages []registrationStage, get func(context.Context, string, string) ([]byte, error)) (warpRegResponse, error) {
+	reg, _, err := resolveRegistrationWithIndex(ctx, stages, get)
+	return reg, err
+}
+
+func resolveRegistrationWithIndex(ctx context.Context, stages []registrationStage, get func(context.Context, string, string) ([]byte, error)) (warpRegResponse, int, error) {
 	var failures []string
 	for i, stage := range stages {
 		if ctx.Err() != nil {
-			return warpRegResponse{}, ctx.Err()
+			return warpRegResponse{}, -1, ctx.Err()
 		}
 		budget := 18 * time.Second
 		if until, ok := ctx.Deadline(); ok {
@@ -243,7 +290,12 @@ func resolveRegistration(ctx context.Context, stages []registrationStage, get fu
 		reason := ""
 		switch {
 		case err != nil:
-			reason = "нет ответа"
+			var st httpStatusError
+			if errors.As(err, &st) && st.code >= 100 && st.code <= 599 {
+				reason = fmt.Sprintf("HTTP %d", st.code)
+			} else {
+				reason = "нет ответа"
+			}
 		case json.Unmarshal(raw, &reg) != nil:
 			reason = "некорректный JSON"
 		default:
@@ -265,14 +317,14 @@ func resolveRegistration(ctx context.Context, stages []registrationStage, get fu
 		}
 		cancel()
 		if ctx.Err() != nil {
-			return warpRegResponse{}, ctx.Err()
+			return warpRegResponse{}, -1, ctx.Err()
 		}
 		if reason == "" {
-			return reg, nil
+			return reg, i, nil
 		}
 		failures = append(failures, stage.label+": "+reason)
 	}
-	return warpRegResponse{}, fmt.Errorf("WARP: %s", strings.Join(failures, "; "))
+	return warpRegResponse{}, -1, fmt.Errorf("WARP: %s", strings.Join(failures, "; "))
 }
 
 func validRegistration(reg warpRegResponse) bool {
@@ -322,7 +374,7 @@ func postRegURL(parent context.Context, targetURL, tlsHost, dialAddr, relayKey s
 		return nil, err
 	}
 	if resp.StatusCode/100 != 2 {
-		return nil, fmt.Errorf("Cloudflare ответил %s", resp.Status)
+		return nil, httpStatusError{code: resp.StatusCode, status: resp.Status}
 	}
 	return b, nil
 }

@@ -36,6 +36,9 @@ func subscriptionDeviceIDAt(idFile string) (string, error) {
 }
 
 func subscriptionDeviceID() (string, error) {
+	if isPrivatePreview() {
+		return subscriptionDeviceIDAt(previewStatePath("subscription-device-id"))
+	}
 	dir, err := os.UserCacheDir()
 	if err != nil {
 		return "", errors.New("недоступна папка данных MatchRoute")

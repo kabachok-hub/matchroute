@@ -99,12 +99,15 @@ var (
 )
 
 func cleanConflict(opts cleanupOptions) conflictCleanupReport {
-	if current := activeNetworkConflict(); current != opts.target || current == "" {
+	if current := networkConflictFor(opts.adapter); current != opts.target || current == "" {
 		return conflictCleanupReport{Remaining: current}
+	}
+	if specificConflict(opts.target) != "" {
+		return cleanSpecificConflict(opts)
 	}
 	if strings.Contains(opts.target, "прокси") && !strings.HasPrefix(opts.target, "ВПН") {
 		err := setSystemProxyEnabled(false)
-		r := conflictCleanupReport{Remaining: activeNetworkConflict(), Err: err, ProxyChanged: err == nil}
+		r := conflictCleanupReport{Remaining: networkConflictFor(opts.adapter), Err: err, ProxyChanged: err == nil}
 		if err == nil {
 			r.Closed = []string{"системный прокси Windows"}
 		}
@@ -224,7 +227,7 @@ func cleanConflict(opts cleanupOptions) conflictCleanupReport {
 		}
 	}
 
-	remaining := activeNetworkConflict()
+	remaining := networkConflictFor(opts.adapter)
 	if remaining != "" {
 		waitDur := 2500 * time.Millisecond
 		if len(closed) > 0 {
@@ -233,7 +236,7 @@ func cleanConflict(opts cleanupOptions) conflictCleanupReport {
 		deadline := time.Now().Add(waitDur)
 		for time.Now().Before(deadline) {
 			time.Sleep(250 * time.Millisecond)
-			if remaining = activeNetworkConflict(); remaining == "" {
+			if remaining = networkConflictFor(opts.adapter); remaining == "" {
 				break
 			}
 		}
@@ -365,4 +368,113 @@ func setSystemProxyEnabled(enabled bool) error {
 	_, _, _ = pInternetSetOptionW.Call(0, internetOptionSettingsChanged, 0, 0)
 	_, _, _ = pInternetSetOptionW.Call(0, internetOptionRefresh, 0, 0)
 	return nil
+}
+
+func matchesService(target, exe string) bool {
+	base := strings.ToLower(filepath.Base(exe))
+	switch specificConflict(target) {
+	case "Happ":
+		return base == "happd.exe"
+	case "Zapret":
+		return conflictingBypassProcesses[base] == target
+	}
+	return false
+}
+
+// Only stop a service whose running executable matches the selected conflict.
+// Never touch shared drivers or change startup settings.
+func stopSpecificService(target, adapter string) (bool, error) {
+	m, err := mgr.Connect()
+	if err != nil {
+		return false, err
+	}
+	defer m.Disconnect()
+	names := []string{"HappService"}
+	if specificConflict(target) == "Zapret" {
+		names = []string{"zapret", "zapret1", "zapret2", "winws", "winws2"}
+	}
+	for _, name := range names {
+		s, err := m.OpenService(name)
+		if err != nil {
+			if errors.Is(err, windows.ERROR_SERVICE_DOES_NOT_EXIST) {
+				continue
+			}
+			return false, err
+		}
+		defer s.Close()
+		st, err := s.Query()
+		if err != nil {
+			return false, err
+		}
+		if st.ProcessId == 0 || st.State != svc.Running || !matchesService(target, fullProcessPath(st.ProcessId)) {
+			continue
+		}
+		if networkConflictFor(adapter) != target {
+			return false, nil
+		}
+		_, err = s.Control(svc.Stop)
+		return err == nil, err
+	}
+	return false, nil
+}
+
+func cleanSpecificConflict(o cleanupOptions) conflictCleanupReport {
+	name := specificConflict(o.target)
+	var r conflictCleanupReport
+	var stopped bool
+	var err error
+	if o.services {
+		stopped, err = stopSpecificService(o.target, o.adapter)
+	}
+	if err != nil {
+		r.Err = errors.New("Windows не разрешила остановить службу")
+	}
+	if stopped {
+		r.Closed = []string{"служба " + name}
+	}
+	if name == "Zapret" && o.force && !stopped && networkConflictFor(o.adapter) == o.target {
+		for pid, exe := range listConflictProcesses(uint32(os.Getpid()), appDir()) {
+			if !matchesService(o.target, exe) || !filepath.IsAbs(exe) {
+				continue
+			}
+			h, e := windows.OpenProcess(windows.PROCESS_TERMINATE|windows.PROCESS_QUERY_LIMITED_INFORMATION, false, pid)
+			if e != nil {
+				continue
+			}
+			if strings.EqualFold(fullProcessPath(pid), exe) && windows.TerminateProcess(h, 0) == nil {
+				r.Closed = append(r.Closed, name)
+			}
+			windows.CloseHandle(h)
+		}
+	}
+	return waitSpecificConflict(o.target, r, func() string { return networkConflictFor(o.adapter) }, time.Now, time.Sleep)
+}
+func waitSpecificConflict(target string, r conflictCleanupReport, detect func() string, now func() time.Time, sleep func(time.Duration)) conflictCleanupReport {
+	deadline := now().Add(8 * time.Second)
+	var clearSince time.Time
+	for {
+		r.Remaining = detect()
+		if r.Remaining == "" {
+			if clearSince.IsZero() {
+				clearSince = now()
+			}
+			if now().Sub(clearSince) >= time.Second {
+				r.Err = nil
+				return r
+			}
+		} else {
+			clearSince = time.Time{}
+			if r.Remaining != target || len(r.Closed) == 0 {
+				break
+			}
+		}
+		if now().After(deadline) {
+			if r.Remaining == "" {
+				r.Remaining = target
+			}
+			break
+		}
+		sleep(250 * time.Millisecond)
+	}
+	return r
 }

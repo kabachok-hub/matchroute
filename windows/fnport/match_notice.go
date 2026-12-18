@@ -149,7 +149,7 @@ func (v *view) matchNoticeCard(gtx C) D {
 	eng := c.eng
 	st, startupFailed := c.st, c.err != ""
 	on, m, i := c.st == stateOn, c.match, c.incident
-	tcp := c.tcp
+	warp := readDesktopWARP(st, c.set.Connection, c.tcp)
 	health := c.health
 	assets := c.content
 	guide := c.guide
@@ -157,35 +157,24 @@ func (v *view) matchNoticeCard(gtx C) D {
 	c.mu.Unlock()
 	title, body := matchNotice(on, m, i, gtx.Now)
 	title, body = v.guideText(gtx.Now, on, m, guide, title, body)
-	if on && m.phase == silentMatch {
-		body = "В " + m.at.Local().Format("15:04:05") + " игровые пакеты уходили без ответа. Вернитесь в лобби и нажмите «Решить проблему»."
-		if health.route == "напрямую" {
-			body += " Проверим игру через ВПН."
-		} else {
-			body += " Проверим другой маршрут."
-		}
-	}
-	if on && m.phase == confirmedMatch && health.stalls > 0 && health.lossAt.After(m.at) && health.lastReply.After(health.lossAt) {
-		title = "Ответы сервера возобновились"
-		body = fmt.Sprintf("За это подключение было пауз без ответа: %d. Если игра зависает, повторите настройку из лобби.", health.stalls)
-	}
-	if on && m.phase == confirmedMatch {
-		if m.detail != "" {
-			title = "Возможны задержки в матче"
-			body = m.detail + " Если игра зависает, в лобби нажмите «Проверить другой маршрут»."
-		} else if stats := health.quality.summary(); stats != "" && gtx.Now.Sub(health.quality.at) >= 4*time.Second {
-			title = "Итоги игрового этапа"
-			body = stats
-			if health.quality.hasPing && health.quality.ping >= 90 {
-				title = "Повышенный пинг по итогам этапа"
-				body += " В лобби можно нажать «Проверить другой маршрут»."
-			}
-		}
-	}
-	if on && m.phase == waitingMatch && tcp != nil && tcp.warpWait.Load() && tcp.warp.Load() == nil {
-		title, body = "WARP подключается", "Дождитесь подключения, затем запустите поиск матча в Fortnite."
-	}
 	snap, _ := v.check.autoState()
+	retryInProgress := m.phase == failedMatch && v.retry.failure.Equal(m.at) && !v.retry.at.IsZero()
+	incidentAge := gtx.Now.Sub(i.At)
+	rememberedFailure := m.phase == waitingMatch && !i.At.IsZero() && incidentAge >= 0 && incidentAge < 24*time.Hour
+	if on && !snap.Running && !retryInProgress && !rememberedFailure {
+		selected := eng != nil && (eng.trial == nil || eng.trial.pick.Load() != nil)
+		overview := desktopMatchOverview(gtx.Now, m, health, guide, selected)
+		if overview.title != "" {
+			title, body = overview.title, overview.body
+		}
+		if detail := desktopMatchSupplement(gtx.Now, m, health); detail != "" {
+			body += "\n" + detail
+		}
+	}
+	warpNotice := warp.waitingMatch(m)
+	if on && !snap.Running && warpNotice.title != "" {
+		title, body = warpNotice.title, warpNotice.body
+	}
 	if on && !c.changedNetwork() {
 		if hint := regionHint(cursor, m, health, gtx.Now); hint != "" {
 			body += "\n" + hint
@@ -202,28 +191,20 @@ func (v *view) matchNoticeCard(gtx C) D {
 	if themeDark {
 		bg, accent = rgb(0x253c52), rgb(0x98d2ff)
 	}
-	if on && m.entered() {
+	if on && m.phase == returnedMatch {
 		accent, icon = colGreen, noticeOK
 		bg = mix(colCard, accent, .13)
 	}
 	if on && assets.problem(gtx.Now) {
 		body += "\n" + assets.summary() + " Если скины или эмоции не появились, проверьте файлы Fortnite в Epic Games Launcher."
-		if m.phase == waitingMatch {
+		if m.phase == waitingMatch && warpNotice.title == "" {
 			title = "Загрузка ресурсов задерживается"
 		}
 	}
-	if relayEnabled() && allowAutoGame(c.settings()) {
-		if !on {
-			body += "\nПри включении сравним маршруты игры. Подождите перед входом в матч."
-		} else if eng != nil && eng.trial != nil {
-			if !m.repair {
-				body += "\n" + eng.trial.status()
-			}
-		} else {
-			body += "\nMASQUE недоступен. Работает обычный маршрут."
-		}
+	if v.showAutoDetails && on && eng != nil && eng.trial != nil && !m.repair && warpNotice.title == "" {
+		body += "\n" + eng.trial.status()
 	}
-	if offer {
+	if offer || warpNotice.title != "" {
 		accent, icon = colYellow, noticeAlert
 		bg = mix(colCard, accent, .12)
 	}

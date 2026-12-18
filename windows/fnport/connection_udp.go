@@ -33,9 +33,13 @@ func (e *engine) assignConnection(f *uflow) {
 		return
 	}
 
-	e.attachTunnel(f, c)
+	channel := "ВПН"
+	if router.native == nil && router.settings.Protocol == "warp" {
+		channel = warpPath
+	}
+	e.attachTunnel(f, c, channel)
 }
-func (e *engine) attachTunnel(f *uflow, c net.Conn) {
+func (e *engine) attachTunnel(f *uflow, c net.Conn, channel string) {
 	if !e.lockLiveFlow(f) {
 		c.Close()
 		return
@@ -45,6 +49,7 @@ func (e *engine) attachTunnel(f *uflow, c net.Conn) {
 		queue <- e.queued(b)
 	}
 	f.pending = nil
+	f.localChannel = channel
 	f.tunnel, f.send = c, queue
 	f.mu.Unlock()
 	done := make(chan struct{})

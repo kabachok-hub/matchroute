@@ -92,6 +92,7 @@ const (
 )
 
 type controller struct {
+	autoUplink     bool
 	networkChanged bool
 	support        supportHistory
 	latency        map[routeKey]latencyHistory
@@ -103,9 +104,11 @@ type controller struct {
 	health         matchHealth
 	incidentMu     sync.Mutex
 	incident       matchIncident
-	match          matchEvent
-	failedRoutes   map[routeKey]time.Time
-	fortniteRoutes fortniteRoutes
+	match               matchEvent
+	failedRoutes        map[routeKey]time.Time
+	manualExcluded      map[routeKey]time.Time
+	lastSkippedConflict string
+	fortniteRoutes      fortniteRoutes
 	applyMu        sync.Mutex           // serializes settings changes and engine lifecycle
 	persist        func(settings) error // nil uses settings.save; testable persistence boundary
 	mu             sync.Mutex
@@ -140,7 +143,7 @@ func (c *controller) settings() settings {
 	return c.set
 }
 
-// physical picks the adapter toward the internet: the chosen one, or the one Windows uses
+// Keep explicit adapter choices. Automatic mode prefers a non-tunnel uplink.
 func physical(name string) (wnet.IfaceInfo, error) {
 	if name != "" {
 		for _, i := range wnet.Interfaces() {
@@ -151,6 +154,11 @@ func physical(name string) (wnet.IfaceInfo, error) {
 		return wnet.IfaceInfo{}, errorf("адаптер «%s» не найден или отключён", name)
 	}
 	info, err := wnet.RouteInterface(netip.MustParseAddr("3.66.90.173"))
+	if err != nil || info.Index == 0 || info.Tunnel || wnet.IsAppAdapter(info.Alias) {
+		if uplink := defaultUplink(); uplink.Index != 0 {
+			return uplink, nil
+		}
+	}
 	if err != nil || info.Index == 0 {
 		return info, errorf("не найден сетевой адаптер с выходом в интернет")
 	}
@@ -272,6 +280,33 @@ func (c *controller) start() {
 	c.startLocked()
 }
 
+// Establish the actual tunnel before installing the two /1 routes. A failed
+// probe must leave Windows routing intact and let auto setup roll back.
+func prepareFullWARP(parent context.Context, set settings, connect func(warpSettings) (*warpTunnel, error)) (*warpTunnel, error) {
+	if !set.Connection.tunnelsAllIPv4() || set.Connection.Protocol != "warp" {
+		return nil, nil
+	}
+	if !set.Warp.ready() {
+		return nil, errWarpDevice
+	}
+	ctx, cancel := context.WithTimeout(parent, 35*time.Second)
+	defer cancel()
+	ws := set.Warp.withFake(set)
+	ws.ctx = ctx
+	w, err := connect(ws)
+	if err == nil {
+		err = ctx.Err()
+	}
+	if err == nil && w == nil {
+		err = errWarpNoExit
+	}
+	if err != nil {
+		w.close()
+		return nil, err
+	}
+	return w, nil
+}
+
 func (c *controller) startLocked() {
 	c.mu.Lock()
 	if c.st != stateOff {
@@ -304,6 +339,10 @@ func (c *controller) startLocked() {
 		return
 	}
 	wnet.PhysIndex, wnet.PhysAddr = info.Index, info.Addr
+	autoUplink := set.Adapter == "" && !info.Tunnel && activeForeignTunnel() != ""
+	if autoUplink {
+		logf("Автовыбор: для сокетов MatchRoute выбран обычный адаптер, сторонний ВПН оставлен включённым")
+	}
 	logf("интернет идёт через «%s» (%s)", info.Alias, info.Desc)
 	if info.Tunnel {
 		logf("ВНИМАНИЕ: похоже, это ВПН. Игра пойдёт через него, а не напрямую: выключите ВПН/WARP.")
@@ -313,10 +352,11 @@ func (c *controller) startLocked() {
 	var game *connectionRouter
 	var closeGame func()
 	var helper *connectionTransport
-	var native *warpTunnel
+	var native, prepared *warpTunnel
 	owned := false
 	defer func() {
 		if !owned {
+			prepared.close()
 			cancelConnection()
 			if closeGame != nil {
 				closeGame()
@@ -374,6 +414,12 @@ func (c *controller) startLocked() {
 	if set.Connection.Enabled {
 		tunDNS = []netip.Addr{wnet.TunDNSAddr}
 	}
+	prepared, err = prepareFullWARP(life, set, startWarp)
+	if err != nil {
+		logf("WARP до включения маршрутов IPv4 не готов (%T)", err)
+		fail(errorf("WARP не подключился. Маршруты Windows не изменены. Повторите настройку из лобби."))
+		return
+	}
 	dev, clientIP, err := wnet.OpenTunWithDNS(wnet.AdapterName, routed, tunDNS)
 	if err != nil {
 		fail(err)
@@ -409,10 +455,17 @@ func (c *controller) startLocked() {
 	}
 	if e.trial != nil {
 		e.trial.excluded = map[string]bool{}
+		e.trial.manualExcluded = map[string]bool{}
+		now := time.Now()
 		c.mu.Lock()
 		for k, until := range c.failedRoutes {
-			if k.network == e.sessionNetwork && time.Now().Before(until) {
+			if k.network == e.sessionNetwork && now.Before(until) {
 				e.trial.excluded[k.node] = true
+			}
+		}
+		for k, until := range c.manualExcluded {
+			if k.network == e.sessionNetwork && now.Before(until) {
+				e.trial.manualExcluded[k.node] = true
 			}
 		}
 		c.mu.Unlock()
@@ -423,6 +476,9 @@ func (c *controller) startLocked() {
 	tcp.always.Store(alwaysEpic)
 	tcp.connection = router
 	e.connection = router
+	if prepared != nil {
+		tcp.warp.Store(prepared)
+	}
 	owned = true
 
 	if set.Connection.Enabled {
@@ -498,6 +554,7 @@ func (c *controller) startLocked() {
 
 	stop := make(chan struct{})
 	c.mu.Lock()
+	c.autoUplink = autoUplink
 	c.networkChanged = false
 	c.st, c.cfg, c.iface, c.dev, c.tcp, c.eng, c.since, c.ticker = stateOn, cfg, info, dev, tcp, e, time.Now(), stop
 	c.match = matchEvent{}
@@ -565,10 +622,15 @@ func (c *controller) engineFailed(e *engine, err error) {
 }
 
 func (c *controller) stopLocked() {
+	c.stopIfLocked(nil)
+}
+
+// The optional check runs under c.mu, immediately before leaving stateOn.
+func (c *controller) stopIfLocked(allowed func() bool) bool {
 	c.mu.Lock()
-	if c.st != stateOn {
+	if c.st != stateOn || (allowed != nil && !allowed()) {
 		c.mu.Unlock()
-		return
+		return false
 	}
 
 	e, tcp, ticker := c.eng, c.tcp, c.ticker
@@ -599,6 +661,7 @@ func (c *controller) stopLocked() {
 	c.st, c.eng, c.tcp, c.dev, c.ticker = stateOff, nil, nil, nil, nil
 	c.mu.Unlock()
 	changes.Add(1)
+	return true
 }
 
 func (c *controller) toggle() {

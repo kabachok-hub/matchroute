@@ -58,7 +58,9 @@ func TestMatchMonitorLog(t *testing.T) {
 		t.Fatal(m)
 	}
 	f := &uflow{match: true, lastGameReply: now}
-	e := engine{flows: map[flowKey]*uflow{{}: f}}
+	dst := netip.MustParseAddrPort("192.0.2.2:9055")
+	m.peers = []netip.AddrPort{dst}
+	e := engine{flows: map[flowKey]*uflow{{dst: dst}: f}}
 	f.totalOut.Store(100)
 	if e.confirmsTravel(m, now) {
 		t.Fatal("no reply")

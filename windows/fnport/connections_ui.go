@@ -1542,6 +1542,9 @@ func (v *view) connectionsBody(gtx C) D {
 				vspace(2),
 				layout.Rigid(v.label(12, colMuted, "Если какая-то игра не подключается к серверам без ВПН — отметьте её здесь.").Layout),
 				vspace(6))
+			if hint := cv.robloxAssetsHint(); hint != "" {
+				kids = append(kids, layout.Rigid(v.label(12, colMuted, hint).Layout), vspace(6))
+			}
 			kids = append(kids, v.gamePresetGrid(cv.gameChecks, false)...)
 			return layout.Flex{Axis: layout.Vertical}.Layout(gtx, kids...)
 		})
@@ -1633,6 +1636,18 @@ func (v *view) connectionsBody(gtx C) D {
 	}
 
 	return layout.Flex{Axis: layout.Vertical}.Layout(gtx, children...)
+}
+
+func (cv *connectionView) robloxAssetsHint() string {
+	if cv.allIPv4.Value {
+		return ""
+	}
+	for i, game := range gamePresets {
+		if game.ID == "roblox" && i < len(cv.gameChecks) && cv.gameChecks[i].Value {
+			return "Вход в игру не подтверждает загрузку аватаров и текстур. Если они не появились, проверьте, повторяется ли это в другом плейсе, и посмотрите status.roblox.com."
+		}
+	}
+	return ""
 }
 
 func (v *view) gamePresetGrid(checks []widget.Bool, includeBypassOnly bool) []layout.FlexChild {

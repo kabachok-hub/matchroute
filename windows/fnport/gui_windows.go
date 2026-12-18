@@ -51,7 +51,7 @@ func (g *gui) show() {
 	ch := make(chan string, 1)
 	win.v.foreignInitDone = ch
 	go func() {
-		ch <- activeNetworkConflict()
+		ch <- networkConflictFor(g.ctl.settings().Adapter)
 		changes.Add(1)
 	}()
 	task, err := installedStartupTask()
@@ -75,28 +75,21 @@ func (win *window) run() {
 
 	ctx, cancel := context.WithCancel(context.Background())
 	go win.g.ping.run(ctx, &win.g.check.beacons, func() { changes.Add(1) })
-	// redraw when something changed; while fnport is on, the summary's packet counts move on
-	// their own, so that tab redraws once a second
+	// Only the frame/event loop may read the view. This worker observes a
+	// process-wide generation, never a tab or a widget being changed by a frame.
 	go func() {
 		last := changes.Load()
 		t := time.NewTicker(500 * time.Millisecond)
 		defer t.Stop()
-		n := 0
 		for {
 			select {
 			case <-ctx.Done():
 				return
 			case <-t.C:
-			}
-			n++
-			st, _ := win.g.ctl.state()
-			running, _, _, wait := win.g.check.state()
-			autoSnap, _ := win.g.check.autoState()
-			if c := changes.Load(); c != last ||
-				(st == stateOn && (win.v.tab == tabMain || win.v.tab == tabSummary || win.v.tab == tabWarp) && n%2 == 0) ||
-				((win.v.tab == tabSettings || win.v.tab == tabMain) && (running || autoSnap.Running || wait > 0) && n%2 == 0) {
-				last = c
-				win.w.Invalidate()
+				if c := changes.Load(); c != last {
+					last = c
+					win.w.Invalidate()
+				}
 			}
 		}
 	}()
@@ -128,9 +121,31 @@ func (win *window) run() {
 		case app.FrameEvent:
 			gtx := app.NewContext(&ops, e)
 			win.v.frame(gtx)
+			if win.v.needsTimedFrame(gtx.Now) {
+				gtx.Execute(op.InvalidateCmd{At: gtx.Now.Add(time.Second)})
+			}
 			e.Frame(gtx.Ops)
 		}
 	}
+}
+
+// Called exclusively by the frame event loop, after handling tab changes.
+// Read only the few flags needed for the timer, not a copy of the entire log.
+func (v *view) needsTimedFrame(now time.Time) bool {
+	switch v.tab {
+	case tabMain, tabSummary, tabWarp:
+		if st, _ := v.ctl.state(); st == stateOn {
+			return true
+		}
+	}
+	switch v.tab {
+	case tabSettings, tabMain:
+		v.check.mu.Lock()
+		defer v.check.mu.Unlock()
+		return v.check.running || v.check.auto.Running ||
+			(!v.check.finished.IsZero() && now.Before(v.check.finished.Add(checkCooldown)))
+	}
+	return false
 }
 
 func (g *gui) closed(win *window) {

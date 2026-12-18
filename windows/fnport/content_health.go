@@ -68,10 +68,14 @@ func (h contentHealth) problem(now time.Time) bool {
 	return h.fresh(now) && (h.delta >= 3 || (!h.slowSince.IsZero() && h.at.Sub(h.slowSince) >= 30*time.Second))
 }
 func (h contentHealth) summary() string {
+	return h.summaryWithPrefix("Ресурсы в " + h.at.Local().Format("15:04:05"))
+}
+
+func (h contentHealth) summaryWithPrefix(prefix string) string {
 	if h.at.IsZero() {
 		return ""
 	}
-	line := fmt.Sprintf("Ресурсы в %s: в очереди %d", h.at.Local().Format("15:04:05"), h.pending)
+	line := fmt.Sprintf("%s: в очереди %d", prefix, h.pending)
 	if h.pending > 0 {
 		line += fmt.Sprintf(", среднее время %d мс", h.avg)
 	}

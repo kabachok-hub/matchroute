@@ -6,6 +6,7 @@ import (
 )
 
 type cleanupOptions struct {
+	adapter         string
 	target          string
 	services, force bool
 }
@@ -17,6 +18,7 @@ type conflictCleanupReport struct {
 }
 
 type conflictCleanupResult struct {
+	target    string
 	autoStart bool
 	report    conflictCleanupReport
 }
@@ -55,4 +57,42 @@ func conflictActionLabel(conflict string, withContinue bool) string {
 		return base + " и продолжить"
 	}
 	return base
+}
+
+func specificConflict(target string) string {
+	switch strings.ToLower(target) {
+	case "впн «happ-default-tun»":
+		return "Happ"
+	case "zapret (winws.exe)", "zapret (winws2.exe)":
+		return "Zapret"
+	}
+	return ""
+}
+
+func cleanupLabel(target string, resume, force bool) string {
+	name := specificConflict(target)
+	if name == "" {
+		return conflictActionLabel(target, resume)
+	}
+	text := "Остановить " + name
+	if name == "Zapret" && force {
+		text = "Завершить Zapret"
+	}
+	if resume {
+		text += " и продолжить"
+	}
+	return text
+}
+
+func (k *checker) refreshConflict(old, current string) {
+	k.mu.Lock()
+	defer k.mu.Unlock()
+	if k.auto.Running || old == "" || k.auto.Result == nil || k.auto.Result.Conflict != old || old == current {
+		return
+	}
+	if current == "" {
+		k.auto.Result = nil
+		return
+	}
+	k.auto.Result = &autoSetupResult{Conflict: current, Headline: "Обнаружен ещё один конфликт — " + current}
 }

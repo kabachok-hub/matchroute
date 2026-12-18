@@ -5,16 +5,14 @@ import (
 	"net/netip"
 	"regexp"
 	"strings"
+	"time"
 
-	"github.com/YUNGSLXRD/fnport/windows/internal/fakes"
 	"github.com/YUNGSLXRD/fnport/windows/internal/geo"
 	"github.com/YUNGSLXRD/fnport/windows/internal/qos"
-	"github.com/YUNGSLXRD/fnport/windows/internal/vpn"
 )
 
-// The report for a GitHub issue, as the router's ISP check makes it: the check's results, the
-// settings and the counters, and the recent log with every address replaced by its AWS city
-// or x.x.x.x. Nothing in it points at the user's network.
+// Shared reports are rendered from fixed labels and measurements. The local
+// log and arbitrary status/error text must never be treated as shareable data.
 
 const issueURL = "https://github.com/kabachok-hub/matchroute/issues/new?template=provider-report.yml&setup=MatchRoute%20%D0%B4%D0%BB%D1%8F%20Windows"
 
@@ -88,19 +86,7 @@ func (c *controller) report(r *checkResult) string {
 		if !s.Connection.Enabled {
 			proto = "warp"
 		}
-		if proto == "warp" {
-			st := maskAddresses(c.warpStatus(true))
-			if st == "" {
-				st = "включён в настройках, MatchRoute сейчас выключен"
-			}
-			line("Подключение при копировании (WARP)", st)
-		} else {
-			st := maskAddresses(c.connectionStatus())
-			if st == "" || st == "Подключение выключено." {
-				st = "включено в настройках, MatchRoute сейчас выключен"
-			}
-			line("Подключение при копировании ("+vpn.ProtocolLabel(proto)+")", st)
-		}
+		line("Подключение при копировании ("+reportProtocol(proto)+")", "включено в настройках; это не подтверждает работу туннеля")
 	}
 	if s.Connection.Enabled && s.Connection.Epic {
 		mode := "автоматически"
@@ -111,6 +97,49 @@ func (c *controller) report(r *checkResult) string {
 	}
 	if s.Connection.Enabled && s.Connection.EpicIslands {
 		line("Творческие карты", "острова и подбор сначала через подключение")
+	}
+	if s.Connection.Enabled {
+		routeMode := "выборочно"
+		if s.Connection.tunnelsAllIPv4() {
+			routeMode = "весь IPv4"
+		}
+		bypass := "нет"
+		if s.Connection.BypassGames {
+			bypass = "да"
+		}
+		line("Режим маршрутизации", routeMode+", игры напрямую: "+bypass)
+		if s.Connection.Protocol == "warp" {
+			mtuLabel := "по умолчанию (1280)"
+			if s.Warp.MTU > 0 {
+				mtuLabel = fmt.Sprint(s.Warp.MTU)
+			}
+			line("WARP MTU", mtuLabel)
+		}
+	}
+	c.mu.Lock()
+	skipped := c.lastSkippedConflict
+	peers := c.health.peers
+	trial := (*gameTrial)(nil)
+	if c.eng != nil {
+		trial = c.eng.trial
+	}
+	c.mu.Unlock()
+	if skipped != "" {
+		line("Конфликт при проверке", "пропущен ("+safeConflictCategory(skipped)+")")
+	}
+	if trial != nil {
+		extra := fmt.Sprintf("исх/вх %d/%d", trial.sent.Load(), trial.received.Load())
+		if trial.manualSkip.Load() {
+			extra += ", исключён вручную"
+		}
+		if sk := trial.skippedNon9k.Load(); sk > 0 {
+			extra += fmt.Sprintf(", игровых потоков вне 9000–9999: %d", sk)
+		}
+		line("MASQUE за запуск", extra)
+	}
+	if peers.Peers > 0 {
+		line("UDP к адресам матча", fmt.Sprintf("адресов %d, потоков %d (в awsEU %d, порты 9k=%d / 15k=%d / др=%d), исх/вх %d/%d",
+			peers.Peers, peers.Matched, peers.InRoutes, peers.Port9k, peers.Port15k, peers.PortOther, peers.Out, peers.In))
 	}
 	phase, status := "в настройках", "выключен"
 	st, why := c.state()
@@ -123,7 +152,7 @@ func (c *controller) report(r *checkResult) string {
 		status = "не удалось включить"
 	}
 	line("MatchRoute при копировании отчёта", status)
-	line("Фейк и TTL сейчас ("+phase+")", c.fakeLabel())
+	line("Фейк и TTL сейчас ("+phase+")", c.reportFakeNow(s))
 	t := c.totals()
 	line("За этот запуск", fmt.Sprintf("%d соединений игры, %d без годного порта, %d замёрзло, %d переведено на новый порт, "+
 		"%d из %d проверенных портов прошли", t.GameFlows, t.NoGood, t.Frozen, t.Remaps, t.Good, t.Tested))
@@ -135,52 +164,47 @@ func (c *controller) report(r *checkResult) string {
 		line("Игровой трафик", "MatchRoute пока не увидел игровых соединений. Для разбора ошибки входа скопируйте отчёт сразу после попытки с включённым MatchRoute.")
 	} else if len(flows) > 0 {
 		b.WriteString("\n<details><summary>Последние игровые соединения (пакеты за все смены порта)</summary>\n\n```\n")
+		now := time.Now()
 		for _, f := range flows[:min(8, len(flows))] {
 			kind := "управление"
 			if f.Match {
 				kind = "матч"
 			}
 			fmt.Fprintf(&b, "%s %s, порт сервера %d, отправок %d, ответов %d, смен порта %d\n",
-				f.Started.Format("15:04:05"), kind, f.Server.Port(), f.Out, f.In, f.Remaps)
+				reportAge(f.Started, now), kind, f.Server.Port(), f.Out, f.In, f.Remaps)
 		}
 		b.WriteString("```\n</details>\n")
 	}
 
-	var recent []string
-	for _, l := range logLines() {
-		if !strings.Contains(l, "проверка провайдера:") {
-			recent = append(recent, maskAddresses(l))
-		}
-	}
-	if len(recent) > 40 {
-		recent = recent[len(recent)-40:]
-	}
-	b.WriteString("\n<details><summary>Последние события (адреса скрыты)</summary>\n\n```\n")
-	b.WriteString(strings.Join(recent, "\n"))
-	b.WriteString("\n```\n</details>\n")
+	b.WriteString("\nИсходный журнал и имена адаптеров в отчёт не включены.\n")
 	return b.String()
 }
 
 func (r *checkResult) writeChecks(line func(string, string)) {
 	s := r.Settings
 	if r.Adapter != "" {
-		line("Сетевой адаптер при проверке", r.Adapter)
+		line("Сетевой адаптер при проверке", "определён; имя скрыто")
 	}
 	if r.AdapterWarning != "" {
-		line("Маршрут проверки", r.AdapterWarning)
+		switch r.AdapterWarning {
+		case "Выбранный адаптер похож на VPN.", "Выбранный адаптер похож на VPN. Проверка не показывает, как Epic работает без него.":
+			line("Маршрут проверки", "Выбранный адаптер похож на VPN.")
+		default:
+			line("Маршрут проверки", "Маршрут проверки не подтверждён.")
+		}
 	}
 	line("Роутер сохраняет порт", map[string]string{"yes": "да", "no": "нет, меняет", "unknown": "не удалось узнать"}[r.PortKept])
 	if len(r.Epic) > 0 {
 		var ep []string
 		for _, e := range r.Epic {
-			ep = append(ep, e.Label+": "+epicStateRU(e))
+			ep = append(ep, reportEpic(e))
 		}
 		line("Сервисы Epic "+r.epicPath(), strings.Join(ep, "; "))
 	}
 	if len(r.EpicWarp) > 0 {
 		var ep []string
 		for _, e := range r.EpicWarp {
-			ep = append(ep, e.Label+": "+epicStateRU(e))
+			ep = append(ep, reportEpic(e))
 		}
 		line("Сервисы Epic через WARP", strings.Join(ep, "; "))
 	}
@@ -193,7 +217,7 @@ func (r *checkResult) writeChecks(line func(string, string)) {
 		if n := c.cutoff(); n != 0 {
 			detail += fmt.Sprintf(" (повторная остановка после №%d)", n)
 		}
-		ctl = append(ctl, c.City+" "+detail)
+		ctl = append(ctl, reportCity(c.City)+" "+detail)
 	}
 	line("Без фейка (ответов из 30)", strings.Join(ctl, "; "))
 	for i, sc := range r.Scans {
@@ -201,17 +225,17 @@ func (r *checkResult) writeChecks(line func(string, string)) {
 		for _, t := range sc.Steps {
 			st = append(st, fmt.Sprintf("TTL %d: %s", t.TTL, joinReplies(t.Replies)))
 		}
-		k := "С фейком " + fakes.Label(sc.Fake)
+		k := "С фейком " + reportFake(sc.Fake)
 		if i > 0 {
-			k = "Запасной фейк " + fakes.Label(sc.Fake)
+			k = "Запасной фейк " + reportFake(sc.Fake)
 		}
-		line(k+" ("+r.FakeCity+")", strings.Join(st, "; "))
+		line(k+" ("+reportCity(r.FakeCity)+")", strings.Join(st, "; "))
 		if len(sc.KillControl) > 0 {
 			line("Контроль после тишины с фейком", joinReplies(sc.KillControl))
 		}
 	}
 	if r.FakeCheck != nil {
-		line("Сравнение на одном маяке", fmt.Sprintf("%s: без фейка %s; с %s при TTL %d: %s (ответов из 30)", r.FakeCity, joinReplies(r.FakeControl), fakes.Label(r.FakeFile), r.FakeCheck.TTL, joinReplies(r.FakeCheck.Replies)))
+		line("Сравнение на одном маяке", fmt.Sprintf("%s: без фейка %s; с %s при TTL %d: %s (ответов из 30)", reportCity(r.FakeCity), joinReplies(r.FakeControl), reportFake(r.FakeFile), r.FakeCheck.TTL, joinReplies(r.FakeCheck.Replies)))
 	}
 	res := map[string]string{"yes": "в пробах маяка ответы прекращались", "no": "на маяках заморозки нет", "no_reply": "маяки не ответили", "unclear": "неясно"}[r.Freeze]
 	if f := map[string]string{"works": "две полные серии с фейком прошли", "kills": "фейк убивает соединения", "fails": "фейк не помогает",
@@ -229,7 +253,7 @@ func (r *checkResult) writeChecks(line func(string, string)) {
 	if s.Fake == "" {
 		set += "фейк выключен"
 	} else {
-		set += "фейк " + fakes.Label(s.Fake)
+		set += "фейк " + reportFake(s.Fake)
 	}
 	if s.Passthrough {
 		set += ", только пропуск"
@@ -245,10 +269,11 @@ func (s fortniteSnapshot) withFortniteAttempts(report string, attempts []fortnit
 	}
 	var b strings.Builder
 	b.WriteString(report)
-	b.WriteString("\nВремя указано по итогам входа из FortniteGame.log. Попытка без итоговой записи может отсутствовать.\n")
+	b.WriteString("\nПопытки перечислены по порядку, без местного времени. Попытка без итоговой записи может отсутствовать.\n")
 	hasPeers, hasRoutes := false, false
-	for _, a := range attempts {
-		fmt.Fprintf(&b, "\n**Fortnite, %s**: %s\n", a.at.Format("15:04:05"), a.description())
+	now := time.Now()
+	for i, a := range attempts {
+		fmt.Fprintf(&b, "\n**Fortnite, попытка %d** (%s): %s\n", i+1, reportAge(a.at, now), a.description())
 		a.writeEntry(&b)
 		if s.writeRoutes(&b, a) {
 			hasRoutes = true

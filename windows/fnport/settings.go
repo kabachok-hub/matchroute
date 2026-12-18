@@ -68,8 +68,14 @@ func appDir() string {
 	return "."
 }
 
-func settingsPath() string { return filepath.Join(appDir(), "matchroute.json") }
-func fakesDir() string     { return filepath.Join(appDir(), "fakes") }
+func settingsPath() string {
+	if isPrivatePreview() {
+		return previewStatePath("matchroute.json")
+	}
+	return filepath.Join(appDir(), "matchroute.json")
+}
+
+func fakesDir() string { return filepath.Join(appDir(), "fakes") }
 
 // Keep user files and the choice of spares on disk. A restored profile
 // may refer to a bundled file missing from a partially extracted folder.
@@ -95,6 +101,9 @@ func availableFakes(dir, selected string) []fakes.File {
 
 // settingsBackupPath points to %LOCALAPPDATA%\MatchRoute\settings-backup.json; overridden in tests.
 var settingsBackupPath = func() string {
+	if isPrivatePreview() {
+		return previewStatePath("settings-backup.json")
+	}
 	dir, err := os.UserCacheDir()
 	if err != nil {
 		return ""
@@ -106,9 +115,11 @@ var settingsBackupPath = func() string {
 // when starting in a freshly extracted release folder without a local fnport.json.
 func loadSettings() settings {
 	backup := settingsBackupPath()
-	legacy := filepath.Join(appDir(), "fnport.json")
-	if _, err := os.Stat(legacy); err == nil {
-		backup = legacy
+	if !isPrivatePreview() {
+		legacy := filepath.Join(appDir(), "fnport.json")
+		if _, err := os.Stat(legacy); err == nil {
+			backup = legacy
+		}
 	}
 	return loadSettingsFrom(settingsPath(), backup)
 }

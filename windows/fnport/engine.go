@@ -87,10 +87,11 @@ type queuedUDP struct {
 }
 
 type uflow struct {
-	key    flowKey
-	game   bool
-	match  bool // the match itself (9xxx), not the control connection
-	noGood bool // no probed port was found: it went from an untested one
+	localChannel string // protected by mu, assigned only after successful dial
+	key          flowKey
+	game         bool
+	match        bool // the match itself (9xxx), not the control connection
+	noGood       bool // no probed port was found: it went from an untested one
 
 	mu                     sync.Mutex
 	retryAfter             time.Time
@@ -369,7 +370,7 @@ func (e *engine) assign(f *uflow) {
 		if route == relayPath {
 			if c, err := e.trial.dial(e.tcp.ctx, dst); err == nil {
 
-				e.attachTunnel(f, c)
+				e.attachTunnel(f, c, relayPath)
 				return
 			}
 			e.trial.failed.Add(1)
@@ -395,6 +396,8 @@ func (e *engine) assign(f *uflow) {
 			e.assignDirect(f)
 			return
 		}
+	} else if e.trial != nil && f.game {
+		e.trial.skippedNon9k.Add(1)
 	}
 	if e.connection != nil && e.connection.selectedUDP(src, dst, f.game) {
 		e.assignConnection(f)

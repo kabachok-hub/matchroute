@@ -203,6 +203,7 @@ type view struct {
 	autoSwitchVPNBtn                  widget.Clickable
 	autoSwitchDirectBtn               widget.Clickable
 	autoOpenConnBtn                   widget.Clickable
+	cleanupTarget                     string
 	cleanupServices, cleanupForce     widget.Bool
 	restoreProxy                      widget.Clickable
 	proxyChanged                      bool
@@ -763,6 +764,106 @@ func (v *view) navigation(gtx C) D {
 	return layout.Flex{Axis: layout.Vertical}.Layout(gtx, kids...)
 }
 
+// stateOn says only that MatchRoute's routing engine is running. A temporary
+// successful setup probe did not keep its tunnel running for the live engine.
+type desktopWARPReadiness uint8
+
+const (
+	desktopWARPNotSelected desktopWARPReadiness = iota
+	desktopWARPPending
+	desktopWARPUnavailable
+	desktopWARPLive
+)
+
+func readDesktopWARP(st state, conn connectionSettings, relay *tcpRelay) desktopWARPReadiness {
+	if st != stateOn || !conn.Enabled || conn.Protocol != "warp" || relay == nil {
+		return desktopWARPNotSelected
+	}
+	if relay.warp.Load() != nil {
+		return desktopWARPLive
+	}
+	status, _ := relay.state.Load().(string)
+	if !relay.warpWait.Load() && strings.HasPrefix(status, "не подключился:") {
+		return desktopWARPUnavailable
+	}
+	return desktopWARPPending
+}
+
+func (c *controller) desktopWARP() desktopWARPReadiness {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return readDesktopWARP(c.st, c.set.Connection, c.tcp)
+}
+
+func (c *controller) manualWarpRetry(s autoSetupSnapshot) bool {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if s.Running {
+		return false
+	}
+	if c.st == stateOff {
+		return s.WarpRetry
+	}
+	return c.match.phase == waitingMatch && readDesktopWARP(c.st, c.set.Connection, c.tcp) == desktopWARPUnavailable
+}
+
+func (w desktopWARPReadiness) header() (color.NRGBA, string, string) {
+	switch w {
+	case desktopWARPUnavailable:
+		return colRed, "WARP не подключился", "MatchRoute включён, но рабочего туннеля WARP сейчас нет. Предыдущий тест не подтверждает текущий маршрут."
+	case desktopWARPPending:
+		return colYellow, "WARP подключается", "MatchRoute включён. Текущий туннель WARP пока не готов."
+	case desktopWARPLive:
+		return colGreen, "Туннель WARP запущен", "MatchRoute включён. Статус входа и обмена с игровым сервером показан ниже отдельно."
+	}
+	return color.NRGBA{}, "", ""
+}
+
+func (w desktopWARPReadiness) waitingMatch(m matchEvent) matchOverviewCopy {
+	if m.phase != waitingMatch {
+		return matchOverviewCopy{}
+	}
+	switch w {
+	case desktopWARPUnavailable:
+		return matchOverviewCopy{"Маршрут пока не готов", "Оставайтесь в лобби. Нажмите «Настроить заново» или дождитесь подключения WARP."}
+	case desktopWARPPending:
+		return matchOverviewCopy{"Подключение ещё не готово", "Дождитесь подключения WARP, затем начните поиск в Fortnite."}
+	}
+	return matchOverviewCopy{}
+}
+
+func desktopSetupMatchHint(warp desktopWARPReadiness, m matchEvent, compact bool) string {
+	if compact {
+		return ""
+	}
+	if notice := warp.waitingMatch(m); notice.body != "" {
+		return notice.body
+	}
+	return m.description()
+}
+
+func desktopSetupDisplay(res *autoSetupResult, st state, trial bool, warp desktopWARPReadiness) (*autoSetupResult, color.NRGBA) {
+	if res == nil || !res.Success {
+		return res, colRed
+	}
+	if st == stateOn && warp != desktopWARPNotSelected {
+		prior := *res
+		prior.Headline = "Предыдущая проверка: " + res.Headline
+		prior.ActionHint = "Это результат теста, не подтверждение текущего подключения WARP или пинга в матче."
+		return &prior, colMuted
+	}
+	if st == stateOn && trial {
+		prior := *res
+		prior.Headline = "Базовое подключение настроено"
+		prior.ActionHint = "Маршрут матча показан выше."
+		res = &prior
+	}
+	if res.ReadyPct < 85 {
+		return res, colYellow
+	}
+	return res, colGreen
+}
+
 func (v *view) stateLook() (color.NRGBA, string) {
 	st, _ := v.ctl.state()
 	switch st {
@@ -824,7 +925,8 @@ func (v *view) mainTab(gtx C) D {
 			sub = "Нажмите круглую кнопку и дождитесь выбора маршрута игры."
 		}
 		if v.firstRun {
-			sub = "MatchRoute проверит сеть и подберёт подключение автоматически."
+			heading = "Первый запуск"
+			sub = "Нажмите «Настроить и включить». Когда подключение будет готово, откройте Fortnite."
 			if _, wait := v.check.autoState(); wait > 0 {
 				sub = "Повторная проверка станет доступна после паузы."
 			}
@@ -832,6 +934,24 @@ func (v *view) mainTab(gtx C) D {
 		if v.autoBusy() {
 			c, s = colYellow, "Подбираю подключение"
 			sub = "Идёт настройка. Подключение включится автоматически."
+		}
+	}
+	warp := v.ctl.desktopWARP()
+	if badge, title, detail := warp.header(); st == stateOn && title != "" {
+		sub = detail
+		if warp != desktopWARPLive {
+			c, s, subC = badge, title, badge
+		} else if c == colGreen {
+			c, s = badge, title
+		}
+	}
+	if st == stateOn {
+		v.ctl.mu.Lock()
+		separate := v.ctl.autoUplink && !v.ctl.networkChanged
+		alias := v.ctl.iface.Alias
+		v.ctl.mu.Unlock()
+		if separate {
+			sub += " Адаптер MatchRoute — «" + alias + "». Сторонний ВПН оставлен включённым."
 		}
 	}
 	if errText != "" && st == stateOff {
@@ -848,6 +968,13 @@ func (v *view) mainTab(gtx C) D {
 }
 
 func (v *view) mainColumn(gtx C, st state, titleC color.NRGBA, heading, s, sub string, subC color.NRGBA) D {
+	statusCard := v.matchNoticeCard
+	setupCard := func(gtx C) D { return v.autoSetupCard(gtx, true, false) }
+	firstCard, nextCard := statusCard, setupCard
+	if v.firstRun && st == stateOff {
+		// Put the already existing explicit setup action before the diagnostics.
+		firstCard, nextCard = setupCard, statusCard
+	}
 	return layout.Flex{Axis: layout.Vertical}.Layout(gtx,
 		layout.Rigid(func(gtx C) D {
 			return v.card(gtx, func(gtx C) D {
@@ -874,11 +1001,9 @@ func (v *view) mainColumn(gtx C, st state, titleC color.NRGBA, heading, s, sub s
 			})
 		}),
 		vspace(14),
-		layout.Rigid(v.matchNoticeCard),
+		layout.Rigid(firstCard),
 		vspace(14),
-		layout.Rigid(func(gtx C) D {
-			return v.autoSetupCard(gtx, true, false)
-		}),
+		layout.Rigid(nextCard),
 		vspace(14),
 		layout.Rigid(v.beaconsCard),
 		vspace(14),
@@ -1075,6 +1200,14 @@ func (v *view) powerButton(gtx C, st state) D {
 			ringTarget, glyphTarget = colYellow, colYellow
 		}
 		caption = "ПОДКЛЮЧЁН"
+		switch v.ctl.desktopWARP() {
+		case desktopWARPUnavailable:
+			caption = "НЕТ WARP"
+			ringTarget, glyphTarget, fillTarget = colRed, colRed, colField
+		case desktopWARPPending:
+			caption = "ЖДЁМ WARP"
+			ringTarget, glyphTarget, fillTarget = colYellow, colYellow, colField
+		}
 		if since := v.ctl.startedAt(); !since.IsZero() {
 			timerText = formatUptime(time.Since(since))
 		}
@@ -1459,7 +1592,7 @@ func warnLine(l string) bool {
 func (v *view) takeDraft() {
 	s := v.ctl.settings()
 	v.adapters = wnet.Interfaces()
-	v.foreignTunnel = activeNetworkConflict()
+	v.foreignTunnel = networkConflictFor(v.ctl.settings().Adapter)
 	v.autoAdapter = "Автоматически"
 	if info, err := physical(""); err == nil {
 		v.autoAdapter = fmt.Sprintf("Автоматически (сейчас «%s»)", info.Alias)
@@ -1566,27 +1699,18 @@ func (v *view) settingsTab(gtx C) D {
 	running, lines, res, wait = v.check.state()
 	autoSnap, _ := v.check.autoState()
 	if v.runCheck.Clicked(gtx) && v.lab.done == nil && !running && wait <= 0 && v.checkDone == nil && !v.profileCheck.busy() && !autoSnap.Running {
-		v.foreignTunnel = activeNetworkConflict()
+		v.foreignTunnel = networkConflictFor(v.ctl.settings().Adapter)
 		v.check.start(v.ctl.settings())
 		v.reportMsg, v.checkMsg = "", ""
 	}
 	v.supportUI.update(gtx, v, autoSnap.Result)
 	if v.copyShort.Clicked(gtx) && v.reportDone == nil {
-		gtx.Execute(clipboard.WriteCmd{Type: "application/text", Data: io.NopCloser(strings.NewReader(v.ctl.shortReport()))})
+		gtx.Execute(clipboard.WriteCmd{Type: "application/text", Data: io.NopCloser(strings.NewReader(v.ctl.shortReport() + setupForChat(autoSnap.Result)))})
 		v.reportMsg = "Короткий отчёт скопирован. Вставьте его в чат."
 	}
 	if v.copyReport.Clicked(gtx) && v.reportDone == nil {
-		now, report := time.Now(), v.ctl.report(res)+"\n"+v.ctl.shortReport()+"\n"
-		report += formatEvents(v.ctl.supportEvents(now))
-		if event := v.ctl.matchState(); event.phase != waitingMatch {
-			report += event.description() + "\n"
-		}
-		if r := autoSnap.Result; r != nil {
-			report += fmt.Sprintf("\nАвтонастройка · режим %s · оценка %d%% · проверено узлов %d · прошли %d · UDP %d/%d · только DNS %t · потери %d%% · скачки %d мс\n", r.ChosenMode, r.ReadyPct, r.TestedNodes, r.GameNodes, r.GameGot, r.GameSent, r.DNSOnly, r.VPNLossPct, r.VPNJitterMs)
-		}
-		if line, _ := v.ctl.liveGameStatus(now); line != "" {
-			report += line + "\n"
-		}
+		now := time.Now()
+		report := v.ctl.copiedReportText(now, res, autoSnap.Result)
 		snapshot := v.ctl.fortniteSnapshot()
 		done := make(chan string, 1)
 		v.reportDone, v.reportMsg = done, "Готовлю отчёт…"
@@ -1779,6 +1903,10 @@ func (v *view) syncAutoSetup(gtx C) {
 		case res := <-v.conflictCleanupDone:
 			v.conflictCleanupDone = nil
 			v.foreignTunnel = res.report.Remaining
+			if res.autoStart {
+				v.check.refreshConflict(res.target, res.report.Remaining)
+			}
+			v.cleanupServices.Value, v.cleanupForce.Value = false, false
 			v.proxyChanged = v.proxyChanged || res.report.ProxyChanged
 			v.draftFor = 0
 			if res.report.Remaining == "" {
@@ -1797,9 +1925,17 @@ func (v *view) syncAutoSetup(gtx C) {
 				}
 			} else {
 				v.autoActionErr = true
-				hint := fmt.Sprintf("Не удалось закрыть автоматически (%s). Закройте вручную или нажмите «Пропустить».", res.report.Remaining)
+				hint := fmt.Sprintf("Не удалось закрыть автоматически (%s). Закройте вручную или продолжите с конфликтом.", res.report.Remaining)
 				if res.report.Err != nil {
-					hint = fmt.Sprintf("Не удалось закрыть (%s): %s. Закройте вручную или нажмите «Пропустить».", res.report.Remaining, res.report.Err.Error())
+					hint = fmt.Sprintf("Не удалось закрыть (%s): %s. Закройте вручную или продолжите с конфликтом.", res.report.Remaining, res.report.Err.Error())
+				}
+				switch {
+				case res.report.Remaining != res.target:
+					hint = "Сейчас активно другое подключение — " + res.report.Remaining + ". Проверьте его перед продолжением."
+				case specificConflict(res.target) == "Happ":
+					hint = "Туннель Happ ещё активен. Откройте Happ, отключите VPN кнопкой питания и повторите проверку."
+				case specificConflict(res.target) == "Zapret":
+					hint = "Zapret ещё работает. Закройте его окно или разрешите завершение процесса и повторите проверку."
 				}
 				v.autoActionMsg = hint
 			}
@@ -1822,6 +1958,9 @@ func (v *view) syncAutoSetup(gtx C) {
 		}
 	}
 	snap, wait := v.check.autoState()
+	if wait > 0 && v.ctl.manualWarpRetry(snap) {
+		wait = 0
+	}
 	if snap.Gen != v.lastAutoGen {
 		v.lastAutoGen = snap.Gen
 		if !snap.Running {
@@ -1846,7 +1985,7 @@ func (v *view) syncAutoSetup(gtx C) {
 	}
 	if v.autoSetupBtn.Clicked(gtx) && !busy && (wait <= 0 || v.ctl.changedNetwork() || v.ctl.matchState().canRetry()) {
 		v.showAutoDetails = false
-		v.foreignTunnel = activeNetworkConflict()
+		v.foreignTunnel = networkConflictFor(v.ctl.settings().Adapter)
 		v.reportMsg, v.checkMsg, v.autoActionMsg, v.autoActionErr = "", "", "", false
 		v.retry = retryCountdown{}
 		v.check.startAutoWithOptions(v.ctl, v.skipConflict)
@@ -1873,7 +2012,7 @@ func (v *view) syncAutoSetup(gtx C) {
 			v.proxyChanged = false
 			v.autoActionErr = false
 			v.autoActionMsg = "Прокси Windows снова включён."
-			v.foreignTunnel = activeNetworkConflict()
+			v.foreignTunnel = networkConflictFor(v.ctl.settings().Adapter)
 		}
 		return
 	}
@@ -1882,19 +2021,19 @@ func (v *view) syncAutoSetup(gtx C) {
 		done := make(chan conflictCleanupResult, 1)
 		v.conflictCleanupDone = done
 		v.autoActionErr = false
-		v.autoActionMsg = "Устраняю выбранный конфликт…"
+		v.autoActionMsg = "Проверяю отключение…"
 		fn := v.closeConflictFn
+		target := v.foreignTunnel
+		if autoStart {
+			target = snap.Result.Conflict
+		}
 		if fn == nil {
-			target := v.foreignTunnel
-			if autoStart {
-				target = snap.Result.Conflict
-			}
-			options := cleanupOptions{target: target, services: v.cleanupServices.Value, force: v.cleanupForce.Value}
+			options := cleanupOptions{adapter: v.ctl.settings().Adapter, target: target, services: v.cleanupTarget == target && (v.cleanupServices.Value || specificConflict(target) != ""), force: v.cleanupTarget == target && v.cleanupForce.Value}
 			v.cleanupServices.Value, v.cleanupForce.Value = false, false
 			fn = func() conflictCleanupReport { return cleanConflict(options) }
 		}
 		go func() {
-			done <- conflictCleanupResult{autoStart: autoStart, report: fn()}
+			done <- conflictCleanupResult{target: target, autoStart: autoStart, report: fn()}
 			changes.Add(1)
 		}()
 	}
@@ -1967,19 +2106,24 @@ func (v *view) autoSetupCard(gtx C, compact, manualExpanded bool) D {
 	running, checkLines, _, _ := v.check.state()
 	busy := v.lab.done != nil || snap.Running || running || v.checkDone != nil || v.profileCheck.busy() || v.autoActionDone != nil || v.conflictCleanupDone != nil
 	st, _ := v.ctl.state()
+	warp := v.ctl.desktopWARP()
 
 	hint := "Сначала проверим игру напрямую. Если понадобится, подберём ВПН, в том числе для всего IPv4 с исключениями."
 	match := v.ctl.matchState()
 	if st == stateOn {
-		hint = match.description()
-		if compact {
-			hint = ""
-		}
+		hint = desktopSetupMatchHint(warp, match, compact)
 	}
 	newNetwork := v.ctl.changedNetwork()
+	if wait > 0 && v.ctl.manualWarpRetry(snap) {
+		wait = 0
+	}
 	if match.canRetry() || newNetwork {
 		wait = 0
-		hint = strings.TrimSpace(hint + " Проверка прервёт соединение.")
+		if match.canRetry() {
+			hint = strings.TrimSpace(hint + " " + setupRecheckNotice)
+		} else {
+			hint = strings.TrimSpace(hint + " Подбор может прервать соединение.")
+		}
 	}
 	if v.firstRun && st == stateOff {
 		hint = "Сначала проверим прямое подключение. Если потребуется, подберём ВПН."
@@ -2006,29 +2150,24 @@ func (v *view) autoSetupCard(gtx C, compact, manualExpanded bool) D {
 		}
 
 		if match.entered() && !snap.Running && !busy {
-			mainBtnLabel = "Проверить другой маршрут"
+			mainBtnLabel = setupRecheckLabel
 			mainPrimary = match.detail != ""
 		}
 		if match.repair && !snap.Running && !busy {
 			mainBtnLabel = "Решить проблему"
 			mainPrimary = true
 		}
+		if warp == desktopWARPUnavailable && match.phase == waitingMatch {
+			mainPrimary = true
+		}
 		if newNetwork && !busy {
 			mainBtnLabel = "Настроить для новой сети"
 			mainPrimary = true
 		}
-		res := snap.Result
-		if st == stateOn && res != nil && res.Success {
-			v.ctl.mu.Lock()
-			eng := v.ctl.eng
-			v.ctl.mu.Unlock()
-			if eng != nil && eng.trial != nil {
-				copyResult := *res
-				copyResult.Headline = "Базовое подключение настроено"
-				copyResult.ActionHint = "Маршрут матча показан выше."
-				res = &copyResult
-			}
-		}
+		v.ctl.mu.Lock()
+		eng := v.ctl.eng
+		v.ctl.mu.Unlock()
+		res, headCol := desktopSetupDisplay(snap.Result, st, eng != nil && eng.trial != nil, warp)
 		if newNetwork {
 			res = nil
 		}
@@ -2045,22 +2184,40 @@ func (v *view) autoSetupCard(gtx C, compact, manualExpanded bool) D {
 		if showConflictCTA {
 			conflict = res.Conflict
 		}
+		if conflict != v.cleanupTarget {
+			v.cleanupTarget = conflict
+			v.cleanupForce.Value, v.cleanupServices.Value = false, false
+		}
 		if (showConflictCTA || (conflict != "" && !v.skipConflict)) && !snap.Running && !strings.Contains(conflict, "прокси") {
-			group := "обхода DPI"
-			if strings.HasPrefix(conflict, "ВПН") {
-				group = "сторонних ВПН"
+			if name := specificConflict(conflict); name != "" {
+				warning := "Кнопка остановит службу Happ и отключит VPN для всего компьютера. Можно отключить VPN вручную в Happ, затем нажать эту же кнопку для проверки."
+				if name == "Zapret" {
+					warning = "Кнопка остановит службу Zapret. Если Zapret запущен в отдельном окне, закройте его вручную или разрешите завершение процесса."
+				}
+				kids = append(kids, vspace(6), layout.Rigid(v.label(12, colYellow, warning).Layout))
+				if name == "Zapret" {
+					kids = append(kids, layout.Rigid(func(gtx C) D {
+						return v.connectionCheck(gtx, &v.cleanupForce, "Разрешить принудительно завершить процесс Zapret")
+					}))
+				}
+				kids = append(kids, vspace(6))
+			} else {
+				group := "обхода DPI"
+				if strings.HasPrefix(conflict, "ВПН") {
+					group = "сторонних ВПН"
+				}
+				warning := "Для фонового обхода DPI выберите остановку служб или завершение процессов. Можно закрыть его вручную."
+				if group == "сторонних ВПН" {
+					warning = "Окна сторонних ВПН получат запрос закрытия. Дополнительные действия затронут все известные ВПН."
+				}
+				kids = append(kids, vspace(6), layout.Rigid(v.label(12, colYellow, warning).Layout),
+					layout.Rigid(func(gtx C) D {
+						return v.connectionCheck(gtx, &v.cleanupServices, "Остановить известные службы "+group)
+					}),
+					layout.Rigid(func(gtx C) D {
+						return v.connectionCheck(gtx, &v.cleanupForce, "Принудительно завершить процессы "+group)
+					}), vspace(6))
 			}
-			warning := "Для фонового обхода DPI выберите остановку служб или завершение процессов. Можно закрыть его вручную."
-			if group == "сторонних ВПН" {
-				warning = "Окна сторонних ВПН получат запрос закрытия. Дополнительные действия затронут все известные ВПН."
-			}
-			kids = append(kids, vspace(6), layout.Rigid(v.label(12, colYellow, warning).Layout),
-				layout.Rigid(func(gtx C) D {
-					return v.connectionCheck(gtx, &v.cleanupServices, "Остановить известные службы "+group)
-				}),
-				layout.Rigid(func(gtx C) D {
-					return v.connectionCheck(gtx, &v.cleanupForce, "Принудительно завершить процессы "+group)
-				}), vspace(6))
 		}
 		showPowerCTA := !snap.Running && !showConflictCTA && res != nil && res.Success && st == stateOff
 		showConnCTA := !snap.Running && !showConflictCTA && res != nil && res.NeedsCustomVPN && !showPowerCTA
@@ -2069,7 +2226,7 @@ func (v *view) autoSetupCard(gtx C, compact, manualExpanded bool) D {
 			var btns []layout.FlexChild
 			switch {
 			case showConflictCTA:
-				closeLabel := conflictActionLabel(res.Conflict, true)
+				closeLabel := cleanupLabel(res.Conflict, true, v.cleanupForce.Value)
 				if v.conflictCleanupDone != nil {
 					closeLabel = "Закрываю…"
 				}
@@ -2079,7 +2236,7 @@ func (v *view) autoSetupCard(gtx C, compact, manualExpanded bool) D {
 					}),
 					hspace(10),
 					layout.Rigid(func(gtx C) D {
-						return v.button(gtx, &v.autoSkipConflictBtn, "Пропустить", false, !busy)
+						return v.button(gtx, &v.autoSkipConflictBtn, setupContinueConflictLabel, false, !busy)
 					}),
 				)
 			case showPowerCTA:
@@ -2118,10 +2275,10 @@ func (v *view) autoSetupCard(gtx C, compact, manualExpanded bool) D {
 			kids = append(kids,
 				vspace(8),
 				layout.Rigid(v.label(12, colYellow,
-					fmt.Sprintf("Обнаружен конфликт (%s): закройте перед проверкой или пропустите.", v.foreignTunnel)).Layout),
+					fmt.Sprintf("Обнаружен конфликт (%s). Закройте программу перед замером; её служба может работать и после закрытия окна.", v.foreignTunnel)).Layout),
 				vspace(6),
 				layout.Rigid(func(gtx C) D {
-					closeLabel := conflictActionLabel(v.foreignTunnel, false)
+					closeLabel := cleanupLabel(v.foreignTunnel, false, v.cleanupForce.Value)
 					if v.conflictCleanupDone != nil {
 						closeLabel = "Закрываю…"
 					}
@@ -2131,11 +2288,17 @@ func (v *view) autoSetupCard(gtx C, compact, manualExpanded bool) D {
 						}),
 						hspace(8),
 						layout.Rigid(func(gtx C) D {
-							return v.smallButton(gtx, &v.autoSkipConflictBtn, "Пропустить", !busy)
+							return v.smallButton(gtx, &v.autoSkipConflictBtn, "Не закрывать", !busy)
 						}),
 					)
 				}),
 			)
+		}
+
+		if !snap.Running && !newNetwork {
+			for _, notice := range autoSetupVisibleNotices(snap.Result) {
+				kids = append(kids, vspace(6), layout.Rigid(v.label(12, colYellow, notice).Layout))
+			}
 		}
 
 		if snap.Running {
@@ -2172,12 +2335,6 @@ func (v *view) autoSetupCard(gtx C, compact, manualExpanded bool) D {
 				}
 			}
 		} else if res != nil {
-			headCol := colGreen
-			if !res.Success {
-				headCol = colRed
-			} else if res.ReadyPct < 85 {
-				headCol = colYellow
-			}
 			kids = append(kids, vspace(10), layout.Rigid(bold(v.label(14, headCol, res.Headline)).Layout))
 			if compact && res.Success && len(res.SummaryLines) > 0 {
 				label := "Показать подробности"
@@ -2192,7 +2349,7 @@ func (v *view) autoSetupCard(gtx C, compact, manualExpanded bool) D {
 					kids = append(kids, vspace(4), layout.Rigid(v.label(13, colText, "• "+l).Layout))
 				}
 			}
-			if res.AutoStarted && st == stateOn {
+			if res.AutoStarted && st == stateOn && warp == desktopWARPNotSelected {
 				kids = append(kids, vspace(6), layout.Rigid(bold(v.label(13, colGreen, "MatchRoute включён.")).Layout))
 			}
 			if res.ActionHint != "" {
@@ -2204,6 +2361,13 @@ func (v *view) autoSetupCard(gtx C, compact, manualExpanded bool) D {
 			}
 
 			curConn := v.ctl.settings().Connection
+			v.ctl.mu.Lock()
+			var curTrial *gameTrial
+			if v.ctl.eng != nil {
+				curTrial = v.ctl.eng.trial
+			}
+			curHealth := v.ctl.health
+			v.ctl.mu.Unlock()
 			if !compact && res.VPNUsed && curConn.Enabled && curConn.Protocol != "" && curConn.Protocol != "off" {
 				if !curConn.AllIPv4 && res.OfferGameVPN {
 					kids = append(kids, vspace(8), layout.Rigid(func(gtx C) D {
@@ -2211,8 +2375,15 @@ func (v *view) autoSetupCard(gtx C, compact, manualExpanded bool) D {
 					}))
 				} else if curConn.AllIPv4 && res.DirectGamePct >= 40 {
 					kids = append(kids, vspace(8), layout.Rigid(func(gtx C) D {
-						return v.smallButton(gtx, &v.autoSwitchDirectBtn, "Попробовать игру напрямую (меньше пинг)", !busy)
+						return v.smallButton(gtx, &v.autoSwitchDirectBtn, setupDirectSwitchLabel, !busy)
 					}))
+				}
+			} else if compact {
+				if ok, hint := offerDirectOnOverview(res, curConn, match, curHealth, curTrial); ok {
+					kids = append(kids, vspace(8), layout.Rigid(v.label(12, colYellow, hint).Layout),
+						vspace(4), layout.Rigid(func(gtx C) D {
+							return v.smallButton(gtx, &v.autoSwitchDirectBtn, setupDirectSwitchLabel, !busy)
+						}))
 				}
 			}
 			if res.NeedsCustomVPN && showPowerCTA {
@@ -2533,7 +2704,7 @@ func (v *view) adapterCard(gtx C) D {
 		auto = "Автоматически"
 	}
 	return v.card(gtx, func(gtx C) D {
-		kids := v.sectionTitle("Сетевой адаптер", "Через какой адаптер MatchRoute выходит в интернет.")
+		kids := v.sectionTitle("Сетевой адаптер", "Автовыбор предпочитает обычное подключение. Трафик MatchRoute может идти вне стороннего ВПН. Чтобы использовать конкретный адаптер, выберите его ниже.")
 		kids = append(kids, v.radio("", auto, &v.adapter))
 		for _, a := range v.adapters {
 			s := a.Alias

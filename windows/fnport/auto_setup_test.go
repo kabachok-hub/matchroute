@@ -433,8 +433,8 @@ func TestAutoSetupSkipConflictAndProcessGuards(t *testing.T) {
 	if !out.res.Success || out.res.ChosenMode != "direct" || out.res.Conflict != "" {
 		t.Fatalf("expected skipConflict=true to bypass conflict stop cleanly, got %+v", out.res)
 	}
-	if len(out.res.SummaryLines) == 0 || out.res.SummaryLines[0] != "Пропущен активный конфликт (Zapret (winws.exe)) — проверка выполнена поверх него." {
-		t.Fatalf("expected skipped conflict note in summary, got %v", out.res.SummaryLines)
+	if out.res.SkippedConflict != "Zapret (winws.exe)" {
+		t.Fatalf("expected skipped conflict to remain visible, got %+v", out.res)
 	}
 
 	if !shouldSkipConflictProcess(123, 123, `C:\Program Files\MatchRoute\other.exe`, `C:\Program Files\MatchRoute`) {

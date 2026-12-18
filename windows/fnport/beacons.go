@@ -33,11 +33,12 @@ type beacon struct {
 }
 
 type pinger struct {
-	mu       sync.Mutex
-	list     []beacon
-	inRound  bool
-	kick     chan struct{}
-	kickOnce sync.Once
+	mu         sync.Mutex
+	list       []beacon
+	inRound    bool
+	kick       chan struct{}
+	kickOnce   sync.Once
+	windowGate chan struct{} // one window owns discovery and sampling at a time
 }
 
 func (p *pinger) kickCh() chan struct{} {
@@ -78,6 +79,10 @@ func resolveName(name string) []netip.Addr {
 }
 
 func resolveBeacons() []netip.Addr {
+	return resolveBeaconsContext(context.Background())
+}
+
+func resolveBeaconsContext(parent context.Context) []netip.Addr {
 	try := func(server string) []netip.Addr {
 		r := net.DefaultResolver
 		if server != "" {
@@ -86,7 +91,10 @@ func resolveBeacons() []netip.Addr {
 				return wnet.DialUDP(ctx, ap)
 			}}
 		}
-		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+		if parent.Err() != nil {
+			return nil
+		}
+		ctx, cancel := context.WithTimeout(parent, 3*time.Second)
 		defer cancel()
 		ips, _ := r.LookupNetIP(ctx, "ip4", beaconName)
 		var out []netip.Addr
@@ -123,40 +131,68 @@ func resolveBeacons() []netip.Addr {
 
 // run pings until ctx ends; onUpdate is called after every round
 func (p *pinger) run(ctx context.Context, probes *sync.Mutex, onUpdate func()) {
+	p.runWindow(ctx, probes, onUpdate, resolveBeaconsContext, qos.PingContext)
+}
+
+func (p *pinger) runWindow(ctx context.Context, probes *sync.Mutex, onUpdate func(),
+	resolve func(context.Context) []netip.Addr, ping func(context.Context, netip.Addr, int) time.Duration) {
+	// A quick reopen may start before the old worker has left its DNS or echo call.
+	// Serialize *workers*, not the UI; a window closed while queued can leave immediately.
 	p.mu.Lock()
-	if len(p.list) == 0 {
-		p.mu.Unlock()
-		addrs := resolveBeacons()
+	if p.windowGate == nil {
+		p.windowGate = make(chan struct{}, 1)
+	}
+	gate := p.windowGate
+	p.mu.Unlock()
+	select {
+	case gate <- struct{}{}:
+		defer func() { <-gate }()
+	case <-ctx.Done():
+		return
+	}
+	if ctx.Err() != nil {
+		return
+	}
+	if len(p.snapshot()) == 0 {
+		addrs := resolve(ctx)
+		if ctx.Err() != nil {
+			return
+		}
 		p.mu.Lock()
 		for _, a := range addrs {
 			p.list = append(p.list, beacon{City: geo.CityRU(a), Addr: a})
 		}
+		p.mu.Unlock()
 	}
-	p.mu.Unlock()
-	for {
+	for ctx.Err() == nil {
 		// Skip background traffic during the ISP check, including manual refreshes.
 		if probes.TryLock() {
 			p.mu.Lock()
 			p.inRound = true
 			p.mu.Unlock()
 			onUpdate()
+			round := p.snapshot()
 			var wg sync.WaitGroup
-			for i, b := range p.snapshot() {
-				wg.Add(1)
-				go func(i int, a netip.Addr) {
-					defer wg.Done()
-					rtt := qos.Ping(a, pingPackets)
-					p.mu.Lock()
-					p.list[i].RTT, p.list[i].Checked = rtt, true
-					p.mu.Unlock()
-				}(i, b.Addr)
+			for i := range round {
+				wg.Go(func() {
+					if ctx.Err() == nil {
+						round[i].RTT = ping(ctx, round[i].Addr, pingPackets)
+						round[i].Checked = true
+					}
+				})
 			}
 			wg.Wait()
 			p.mu.Lock()
+			if ctx.Err() == nil {
+				p.list = round
+			}
 			p.inRound = false
 			p.mu.Unlock()
-			onUpdate()
 			probes.Unlock()
+			if ctx.Err() != nil {
+				return
+			}
+			onUpdate()
 		}
 		select {
 		case <-ctx.Done():

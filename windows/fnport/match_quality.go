@@ -11,14 +11,15 @@ import (
 // Fortnite publishes a summary at phase end. These are not live HUD samples.
 // Keep only numeric fields. Ignore matchmaking estimates, QoS and other logs.
 type phaseQuality struct {
-	at, lastWarning, repeat      time.Time
+	at, dropAt                   time.Time // RTT and loss summaries can be written at different times.
+	lastWarning, repeat          time.Time
 	ping, peak, jitter           float64
 	hasPing, hasJitter, hasDrops bool
 	inRun, outRun                int
 }
 
 func (q *phaseQuality) read(data []byte, since, now time.Time) {
-	for line := range bytes.Lines(data) {
+	for line := range bytes.Lines(bytes.TrimPrefix(data, []byte("\xef\xbb\xbf"))) {
 		if len(line) < 32 || len(line) > 8192 || line[0] != '[' {
 			continue
 		}
@@ -32,7 +33,7 @@ func (q *phaseQuality) read(data []byte, since, now time.Time) {
 			continue
 		}
 		at := fortniteTime(line)
-		if at.IsZero() || at.Before(since) || at.After(now.Add(2*time.Second)) {
+		if at.IsZero() || at.Before(since) || at.After(now) {
 			continue
 		}
 		if warning {
@@ -46,9 +47,6 @@ func (q *phaseQuality) read(data []byte, since, now time.Time) {
 			if gap >= time.Second {
 				q.lastWarning = at
 			}
-			continue
-		}
-		if at.Before(q.at) {
 			continue
 		}
 		general := bytes.HasPrefix(stats, []byte("General Stats: "))
@@ -66,47 +64,50 @@ func (q *phaseQuality) read(data []byte, since, now time.Time) {
 			}
 			return 0, false
 		}
-		next := *q
-		if at.After(q.at) {
-			next = phaseQuality{at: at, lastWarning: q.lastWarning, repeat: q.repeat}
-		}
 		if general {
+			if at.Before(q.at) {
+				continue
+			}
 			ping, a := value("PingRTT")
 			peak, b := value("MaxPing")
 			if !a || !b || ping <= 0 || peak <= 0 {
 				continue
 			}
-			next.ping, next.peak, next.hasPing = ping, peak, true
-			next.jitter, next.hasJitter = value("AverageJitter")
-			if !next.hasJitter {
-				next.jitter = 0
+			q.at, q.ping, q.peak, q.hasPing = at, ping, peak, true
+			q.jitter, q.hasJitter = value("AverageJitter")
+			if !q.hasJitter {
+				q.jitter = 0
 			}
 		} else {
+			if at.Before(q.dropAt) {
+				continue
+			}
 			in, a := value("LongestRunOfDroppedInPackets")
 			out, b := value("LongestRunOfDroppedOutPackets")
 			if !a || !b {
 				continue
 			}
-			next.inRun, next.outRun, next.hasDrops = int(in), int(out), true
+			q.dropAt, q.inRun, q.outRun, q.hasDrops = at, int(in), int(out), true
 		}
-		*q = next
 	}
 }
 func (q phaseQuality) summary() string {
+	return q.summaryTimes(func(at time.Time) string { return at.Local().Format("15:04:05") })
+}
+
+func (q phaseQuality) summaryTimes(when func(time.Time) string) string {
 	var parts []string
 	if q.hasPing {
-		parts = append(parts, fmt.Sprintf("RTT %.0f мс, пик %.0f мс", q.ping, q.peak))
-	}
-	if q.hasJitter {
-		parts = append(parts, fmt.Sprintf("разброс %.0f мс", q.jitter))
+		ping := fmt.Sprintf("Fortnite, сводка этапа (%s) — RTT %.0f мс, пик %.0f мс", when(q.at), q.ping, q.peak)
+		if q.hasJitter {
+			ping += fmt.Sprintf(", разброс %.0f мс", q.jitter)
+		}
+		parts = append(parts, ping+".")
 	}
 	if q.hasDrops {
-		parts = append(parts, fmt.Sprintf("серии потерь вх/исх %d/%d", q.inRun, q.outRun))
+		parts = append(parts, fmt.Sprintf("Fortnite (%s) — серии потерь вх/исх %d/%d.", when(q.dropAt), q.inRun, q.outRun))
 	}
-	if len(parts) == 0 {
-		return ""
-	}
-	return "Fortnite (" + q.at.Local().Format("15:04:05") + ") — " + strings.Join(parts, ", ") + "."
+	return strings.Join(parts, " ")
 }
 
 // Gaps measure pauses between replies, never round-trip latency.
