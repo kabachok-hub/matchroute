@@ -4,6 +4,7 @@ import (
 	"net/netip"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/YUNGSLXRD/fnport/windows/internal/qos"
 )
@@ -72,5 +73,37 @@ func TestReportSeparatesGameFlowsFromChecks(t *testing.T) {
 		!strings.Contains(rep, "матч, порт сервера 9038, отправок 71, ответов 2") ||
 		strings.Contains(rep, "192.0.2.12") || strings.Contains(rep, "пока не увидел игровых соединений") {
 		t.Fatal("missing or unmasked game flows")
+	}
+}
+
+func TestReportPromptAfter20Minutes(t *testing.T) {
+	var p reportPanel
+	since := time.Date(2026, 12, 19, 12, 0, 0, 0, time.UTC)
+	if p.showPrompt(stateOff, since, since.Add(30*time.Minute)) {
+		t.Fatal("prompt must not show when off")
+	}
+	if p.showPrompt(stateOn, since, since.Add(19*time.Minute+59*time.Second)) {
+		t.Fatal("prompt showed before 20 minutes")
+	}
+	if !p.showPrompt(stateOn, since, since.Add(20*time.Minute)) {
+		t.Fatal("prompt did not show at 20 minutes")
+	}
+	p.fromMain = true
+	if p.showPrompt(stateOn, since, since.Add(25*time.Minute)) {
+		t.Fatal("prompt conflicted with manual overview report")
+	}
+	p.fromMain = false
+	p.promptSent = true
+	if p.showPrompt(stateOn, since, since.Add(25*time.Minute)) {
+		t.Fatal("prompt showed again after sending")
+	}
+	p.fromPrompt = true
+	p.id = "MR-0123456789AB"
+	if !p.showPrompt(stateOn, since, since.Add(25*time.Minute)) {
+		t.Fatal("prompt hid confirmation before dismiss")
+	}
+	p.promptDismissed = true
+	if p.showPrompt(stateOn, since, since.Add(25*time.Minute)) {
+		t.Fatal("prompt ignored dismiss")
 	}
 }

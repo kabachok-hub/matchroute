@@ -1000,6 +1000,7 @@ func (v *view) mainColumn(gtx C, st state, titleC color.NRGBA, heading, s, sub s
 				)
 			})
 		}),
+		layout.Rigid(func(gtx C) D { return v.supportUI.promptCard(gtx, v, st) }),
 		vspace(14),
 		layout.Rigid(firstCard),
 		vspace(14),

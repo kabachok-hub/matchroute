@@ -13,7 +13,7 @@ import (
 )
 
 const (
-	releaseAPI       = "https://api.github.com/repos/kabachok-hub/matchroute/releases?per_page=20"
+	releaseAPI       = "https://api.github.com/repos/kabachok-hub/matchroute/releases?per_page=50"
 	releaseDownloads = "https://github.com/kabachok-hub/matchroute/releases/download/"
 )
 

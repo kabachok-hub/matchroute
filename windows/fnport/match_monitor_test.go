@@ -4,19 +4,33 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"net"
 	"net/netip"
 	"os"
 	"path/filepath"
 	"runtime"
 	"testing"
 	"time"
+
+	"github.com/YUNGSLXRD/fnport/windows/internal/wnet"
 )
 
 func TestMatchMonitorLog(t *testing.T) {
 	now := time.Date(2026, 12, 6, 21, 0, 10, 0, time.UTC)
 	since := now.Add(-6 * time.Second)
 	prefix := "[2026.12.06-21.00.07:961][522]LogFortUI: "
-	for label, code := range map[string]string{"ОШИБКА ПОДКЛЮЧЕНИЯ К СЕРВЕРУ (#5)": "5", "Server Connection Error (#5)": "5", "Matchmaking Error (#1)": "1", "Ошибка подбора игроков (№5)": "5", "HTTP 405": "", "Matchmaking Error (#405)": "", "token #1": ""} {
+	for label, code := range map[string]string{
+		"ОШИБКА ПОДКЛЮЧЕНИЯ К СЕРВЕРУ (#5)": "5",
+		"Server Connection Error (#5)":      "5",
+		"Matchmaking Error (#1)":            "1",
+		"Matchmaking Error 5":               "5",
+		"Matchmaking Error: code 5":         "5",
+		"Ошибка подбора игроков (№5)":       "5",
+		"Ошибка подбора игроков 5":          "5",
+		"HTTP 405":                          "",
+		"Matchmaking Error (#405)":          "",
+		"token #1":                          "",
+	} {
 		m := latestMatchEvent([]byte(prefix+label+"\n"), since, now)
 		if m.code != code || m.repair != (code != "") {
 			t.Errorf("%s %+v", label, m)
@@ -106,6 +120,45 @@ func TestMatchProfileProtected(t *testing.T) {
 		t.Fatal("damaged profile")
 	}
 }
+
+func TestV0111BugFixes(t *testing.T) {
+	now := time.Now()
+	dst := netip.MustParseAddrPort("192.0.2.55:9055")
+	dummyConn, _ := (&net.Dialer{}).Dial("udp", "127.0.0.1:1")
+	if dummyConn != nil {
+		defer dummyConn.Close()
+	}
+	e := &engine{flows: map[flowKey]*uflow{
+		{dst: dst}: {game: true, match: true, started: now.Add(-2 * time.Second), last: now, tunnel: dummyConn},
+	}}
+	c := &controller{
+		st: stateOn, cfg: testConfig(), since: now.Add(-10 * time.Second), eng: e,
+		failedRoutes:   map[routeKey]time.Time{{"net", relayPath}: now.Add(time.Minute)},
+		manualExcluded: map[routeKey]time.Time{{"net", relayPath}: now.Add(time.Minute)},
+	}
+	snap := c.fortniteSnapshot()
+	attempt := fortniteAttempt{from: now.Add(-5 * time.Second), at: now, peers: []netip.AddrPort{dst}}
+	if got := snap.compare(attempt, dst); got != "IP и порт совпали, fnport отнёс UDP к игре" {
+		t.Fatalf("tunneled game flow misclassified: %s", got)
+	}
+	c.resetRouteExclusions()
+	if len(c.failedRoutes) != 0 || len(c.manualExcluded) != 0 {
+		t.Fatalf("expected exclusions cleared, got failed=%d manual=%d", len(c.failedRoutes), len(c.manualExcluded))
+	}
+	if runtime.GOOS == "windows" {
+		tunnels := []wnet.IfaceInfo{
+			{Index: 10, Alias: "Radmin VPN", Tunnel: true},
+			{Index: 11, Alias: "happ-default-tun", Tunnel: true},
+		}
+		if got := pickInternetTunnel(tunnels, map[uint32]bool{}); got != "" {
+			t.Fatalf("expected LAN-only tunnel ignored, got %q", got)
+		}
+		if got := pickInternetTunnel(tunnels, map[uint32]bool{11: true}); got != "happ-default-tun" {
+			t.Fatalf("expected default-route tunnel reported, got %q", got)
+		}
+	}
+}
+
 func TestMatchRepair(t *testing.T) {
 	s := defaultSettings()
 	s.Warp = testFakeKeys()

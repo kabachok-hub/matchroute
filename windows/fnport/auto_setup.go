@@ -1382,6 +1382,9 @@ func decideAutoSetupPlan(base settings, directPingMs int, prov *checkResult, dir
 			next.Connection.BypassGames = false
 			next.Connection.DirectSplitTLS = true
 			next.Connection.EpicAlways = directSvc.repairAssets || !directSvc.EpicOK
+			if directSvc.repairAssets || !directSvc.EpicOK || directGamePct < 70 {
+				next.Connection.EpicIslands = true
+			}
 			next.Connection.YouTube = (!directSvc.YouTubeOK && (!v.checkedServices || v.youtube)) || next.Connection.YouTube
 			next.Connection.Discord = (!directSvc.DiscordOK && (!v.checkedServices || v.discord)) || next.Connection.Discord
 		}

@@ -79,7 +79,7 @@ func (c *controller) fortniteSnapshot() fortniteSnapshot {
 		e.mu.Lock()
 		for k, f := range e.flows {
 			f.mu.Lock()
-			v := fortniteObservation{f.started, f.last, f.game && f.tunnel == nil}
+			v := fortniteObservation{f.started, f.last, f.game}
 			f.mu.Unlock()
 			s.flows[k.dst] = append(s.flows[k.dst], v)
 		}

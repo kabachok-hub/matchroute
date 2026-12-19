@@ -1108,12 +1108,33 @@ func (v *view) updateConnections(gtx C) {
 		if err != nil {
 			cv.message = err.Error()
 		} else {
-			cv.message = "Сохраняю…"
+			needWarpKey := connection.Enabled && connection.Protocol == "warp" && !v.ctl.settings().Warp.ready()
+			if needWarpKey {
+				cv.message = "Получаю ключ WARP и применяю настройки…"
+			} else {
+				cv.message = "Сохраняю…"
+			}
 			cv.applyDone = make(chan error, 1)
 			done, ctl := cv.applyDone, v.ctl
 			go func() {
+				var ws warpSettings
+				if needWarpKey {
+					old := ctl.settings()
+					var regErr error
+					ws, regErr = registerWarp(old.Warp)
+					if regErr != nil {
+						done <- regErr
+						changes.Add(1)
+						return
+					}
+					ws.Enabled = false
+				}
+				ctl.resetRouteExclusions()
 				done <- ctl.update(func(s *settings) error {
 					s.Connection, s.Trace = connection, trace
+					if needWarpKey {
+						s.Warp = ws
+					}
 					s.Warp.Enabled = false
 					return nil
 				})

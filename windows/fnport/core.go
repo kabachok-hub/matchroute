@@ -753,6 +753,13 @@ func (c *controller) warpTunnel() *warpTunnel {
 	return t.warp.Load()
 }
 
+func (c *controller) resetRouteExclusions() {
+	c.mu.Lock()
+	c.failedRoutes = nil
+	c.manualExcluded = nil
+	c.mu.Unlock()
+}
+
 // warpStatus: "" when WARP is off or fnport is
 func (c *controller) warpStatus(full bool) string {
 	c.mu.Lock()

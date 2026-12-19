@@ -16,6 +16,7 @@ import (
 	"golang.org/x/sys/windows/registry"
 	"golang.org/x/sys/windows/svc"
 	"golang.org/x/sys/windows/svc/mgr"
+	"golang.zx2c4.com/wireguard/windows/tunnel/winipcfg"
 )
 
 var conflictingBypassProcesses = map[string]string{
@@ -477,4 +478,38 @@ func waitSpecificConflict(target string, r conflictCleanupReport, detect func() 
 		sleep(250 * time.Millisecond)
 	}
 	return r
+}
+
+// activeInternetTunnel skips leftover LAN-only virtual adapters (such as an uninstalled
+// Radmin VPN stub) that do not carry a default or split-default IPv4 route (/0 or /1).
+func activeInternetTunnel() string {
+	var tunnels []wnet.IfaceInfo
+	for _, i := range wnet.Interfaces() {
+		if i.Tunnel && !wnet.IsAppAdapter(i.Alias) {
+			tunnels = append(tunnels, i)
+		}
+	}
+	if len(tunnels) == 0 {
+		return ""
+	}
+	routes, err := winipcfg.GetIPForwardTable2(windows.AF_INET)
+	if err != nil {
+		return tunnels[0].Alias
+	}
+	defaultIdx := map[uint32]bool{}
+	for _, r := range routes {
+		if !r.Loopback && r.DestinationPrefix.PrefixLength <= 1 {
+			defaultIdx[r.InterfaceIndex] = true
+		}
+	}
+	return pickInternetTunnel(tunnels, defaultIdx)
+}
+
+func pickInternetTunnel(tunnels []wnet.IfaceInfo, defaultIdx map[uint32]bool) string {
+	for _, i := range tunnels {
+		if defaultIdx[i.Index] {
+			return i.Alias
+		}
+	}
+	return ""
 }

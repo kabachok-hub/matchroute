@@ -371,7 +371,7 @@ func formatSystemProxyConflict(enabled uint64, server string) string {
 func activeNetworkConflict() string { return networkConflictFor("") }
 
 func networkConflictFor(adapter string) string {
-	if tunnel := activeForeignTunnel(); tunnel != "" {
+	if tunnel := activeInternetTunnel(); tunnel != "" {
 		info, err := physical(adapter)
 		if err != nil || !preferUplink(info, 0, wnet.IfaceInfo{}, 0) {
 			return "ВПН «" + tunnel + "»"

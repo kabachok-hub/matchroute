@@ -40,7 +40,7 @@ type matchEvent struct {
 
 // Only accept explicit matchmaking UI labels. HTTP status codes, internal
 // service suffixes and arbitrary numbers in log lines are not UI error codes.
-var matchCode = regexp.MustCompile(`(?i)(?:\bmatchmaking\s*error|ошибка\s+подбора\s+игроков|ошибка\s+поиска\s+матча|ошибка\s+подключения\s+к\s+серверу|server\s+connection\s+error)\s*[:(]?\s*[#№]\s*([1-9][0-9]?)(?:\)|\s|:|$)`)
+var matchCode = regexp.MustCompile(`(?i)(?:\bmatchmaking\s*error|ошибка\s+подбора\s+игроков|ошибка\s+поиска\s+матча|ошибка\s+подключения\s+к\s+серверу|server\s+connection\s+error)\s*[:(]?\s*(?:[#№]\s*|code\s*[:=]?\s*|код\s*[:=]?\s*)?([1-9][0-9]?)(?:\)|\s|:|$)`)
 
 func latestMatchEvent(data []byte, since, now time.Time) matchEvent {
 	var event matchEvent
@@ -85,7 +85,7 @@ func latestMatchEvent(data []byte, since, now time.Time) matchEvent {
 		if a.at.Before(since) || a.at.After(now.Add(2*time.Second)) {
 			continue
 		}
-		near := !codeAt.IsZero() && a.at.Sub(codeAt).Abs() <= 5*time.Second
+		near := !codeAt.IsZero() && a.at.Sub(codeAt).Abs() <= 15*time.Second
 		if a.at.Before(event.at) && !(near && event.phase == failedMatch && a.failed != "") {
 			continue
 		}

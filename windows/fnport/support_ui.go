@@ -4,30 +4,52 @@ import (
 	"bytes"
 	"encoding/json"
 	"fmt"
-	"gioui.org/io/clipboard"
-	"gioui.org/layout"
-	"gioui.org/widget"
-	"github.com/YUNGSLXRD/fnport/windows/internal/support"
+	"image"
 	"io"
 	"net/http"
 	"regexp"
 	"strings"
 	"time"
+
+	"gioui.org/io/clipboard"
+	"gioui.org/layout"
+	"gioui.org/widget"
+	"github.com/YUNGSLXRD/fnport/windows/internal/support"
+	"golang.org/x/exp/shiny/materialdesign/icons"
 )
 
 const supportURL = "https://135-106-197-135.sslip.io" + support.Path
 
-var ticketID = regexp.MustCompile("^MR-[A-F0-9]{12}$")
+var (
+	ticketID          = regexp.MustCompile("^MR-[A-F0-9]{12}$")
+	reportPromptAfter = 20 * time.Minute
+	reportPromptIcon, _ = widget.NewIcon(icons.ActionAssessment)
+)
 
 type reportPanel struct {
-	fallback                       widget.Clickable
-	short                          string
-	failed                         bool
-	preview, send, copyID, dismiss widget.Clickable
-	fromMain                       bool
-	snapshot                       *support.Report
-	done                           chan string
-	status, id                     string
+	fallback                                 widget.Clickable
+	quickSend, quickDismiss                  widget.Clickable
+	short                                    string
+	failed                                   bool
+	preview, send, copyID, dismiss           widget.Clickable
+	fromMain, fromPrompt                     bool
+	promptDismissed, promptSent              bool
+	snapshot                                 *support.Report
+	done                                     chan string
+	status, id                               string
+}
+
+func (p *reportPanel) showPrompt(st state, since, now time.Time) bool {
+	if p.promptDismissed {
+		return false
+	}
+	if p.fromPrompt && (p.done != nil || p.id != "" || p.failed || p.status != "") {
+		return true
+	}
+	if p.promptSent || p.snapshot != nil || p.id != "" || p.done != nil || p.fromMain {
+		return false
+	}
+	return st == stateOn && !since.IsZero() && !now.Before(since) && now.Sub(since) >= reportPromptAfter
 }
 
 func (c *controller) supportSnapshot(now time.Time, r *autoSetupResult) support.Report {
@@ -109,13 +131,42 @@ func (p *reportPanel) update(gtx C, v *view, r *autoSetupResult) {
 				}
 				p.id = id
 				p.snapshot = nil
+				p.promptSent = true
 				p.status = "Отчёт принят. Пришлите автору номер " + id
 			}
 		default:
 		}
 	}
 	if p.dismiss.Clicked(gtx) && p.done == nil {
-		p.id, p.status, p.fromMain = "", "", false
+		p.id, p.status, p.fromMain, p.fromPrompt = "", "", false, false
+		return
+	}
+	if p.quickDismiss.Clicked(gtx) && p.done == nil {
+		p.promptDismissed = true
+		p.fromPrompt = false
+		p.snapshot = nil
+		p.status = ""
+		p.failed = false
+		return
+	}
+	if p.quickSend.Clicked(gtx) && p.done == nil {
+		s := v.ctl.supportSnapshot(time.Now(), r)
+		if !s.Valid() {
+			p.fromPrompt = true
+			p.status = "Пока нет данных для отчёта."
+			return
+		}
+		p.short = fallbackSnapshotText(s)
+		p.snapshot = &s
+		p.fromPrompt = true
+		p.fromMain = false
+		p.promptSent = true
+		p.failed = false
+		p.id = ""
+		done := make(chan string, 1)
+		p.done = done
+		p.status = "Отправляю отчёт…"
+		go func(rep support.Report) { done <- uploadSnapshot(supportURL, rep); changes.Add(1) }(s)
 		return
 	}
 	if p.preview.Clicked(gtx) && p.done == nil {
@@ -194,4 +245,71 @@ func (p *reportPanel) layout(gtx C, v *view) D {
 		}))
 	}
 	return layout.Flex{Axis: layout.Vertical}.Layout(gtx, kids...)
+}
+
+func (p *reportPanel) promptCard(gtx C, v *view, st state) D {
+	if !p.showPrompt(st, v.ctl.startedAt(), time.Now()) {
+		return D{}
+	}
+	return layout.Inset{Top: 14}.Layout(gtx, func(gtx C) D {
+		return v.card(gtx, func(gtx C) D {
+			kids := []layout.FlexChild{
+				layout.Rigid(func(gtx C) D {
+					return layout.Flex{Alignment: layout.Middle}.Layout(gtx,
+						layout.Rigid(func(gtx C) D {
+							return layout.Background{}.Layout(gtx,
+								func(gtx C) D { return fill(gtx, colField, gtx.Dp(8)) },
+								func(gtx C) D {
+									return layout.UniformInset(6).Layout(gtx, func(gtx C) D {
+										n := gtx.Dp(18)
+										gtx.Constraints = layout.Exact(image.Pt(n, n))
+										if reportPromptIcon != nil {
+											return reportPromptIcon.Layout(gtx, colGreen)
+										}
+										return dot(gtx, colGreen, 8)
+									})
+								})
+						}),
+						hspace(10),
+						layout.Flexed(1, bold(v.label(14, colText, "Помогите улучшить MatchRoute")).Layout))
+				}),
+				vspace(6),
+			}
+			if p.fromPrompt && (p.done != nil || p.id != "" || p.failed || p.status != "") {
+				if p.status != "" {
+					kids = append(kids, layout.Rigid(v.label(13, colText, p.status).Layout))
+				}
+				if p.failed && p.snapshot != nil {
+					kids = append(kids, vspace(8), layout.Rigid(func(gtx C) D {
+						return layout.Flex{Alignment: layout.Middle}.Layout(gtx,
+							layout.Rigid(func(gtx C) D { return v.smallButton(gtx, &p.fallback, "Скопировать короткий отчёт", true) }),
+							hspace(8),
+							layout.Rigid(func(gtx C) D { return v.smallButton(gtx, &p.quickDismiss, "Позже", true) }))
+					}))
+				} else if p.id != "" {
+					kids = append(kids, vspace(8), layout.Rigid(func(gtx C) D {
+						return layout.Flex{Alignment: layout.Middle}.Layout(gtx,
+							layout.Rigid(func(gtx C) D { return v.smallButton(gtx, &p.copyID, "Скопировать номер", true) }),
+							hspace(8),
+							layout.Rigid(func(gtx C) D { return v.smallButton(gtx, &p.dismiss, "Готово", true) }))
+					}))
+				} else if p.done == nil {
+					kids = append(kids, vspace(8), layout.Rigid(func(gtx C) D {
+						return v.smallButton(gtx, &p.quickDismiss, "Позже", true)
+					}))
+				}
+			} else {
+				kids = append(kids,
+					layout.Rigid(v.label(12, colMuted, "Приложение работает уже 20 минут. Нажмите одну кнопку, чтобы отправить обезличенный отчёт автору (без IP, ключей, аккаунта и логов; хранится 7 дней, сервер видит IP при подключении).").Layout),
+					vspace(10),
+					layout.Rigid(func(gtx C) D {
+						return layout.Flex{Alignment: layout.Middle}.Layout(gtx,
+							layout.Rigid(func(gtx C) D { return v.button(gtx, &p.quickSend, "Отправить отчёт", true, p.done == nil) }),
+							hspace(10),
+							layout.Rigid(func(gtx C) D { return v.smallButton(gtx, &p.quickDismiss, "Позже", true) }))
+					}))
+			}
+			return layout.Flex{Axis: layout.Vertical}.Layout(gtx, kids...)
+		})
+	})
 }
