@@ -86,6 +86,11 @@ type queuedUDP struct {
 	arrived time.Time
 }
 
+type initialQueue struct {
+	wait             time.Duration
+	packets, dropped int
+}
+
 type uflow struct {
 	localChannel string // protected by mu, assigned only after successful dial
 	key          flowKey
@@ -109,6 +114,7 @@ type uflow struct {
 	conn                   *net.UDPConn // nil while the port is being chosen
 	port                   int
 	pendingDropped         int
+	initial                initialQueue
 	pending                [][]byte
 	endLogged              bool
 	remaps                 int
@@ -131,6 +137,7 @@ type uflow struct {
 
 // flowInfo: a game flow for the summary
 type flowInfo struct {
+	Initial       initialQueue
 	Tunnel        bool
 	Server        netip.AddrPort
 	GamePort      uint16 // the game's own source port
@@ -147,7 +154,7 @@ type flowInfo struct {
 func (f *uflow) info(active bool) flowInfo {
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	return flowInfo{Tunnel: f.tunnel != nil, Server: f.key.dst, GamePort: f.key.cport, Port: f.port, Out: f.totalOut.Load(), In: f.totalIn.Load(),
+	return flowInfo{Initial: f.initial, Tunnel: f.tunnel != nil, Server: f.key.dst, GamePort: f.key.cport, Port: f.port, Out: f.totalOut.Load(), In: f.totalIn.Load(),
 		Remaps: f.remaps, Frozen: f.frozen, Match: f.match, NoGood: f.noGood, Started: f.started, Last: f.last, Active: active}
 }
 
@@ -477,6 +484,9 @@ func (e *engine) assignDirect(f *uflow) {
 	// Otherwise udp() can send a fresh packet ahead of held packets, especially
 	// while the assignment log is waiting for a file/UI reader.
 	sentAt := time.Now()
+	if f.game && len(held) != 0 && f.initial.packets == 0 && !f.started.IsZero() {
+		f.initial = initialQueue{wait: sentAt.Sub(f.started), packets: len(held), dropped: dropped}
+	}
 	for _, b := range held {
 		f.noteSend(sentAt)
 		e.sendDirect(f, c, b, true)
@@ -484,7 +494,7 @@ func (e *engine) assignDirect(f *uflow) {
 	f.mu.Unlock()
 	if f.game {
 		logf("игра %s (у игры порт %d) -> локальный порт %d, %s; ожидание %d мс, в очереди %d, не поместилось %d",
-			dst, f.key.cport, port, choice.description(port), time.Since(f.started).Milliseconds(), len(held), dropped)
+			dst, f.key.cport, port, choice.description(port), sentAt.Sub(f.started).Milliseconds(), len(held), dropped)
 	}
 	go e.back(f, c)
 

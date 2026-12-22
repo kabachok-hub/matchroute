@@ -75,6 +75,11 @@ func (c *controller) addDiagnostics(s *support.Report, now time.Time) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	if c.st != stateOn {
+		if c.lastSelection != nil || c.lastRelayOut+c.lastRelayIn > 0 {
+			s.RelayOut = c.lastRelayOut
+			s.RelayIn = c.lastRelayIn
+			s.Selection = c.lastSelection
+		}
 		return
 	}
 	s.NetworkChanged = c.networkChanged

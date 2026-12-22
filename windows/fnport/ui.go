@@ -8,6 +8,7 @@ import (
 	"io"
 	"math"
 	"os"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -1366,19 +1367,23 @@ func (v *view) tableRow(gtx C, cells []material.LabelStyle) D {
 }
 
 type cityStat struct {
-	city                                string
+	city, country                       string
 	matches, flows, ok, rescued, failed int
 }
 
-// byCity: how the game's connections went in each city
+// byCity: how the game's connections went in each cloud region
 func byCity(flows []flowInfo) []cityStat {
-	order := []string{"Франкфурт", "Лондон", "Париж", "Европа"}
 	m := map[string]*cityStat{}
 	for _, f := range flows {
-		c := geo.CityRU(f.Server.Addr())
+		r := geo.CloudOf(f.Server.Addr())
+		c, cc := r.DisplayLabel(), r.CountryCode()
+		if r.Provider == "" {
+			c = geo.CityRU(f.Server.Addr())
+			cc = cityCountry[c]
+		}
 		st := m[c]
 		if st == nil {
-			st = &cityStat{city: c}
+			st = &cityStat{city: c, country: cc}
 			m[c] = st
 		}
 		st.flows++
@@ -1394,21 +1399,22 @@ func byCity(flows []flowInfo) []cityStat {
 			st.ok++
 		}
 	}
-	var out []cityStat
-	for _, c := range order {
-		if st := m[c]; st != nil {
-			out = append(out, *st)
-		}
+	out := make([]cityStat, 0, len(m))
+	for _, st := range m {
+		out = append(out, *st)
 	}
+	slices.SortFunc(out, func(a, b cityStat) int {
+		return strings.Compare(a.city, b.city)
+	})
 	return out
 }
 
-var cityCols = []float32{0.22, 0.13, 0.16, 0.16, 0.18, 0.15}
+var cityCols = []float32{0.31, 0.11, 0.14, 0.15, 0.15, 0.14}
 
 func (v *view) citiesCard(gtx C, flows []flowInfo) D {
 	cs := byCity(flows)
 	return v.card(gtx, func(gtx C) D {
-		row := func(gtx C, cells []material.LabelStyle, c *color.NRGBA) D {
+		row := func(gtx C, cells []material.LabelStyle, c *color.NRGBA, country string) D {
 			var kids []layout.FlexChild
 			for i, l := range cells {
 				i, l := i, l
@@ -1419,7 +1425,7 @@ func (v *view) citiesCard(gtx C, flows []flowInfo) D {
 					}
 					return layout.Flex{Alignment: layout.Middle}.Layout(gtx,
 						layout.Rigid(func(gtx C) D { return dot(gtx, *c, 9) }), hspace(8),
-						layout.Rigid(func(gtx C) D { return drawFlag(gtx, cityCountry[l.Text], 12) }), hspace(7),
+						layout.Rigid(func(gtx C) D { return drawFlag(gtx, country, 12) }), hspace(7),
 						layout.Rigid(l.Layout))
 				}))
 			}
@@ -1428,8 +1434,8 @@ func (v *view) citiesCard(gtx C, flows []flowInfo) D {
 		head := func(s string) material.LabelStyle { return v.label(12, colMuted, s) }
 		kids := []layout.FlexChild{
 			layout.Rigid(func(gtx C) D {
-				return row(gtx, []material.LabelStyle{head("Город"), head("Матчей"), head("Соединений"), head("Без проблем"),
-					head("Переведено"), head("Не удалось")}, nil)
+				return row(gtx, []material.LabelStyle{head("Регион"), head("Матчей"), head("Соединений"), head("Без проблем"),
+					head("Переведено"), head("Не удалось")}, nil, "")
 			}),
 			vspace(6),
 		}
@@ -1451,8 +1457,8 @@ func (v *view) citiesCard(gtx C, flows []flowInfo) D {
 			}
 			kids = append(kids, layout.Rigid(func(gtx C) D {
 				return layout.Inset{Top: 5, Bottom: 5}.Layout(gtx, func(gtx C) D {
-					return row(gtx, []material.LabelStyle{v.label(14, colText, st.city), bold(v.label(14, colText, fmt.Sprint(st.matches))),
-						bold(v.label(14, colText, fmt.Sprint(st.flows))), num(st.ok, colGreen), num(st.rescued, colYellow), num(st.failed, colRed)}, &c)
+					return row(gtx, []material.LabelStyle{v.label(12, colText, st.city), bold(v.label(14, colText, fmt.Sprint(st.matches))),
+						bold(v.label(14, colText, fmt.Sprint(st.flows))), num(st.ok, colGreen), num(st.rescued, colYellow), num(st.failed, colRed)}, &c, st.country)
 				})
 			}))
 		}
@@ -1522,7 +1528,12 @@ func (v *view) summary(gtx C) D {
 							return layout.Inset{Top: 7, Bottom: 7}.Layout(gtx, func(gtx C) D {
 								return v.tableRow(gtx, []material.LabelStyle{
 									v.label(13, tc, f.Server.String()),
-									v.label(13, tc, geo.CityRU(f.Server.Addr())),
+									v.label(12, tc, func() string {
+										if r := geo.CloudOf(f.Server.Addr()); r.Provider != "" {
+											return r.DisplayLabel()
+										}
+										return geo.CityRU(f.Server.Addr())
+									}()),
 									v.label(13, tc, port),
 									v.label(13, tc, fmt.Sprintf("%s / %s", short(f.Out), short(f.In))),
 									v.label(13, tc, f.Started.Format("15:04")),

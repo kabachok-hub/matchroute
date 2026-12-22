@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/YUNGSLXRD/fnport/windows/internal/fakes"
+	"github.com/YUNGSLXRD/fnport/windows/internal/support"
 	"github.com/YUNGSLXRD/fnport/windows/internal/vpn"
 	"github.com/YUNGSLXRD/fnport/windows/internal/wnet"
 )
@@ -107,6 +108,9 @@ type controller struct {
 	match               matchEvent
 	failedRoutes        map[routeKey]time.Time
 	manualExcluded      map[routeKey]time.Time
+	lastSelection       *support.Selection
+	lastRelayOut        int64
+	lastRelayIn         int64
 	lastSkippedConflict string
 	fortniteRoutes      fortniteRoutes
 	applyMu        sync.Mutex           // serializes settings changes and engine lifecycle
@@ -556,6 +560,7 @@ func (c *controller) startLocked() {
 	c.mu.Lock()
 	c.autoUplink = autoUplink
 	c.networkChanged = false
+	c.lastSelection, c.lastRelayOut, c.lastRelayIn = nil, 0, 0
 	c.st, c.cfg, c.iface, c.dev, c.tcp, c.eng, c.since, c.ticker = stateOn, cfg, info, dev, tcp, e, time.Now(), stop
 	c.match = matchEvent{}
 	c.content = contentHealth{}
@@ -651,6 +656,14 @@ func (c *controller) stopIfLocked(allowed func() bool) bool {
 	close(ticker)
 
 	c.mu.Lock()
+	if e.trial != nil {
+		c.lastRelayOut = e.trial.sent.Load()
+		c.lastRelayIn = e.trial.received.Load()
+		if pick := e.trial.pick.Load(); pick != nil && pick.diagnostics != nil {
+			sel := *pick.diagnostics
+			c.lastSelection = &sel
+		}
+	}
 	s := e.stat.snapshot()
 	c.stats = addStats(c.stats, s)
 	for _, f := range flows {

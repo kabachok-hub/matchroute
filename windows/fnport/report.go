@@ -31,6 +31,9 @@ func maskAddresses(line string) string {
 		if c := geo.City(a); c != "eu" {
 			return "aws-" + c
 		}
+		if r := geo.CloudOf(a); r.Provider != "" {
+			return "[" + r.Label() + "]"
+		}
 		return "x.x.x.x"
 	})
 }
@@ -170,8 +173,15 @@ func (c *controller) report(r *checkResult) string {
 			if f.Match {
 				kind = "матч"
 			}
-			fmt.Fprintf(&b, "%s %s, порт сервера %d, отправок %d, ответов %d, смен порта %d\n",
-				reportAge(f.Started, now), kind, f.Server.Port(), f.Out, f.In, f.Remaps)
+			extra := ""
+			if r := geo.CloudOf(f.Server.Addr()); r.Provider != "" {
+				extra += ", " + r.Label()
+			}
+			if f.Initial.packets > 0 {
+				extra += fmt.Sprintf(", ожидание %d мс (очередь %d, сброс %d)", f.Initial.wait.Milliseconds(), f.Initial.packets, f.Initial.dropped)
+			}
+			fmt.Fprintf(&b, "%s %s, порт сервера %d, отправок %d, ответов %d, смен порта %d%s\n",
+				reportAge(f.Started, now), kind, f.Server.Port(), f.Out, f.In, f.Remaps, extra)
 		}
 		b.WriteString("```\n</details>\n")
 	}

@@ -25,7 +25,17 @@ import (
 	"github.com/YUNGSLXRD/fnport/windows/internal/wnet"
 )
 
+var embeddedWintun []byte
+
 func main() {
+	// Check the packaged executable without opening a window, creating an
+	// adapter, reading user settings or contacting any remote services.
+	if len(os.Args) == 2 && os.Args[1] == "--check-wintun" {
+		if err := wnet.PrepareWintun(embeddedWintun); err != nil {
+			os.Exit(1)
+		}
+		return
+	}
 	atLogon := slices.Contains(os.Args[1:], startupArgument)
 	if atLogon && isPrivatePreview() {
 		return
@@ -53,9 +63,9 @@ func main() {
 		// the manifest asks for administrator rights; without them the adapter cannot be made
 		logf("нет прав администратора: включить MatchRoute не получится")
 	}
-	wintunCheck = wnet.WintunMissing
-	if p := wnet.WintunMissing(); p != "" {
-		logf("%s", p)
+	if err := wnet.PrepareWintun(embeddedWintun); err != nil {
+		wintunCheck = err.Error
+		logf("%v", err)
 	}
 	// pings to the beacons leave by the physical interface even while the adapter is up
 	usePhysical(set.Adapter)

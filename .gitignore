@@ -1,3 +1,4 @@
 .DS_Store
 *.lmo
 /bin/
+windows/fnport/wintun_amd64.dll

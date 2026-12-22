@@ -267,6 +267,43 @@ func (t *tcpRelay) epicIP(a netip.Addr) bool {
 	return m != nil && (*m)[a]
 }
 
+type epicRoute uint8
+
+const (
+	epicAuto epicRoute = iota
+	epicDirect
+	epicTunnel
+)
+
+// Island content keeps its existing tunnel preference. Shared MCP gateways
+// must honor the per-name cooldown even in the "always" mode.
+func (t *tcpRelay) epicRouteFor(name string, island, mcp bool) epicRoute {
+	if island {
+		return epicTunnel
+	}
+	if t.warpBadRecently(name) {
+		return epicDirect
+	}
+	if mcp || t.always.Load() || t.blockedRecently(name) {
+		return epicTunnel
+	}
+	return epicAuto
+}
+
+// Silence after a complete TLS response may be ordinary matchmaking.
+// Only cut an incomplete TLS record, or an MCP connection which has
+// received no bytes at all since sending the ClientHello.
+func (c *countConn) tunnelStall(mcp bool) (cut, waiting bool) {
+	d, inRecord := c.stalled()
+	if d <= 6*time.Second {
+		return false, false
+	}
+	if inRecord || (mcp && c.n.Load() == 0) {
+		return true, false
+	}
+	return false, true
+}
+
 // acceptSplit: with WARP up, the handshake with the PC comes first, then the name it asks for
 // decides. A listed name goes out directly first: when the server does not answer the
 // ClientHello within seconds (blocked by name or address), the connection is made again through
@@ -296,7 +333,7 @@ func (t *tcpRelay) acceptSplit(r *tcp.ForwarderRequest, dst netip.AddrPort) {
 
 	src := netip.AddrPortFrom(netip.AddrFrom4(id.RemoteAddress.As4()), id.RemotePort)
 	var owner wnet.ProcessOwner
-	isEpicConn, preferIsland := false, false
+	isEpicConn, preferIsland, preferMCP := false, false, false
 	useNonWarpTunnel := false
 	openAIDirect := t.connection != nil && t.connection.settings.previewOpenAIHost(name)
 
@@ -313,7 +350,11 @@ func (t *tcpRelay) acceptSplit(r *tcp.ForwarderRequest, dst netip.AddrPort) {
 			isExtra := vpn.MatchDomain(name, t.connection.domainNames()) || cs.matchesPresetDomain(name) || (name == "" && svc == "extra")
 			isProc := cs.selectsProcess(owner.Name)
 			preferIsland = cs.preferIslandTunnel(name)
-			isEpicConn = preferIsland || (cs.Epic && (vpn.MatchEpic(name, nil) || (name == "" && (svc == "epic" || t.epicIP(dst.Addr())))))
+			preferMCP = cs.preferMCPWarp(name)
+			if preferMCP {
+				name = strings.ToLower(strings.TrimSuffix(name, "."))
+			}
+			isEpicConn = preferIsland || preferMCP || (cs.Epic && (vpn.MatchEpic(name, nil) || (name == "" && (svc == "epic" || t.epicIP(dst.Addr())))))
 
 			if (isDiscord || isExtra || isProc) && !isEpicConn {
 				ctx, cancel := t.connection.flowContext(t.ctx, 12*time.Second)
@@ -365,11 +406,14 @@ func (t *tcpRelay) acceptSplit(r *tcp.ForwarderRequest, dst netip.AddrPort) {
 	tunnelLabel := t.epicTunnelLabel()
 	splitDirect := !openAIDirect && t.connection != nil && t.connection.settings.Enabled && t.connection.settings.DirectSplitTLS
 	var cut atomic.Bool
-	if listed && t.warpBadRecently(shown) {
-		listed = false
+	if listed {
+		path := t.epicRouteFor(shown, preferIsland, preferMCP)
+		listed, viaTunnel = path != epicDirect, path == epicTunnel
 	}
 	if listed {
-		viaTunnel = preferIsland || t.always.Load() || t.blockedRecently(shown) || (isEpicConn && t.preferContent(name, time.Now()))
+		if !viaTunnel && isEpicConn && t.preferContent(name, time.Now()) {
+			viaTunnel = true
+		}
 		if !viaTunnel {
 			if out, first = tryDirectWithSplit(dst, hello, splitDirect, name); out != nil {
 				sent = len(hello) > 0
@@ -445,6 +489,10 @@ func (t *tcpRelay) acceptSplit(r *tcp.ForwarderRequest, dst netip.AddrPort) {
 			return
 		}
 		out = c
+		if preferMCP {
+			counted = &countConn{Conn: c, tls: len(hello) > 0}
+			out = counted
+		}
 	}
 	route := "direct"
 	if tunnelActive {
@@ -462,6 +510,9 @@ func (t *tcpRelay) acceptSplit(r *tcp.ForwarderRequest, dst netip.AddrPort) {
 	}
 	if len(hello) > 0 && !sent {
 		if err := writeHelloDirect(out, hello, splitDirect && !tunnelActive, name); err != nil {
+			if preferMCP && tunnelActive {
+				t.markWarpBad(shown, "не удалось отправить начало соединения")
+			}
 			in.Close()
 			out.Close()
 			return
@@ -489,9 +540,12 @@ func (t *tcpRelay) acceptSplit(r *tcp.ForwarderRequest, dst netip.AddrPort) {
 				case <-done:
 					return
 				case <-tk.C:
-					d, inRecord := counted.stalled()
-					if inRecord && d > 6*time.Second {
+					stuck, waiting := counted.tunnelStall(preferMCP)
+					if stuck {
 						cut.Store(true)
+						if preferMCP {
+							t.markWarpBad(shown, "передача остановилась")
+						}
 						in.Close()
 						out.Close()
 						healthy := false
@@ -500,9 +554,9 @@ func (t *tcpRelay) acceptSplit(r *tcp.ForwarderRequest, dst netip.AddrPort) {
 						} else if w != nil {
 							healthy = w.works()
 						}
-						if healthy {
+						if healthy && !preferIsland && !preferMCP {
 							t.markWarpBad(shown, "встало посреди ответа")
-						} else if !useNonWarpTunnel {
+						} else if !healthy && !useNonWarpTunnel {
 							select {
 							case t.warpStall <- struct{}{}:
 							default:
@@ -510,7 +564,7 @@ func (t *tcpRelay) acceptSplit(r *tcp.ForwarderRequest, dst netip.AddrPort) {
 						}
 						return
 					}
-					if !inRecord && d > 6*time.Second && !warnedHung {
+					if waiting && !warnedHung {
 						warnedHung = true
 						if _, dup := t.seen.LoadOrStore("hung "+shown, true); !dup {
 							logf("%s: запрос к %s ждёт ответа дольше 10 с", tunnelLabel, maskAddresses(shown))

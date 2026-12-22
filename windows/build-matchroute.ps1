@@ -53,6 +53,8 @@ try {
         throw 'Unexpected wintun.dll'
     }
     Copy-Item -LiteralPath $dll -Destination $bundle.FullName
+    $embedWintun = Join-Path $PSScriptRoot 'fnport/wintun_amd64.dll'
+    Copy-Item -LiteralPath $dll -Destination $embedWintun -Force
 
     $revision = 'c005f35300ce76427dc285481ec5695f5b179cd2'
     $coreArchive = Join-Path $cache.FullName "$revision.tar.gz"
@@ -113,7 +115,8 @@ try {
     if ($env:WARP_RELAY_HOST) { $ldflags += " -X github.com/YUNGSLXRD/fnport/windows/internal/vpn.warpRelayHost=$($env:WARP_RELAY_HOST)" }
     if ($env:WARP_RELAY_ADDR) { $ldflags += " -X github.com/YUNGSLXRD/fnport/windows/internal/vpn.warpRelayAddr=$($env:WARP_RELAY_ADDR)" }
     if ($env:WARP_RELAY_KEY) { $ldflags += " -X github.com/YUNGSLXRD/fnport/windows/internal/vpn.warpRelayKey=$($env:WARP_RELAY_KEY)" }
-    Invoke-Go build -trimpath -ldflags $ldflags -o $app ./fnport
+    Invoke-Go build -trimpath -tags wintun_embed -ldflags $ldflags -o $app ./fnport
+    Remove-Item -LiteralPath $embedWintun -ErrorAction SilentlyContinue
 
     Add-Type -AssemblyName System.Drawing
     $iconPath = Join-Path $cache.FullName 'matchroute.ico'
@@ -134,5 +137,6 @@ try {
     "$($digest.Hash.ToLowerInvariant())  $setupName" | Set-Content -LiteralPath (Join-Path $out.FullName 'SHA256SUMS.txt') -Encoding ascii
     Get-Item -LiteralPath $setup
 } finally {
+    if ($embedWintun) { Remove-Item -LiteralPath $embedWintun -ErrorAction SilentlyContinue }
     Pop-Location
 }

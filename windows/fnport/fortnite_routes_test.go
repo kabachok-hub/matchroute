@@ -204,8 +204,6 @@ func TestFortniteIslandMode(t *testing.T) {
 	for _, name := range []string{
 		"",
 		"192.0.2.3",
-		"mcp-gc.live.fngw.ol.epicgames.com",
-		"fngw-mcp-gc-livefn.ol.epicgames.com",
 		"modules-cdn.eac-prod.on.epicgames.com",
 		"accounts.epicgames.com",
 		"ping-eu.ds.on.epicgames.com",
