@@ -37,6 +37,7 @@ func TestAutoSetupPartialDirectFallbackWhenVPNFails(t *testing.T) {
 
 	// Without a working fake, 40% direct must still return blocked.
 	noFake := defaultSettings()
+	noFake.Fake = ""
 	resBlocked, nextBlocked := decideAutoSetupPlan(noFake, 35, nil, 40, "порт меняется", svc, failedWarp, nil)
 	if resBlocked == nil || resBlocked.ChosenMode != "blocked" || nextBlocked != nil {
 		t.Fatalf("expected blocked without fake, got res=%+v next=%v", resBlocked, nextBlocked)
