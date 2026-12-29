@@ -44,8 +44,19 @@ type config struct {
 	verdictTTL     time.Duration
 	fakes          []fakes.File
 	fakeTTL        int
-	routes         []netip.Prefix // configured game networks
-	routedPrefixes []netip.Prefix // Windows routes, including optional services and processes
+	routes         []netip.Prefix                 // configured game networks
+	extraRoutes    atomic.Pointer[[]netip.Prefix] // dynamically added regional AWS game networks
+	routedPrefixes []netip.Prefix                 // Windows routes, including optional services and processes
+}
+
+func (c *config) inGameRoutes(a netip.Addr) bool {
+	if inPrefixes(a, c.routes) {
+		return true
+	}
+	if extra := c.extraRoutes.Load(); extra != nil && inPrefixes(a, *extra) {
+		return true
+	}
+	return false
 }
 
 func (c *config) gamePort(p uint16) bool {
@@ -61,7 +72,7 @@ func (c *config) gamePort(p uint16) bool {
 }
 
 func (c *config) gameDestination(dst netip.AddrPort) bool {
-	return c.gamePort(dst.Port()) && inPrefixes(dst.Addr(), c.routes)
+	return c.gamePort(dst.Port()) && c.inGameRoutes(dst.Addr())
 }
 
 type counters struct {
@@ -175,8 +186,11 @@ type engine struct {
 	// Hold through game port selection, bind and socket installation, including
 	// the fake pause. prober.mu alone ends before busy() can see the new port.
 	// Never acquire while holding e.mu or a flow mutex.
-	portMu sync.Mutex
-	mu     sync.Mutex
+	portMu           sync.Mutex
+	regionMu         sync.Mutex
+	addedAWS         map[string]bool
+	regionRetryAfter time.Time
+	mu               sync.Mutex
 	flows  map[flowKey]*uflow
 	ipID   atomic.Uint32
 	done   chan struct{}
@@ -255,6 +269,9 @@ func (e *engine) routed(a netip.Addr) bool {
 		prefixes = e.cfg.routes
 	}
 	if inPrefixes(a, prefixes) {
+		return true
+	}
+	if extra := e.cfg.extraRoutes.Load(); extra != nil && inPrefixes(a, *extra) {
 		return true
 	}
 	// A /32 installed at WARP startup can predate the DNS lease or

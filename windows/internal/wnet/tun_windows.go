@@ -1,6 +1,7 @@
 package wnet
 
 import (
+	"errors"
 	"fmt"
 	"net/netip"
 	"sync"
@@ -44,7 +45,11 @@ func (d *wintunDev) Close() error { return d.nt.Close() }
 
 // AddRoute sends one more network into the adapter while it runs
 func (d *wintunDev) AddRoute(p netip.Prefix) error {
-	return d.luid.AddRoute(p, netip.IPv4Unspecified(), 0)
+	err := d.luid.AddRoute(p, netip.IPv4Unspecified(), 0)
+	if errors.Is(err, windows.ERROR_OBJECT_ALREADY_EXISTS) {
+		return nil
+	}
+	return err
 }
 
 // OpenTun creates the adapter (removed again on Close, or when this process ends) and routes

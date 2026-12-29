@@ -1,8 +1,10 @@
 package geo
 
 import (
+	"cmp"
 	_ "embed"
 	"net/netip"
+	"slices"
 	"strings"
 )
 
@@ -76,10 +78,13 @@ func (r CloudRegion) DisplayLabel() string {
 	return r.Label()
 }
 
-var cloudPrefixes = loadCloudPrefixes(cloudIPv4)
+var (
+	cloudPrefixes, awsRegionPrefixes = loadCloudData(cloudIPv4)
+)
 
-func loadCloudPrefixes(data string) map[netip.Prefix]CloudRegion {
+func loadCloudData(data string) (map[netip.Prefix]CloudRegion, map[string][]netip.Prefix) {
 	prefixes := make(map[netip.Prefix]CloudRegion)
+	awsByRegion := make(map[string][]netip.Prefix)
 	for line := range strings.SplitSeq(data, "\n") {
 		if line == "" || strings.HasPrefix(line, "#") {
 			continue
@@ -98,7 +103,7 @@ func loadCloudPrefixes(data string) map[netip.Prefix]CloudRegion {
 			r.Region = ""
 		}
 		for _, raw := range fields[2:] {
-			prefix := netip.MustParsePrefix(raw)
+			prefix := netip.MustParsePrefix(raw).Masked()
 			if old, exists := prefixes[prefix]; !exists {
 				prefixes[prefix] = r
 			} else if old.Provider != r.Provider {
@@ -106,9 +111,68 @@ func loadCloudPrefixes(data string) map[netip.Prefix]CloudRegion {
 			} else if old.Region != r.Region {
 				prefixes[prefix] = CloudRegion{Provider: r.Provider}
 			}
+			if r.Provider == "AWS" && r.Region != "" && prefix.Addr().Is4() {
+				awsByRegion[r.Region] = append(awsByRegion[r.Region], prefix)
+			}
 		}
 	}
-	return prefixes
+	for reg, list := range awsByRegion {
+		awsByRegion[reg] = CollapsePrefixes(list)
+	}
+	return prefixes, awsByRegion
+}
+
+// CollapsePrefixes merges duplicate, covered, and adjacent sibling IPv4 prefixes
+// into a sorted, minimal, non-overlapping list.
+func CollapsePrefixes(in []netip.Prefix) []netip.Prefix {
+	list := make([]netip.Prefix, 0, len(in))
+	for _, p := range in {
+		if p.IsValid() && p.Addr().Is4() {
+			list = append(list, p.Masked())
+		}
+	}
+	if len(list) == 0 {
+		return nil
+	}
+	slices.SortFunc(list, func(a, b netip.Prefix) int {
+		if c := a.Addr().Compare(b.Addr()); c != 0 {
+			return c
+		}
+		return cmp.Compare(a.Bits(), b.Bits())
+	})
+	out := make([]netip.Prefix, 0, len(list))
+	for _, p := range list {
+		if len(out) > 0 {
+			last := out[len(out)-1]
+			if last.Bits() <= p.Bits() && last.Contains(p.Addr()) {
+				continue
+			}
+		}
+		out = append(out, p)
+		for len(out) >= 2 {
+			a, b := out[len(out)-2], out[len(out)-1]
+			if a.Bits() != b.Bits() || a.Bits() == 0 {
+				break
+			}
+			parent := netip.PrefixFrom(a.Addr(), a.Bits()-1).Masked()
+			if !parent.Contains(b.Addr()) {
+				break
+			}
+			out[len(out)-2] = parent
+			out = out[:len(out)-1]
+		}
+	}
+	return out
+}
+
+// AWSRegionPrefixes returns the collapsed official IPv4 allocations published
+// for the given AWS region codes (for example "ap-northeast-1", "us-east-1").
+func AWSRegionPrefixes(regions ...string) []netip.Prefix {
+	var all []netip.Prefix
+	for _, reg := range regions {
+		all = append(all, awsRegionPrefixes[reg]...)
+	}
+	return CollapsePrefixes(all)
 }
 
 // CloudOf uses the most specific published network. Global allocations can

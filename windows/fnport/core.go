@@ -572,12 +572,16 @@ func (c *controller) startLocked() {
 		c.health.route = "автоподбор"
 	}
 	started := c.since
-	initialRegion := preferredGameRegion(c.lastRegions.current(started))
+	initialInfo := c.lastRegions.current(started)
+	initialRegion := preferredGameRegion(initialInfo)
 	c.watchCursor = matchLogCursor{}
 	c.support.registration = matchRegistration{}
 	c.support.lastPhase = returnedMatch
 	c.support.record(started, c.match, c.health, c.content)
 	c.mu.Unlock()
+	if initialRegion != "EU" || initialInfo.Site != "" {
+		go e.ensureGameRegions(initialRegion, initialInfo.Site)
+	}
 	if e.trial != nil {
 		go e.selectGame(life, set, initialRegion)
 	}

@@ -49,3 +49,46 @@ func TestCloudOf(t *testing.T) {
 		})
 	}
 }
+
+func TestCollapsePrefixesAndAWSRegionPrefixes(t *testing.T) {
+	got := CollapsePrefixes([]netip.Prefix{
+		netip.MustParsePrefix("10.0.1.0/24"),
+		netip.MustParsePrefix("10.0.0.0/24"),
+		netip.MustParsePrefix("10.0.2.0/24"),
+		netip.MustParsePrefix("10.0.3.0/24"),
+		netip.MustParsePrefix("10.0.0.128/25"),
+		netip.MustParsePrefix("10.0.0.0/24"),
+		netip.MustParsePrefix("10.0.5.0/24"),
+	})
+	want := []netip.Prefix{
+		netip.MustParsePrefix("10.0.0.0/22"),
+		netip.MustParsePrefix("10.0.5.0/24"),
+	}
+	if len(got) != len(want) || got[0] != want[0] || got[1] != want[1] {
+		t.Fatalf("CollapsePrefixes = %v, want %v", got, want)
+	}
+
+	tokyo := AWSRegionPrefixes("ap-northeast-1")
+	if len(tokyo) == 0 {
+		t.Fatal("expected ap-northeast-1 prefixes")
+	}
+	contains := func(ip string) bool {
+		a := netip.MustParseAddr(ip)
+		for _, p := range tokyo {
+			if p.Contains(a) {
+				return true
+			}
+		}
+		return false
+	}
+	for _, ip := range []string{"35.72.18.102", "35.72.18.106", "35.72.18.108", "35.72.18.156"} {
+		if !contains(ip) {
+			t.Errorf("expected ap-northeast-1 to contain %s", ip)
+		}
+	}
+	for _, ip := range []string{"3.66.90.173", "192.0.2.1"} {
+		if contains(ip) {
+			t.Errorf("ap-northeast-1 must not contain %s", ip)
+		}
+	}
+}

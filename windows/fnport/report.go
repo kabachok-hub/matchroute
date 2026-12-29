@@ -141,7 +141,7 @@ func (c *controller) report(r *checkResult) string {
 		line("MASQUE за запуск", extra)
 	}
 	if peers.Peers > 0 {
-		line("UDP к адресам матча", fmt.Sprintf("адресов %d, потоков %d (в awsEU %d, порты 9k=%d / 15k=%d / др=%d), исх/вх %d/%d",
+		line("UDP к адресам матча", fmt.Sprintf("адресов %d, потоков %d (в игровых сетях %d, порты 9k=%d / 15k=%d / др=%d), исх/вх %d/%d",
 			peers.Peers, peers.Matched, peers.InRoutes, peers.Port9k, peers.Port15k, peers.PortOther, peers.Out, peers.In))
 	}
 	phase, status := "в настройках", "выключен"

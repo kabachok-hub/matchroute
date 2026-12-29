@@ -70,6 +70,9 @@ jobs:
       - name: Check Windows networking helpers
         working-directory: windows
         run: go test -count=1 ./internal/... ./tools/...
+      - name: Check regional routing and fallback tests
+        working-directory: windows
+        run: go test -count=1 ./fnport -run '^(TestGameRouteUpgrade|TestParisGameServerCoverage|TestAutoSetupPartialDirectFallbackWhenVPNFails|TestNonEUMasqueGuardAndRegionalBeacons|TestFortniteAWSRegions|TestMissingPrefixes|TestEngineEnsureGameRegions.*)$' -v
       - name: Verify installer and uninstaller
         working-directory: windows
         shell: pwsh

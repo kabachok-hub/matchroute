@@ -130,7 +130,7 @@ func (s fortniteSnapshot) compare(a fortniteAttempt, dst netip.AddrPort) string 
 	if !s.cfg.gamePort(dst.Port()) {
 		reasons = append(reasons, "порт вне игровых диапазонов")
 	}
-	if !inPrefixes(dst.Addr(), s.cfg.routes) {
+	if !s.cfg.inGameRoutes(dst.Addr()) {
 		reasons = append(reasons, "адрес вне сетей игровой обработки")
 	}
 	if len(reasons) == 0 {

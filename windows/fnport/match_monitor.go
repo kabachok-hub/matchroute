@@ -298,139 +298,132 @@ func (c *controller) watchMatch(e *engine, started time.Time, stop <-chan struct
 	var silence matchSilence
 	var savedAt time.Time
 	var savedReplies int64
-	for {
-		select {
-		case <-stop:
-			return
-		case now := <-tick.C:
-			changed := false
-			if next, ok := cursor.read(path, started, now); ok {
-				if current.phase == confirmedMatch && next.at.Equal(current.at) && (next.phase == joinedSession || next.phase == traveledSession) {
-					next = current
-				}
-				// An overlapping log tail can omit peer lines already seen for this event.
-				if !next.at.IsZero() && next.at.Equal(current.at) && next.phase == current.phase && len(next.peers) == 0 {
-					next.peers = current.peers
-				}
-				if !next.at.Equal(current.at) || next.phase != current.phase || next.code != current.code || next.detail != current.detail || !slices.Equal(next.peers, current.peers) {
-					if !next.at.Equal(current.at) {
-						silence = matchSilence{}
-					}
-					current = next
-					changed = true
-				}
+	poll := func(now time.Time) bool {
+		changed := false
+		if next, ok := cursor.read(path, started, now); ok {
+			if current.phase == confirmedMatch && next.at.Equal(current.at) && (next.phase == joinedSession || next.phase == traveledSession) {
+				next = current
 			}
-			if current.phase != waitingMatch && current.phase != confirmedMatch && now.Sub(current.at) > 15*time.Minute {
-				current = matchEvent{}
-				started = now
+			// An overlapping log tail can omit peer lines already seen for this event.
+			if !next.at.IsZero() && next.at.Equal(current.at) && next.phase == current.phase && len(next.peers) == 0 {
+				next.peers = current.peers
+			}
+			if !next.at.Equal(current.at) || next.phase != current.phase || next.code != current.code || next.detail != current.detail || !slices.Equal(next.peers, current.peers) {
+				if !next.at.Equal(current.at) {
+					silence = matchSilence{}
+				}
+				current = next
 				changed = true
 			}
-			logReady := !cursor.unavailable && !cursor.incomplete && !cursor.guide.logAt.IsZero() &&
-				!cursor.guide.logAt.After(now) && now.Sub(cursor.guide.logAt) < 45*time.Second
-			if logReady && e.confirmsTravel(current, now) {
-				current.phase = confirmedMatch
-				changed = true
-			}
-			display := cursor.guide.afterExit(current)
-			if display.phase == returnedMatch {
-				silence = matchSilence{}
-			} else {
-				display = silence.observe(e, current, now)
-			}
-			display = e.entryHelp(display, now)
-			if silence.showing != silence.wasShowing {
-				changed = true
-			}
+		}
+		if current.phase != waitingMatch && current.phase != confirmedMatch && now.Sub(current.at) > 15*time.Minute {
+			current = matchEvent{}
+			started = now
+			changed = true
+		}
+		logReady := !cursor.unavailable && !cursor.incomplete && !cursor.guide.logAt.IsZero() &&
+			!cursor.guide.logAt.After(now) && now.Sub(cursor.guide.logAt) < 45*time.Second
+		if logReady && e.confirmsTravel(current, now) {
+			current.phase = confirmedMatch
+			changed = true
+		}
+		display := cursor.guide.afterExit(current)
+		if display.phase == returnedMatch {
+			silence = matchSilence{}
+		} else {
+			display = silence.observe(e, current, now)
+		}
+		display = e.entryHelp(display, now)
+		if silence.showing != silence.wasShowing {
+			changed = true
+		}
 
-			c.mu.Lock()
-			if c.eng != e || c.st != stateOn {
-				c.mu.Unlock()
-				return
+		c.mu.Lock()
+		if c.eng != e || c.st != stateOn {
+			c.mu.Unlock()
+			return false
+		}
+		if display.repair != c.match.repair {
+			changed = true
+		}
+		finished := display.phase == returnedMatch && c.match.phase != returnedMatch && savedAt.Equal(display.at) && !c.networkChanged
+		if display.phase == returnedMatch && c.match.phase != returnedMatch {
+			changed = true
+		}
+		if (current.phase == confirmedMatch || current.phase == joinedSession || current.phase == searchingMatch || current.phase == failedMatch) && !c.health.matchAt.Equal(current.at) {
+			c.health = matchHealth{route: c.health.route, matchAt: current.at}
+		}
+		if current.phase == confirmedMatch {
+			latest := cursor.quality
+			if c.match.phase == returnedMatch && c.match.at.Equal(current.at) {
+				// Later frontend announcements must not slide the cutoff and
+				// admit a lobby sample into the completed match.
+				latest = c.health.quality
 			}
-			if display.repair != c.match.repair {
+			q := qualityInsideMatch(latest, c.health.quality, current.at, cursor.guide.frontendAt, now)
+			if q != c.health.quality {
+				c.health.quality = q
 				changed = true
 			}
-			finished := display.phase == returnedMatch && c.match.phase != returnedMatch && savedAt.Equal(display.at) && !c.networkChanged
-			if display.phase == returnedMatch && c.match.phase != returnedMatch {
+			if logReady && display.phase == confirmedMatch && c.canRecordQualityLocked(e) && silence.sessionReplies(current, now) >= qos.PassMin {
+				c.observePing(routeKey{e.sessionNetwork, e.sessionNode}, q, now)
+			}
+		}
+		if e.trial != nil {
+			if pick := e.trial.pick.Load(); pick != nil {
+				c.health.route = pick.route
+				if pick.route == originalPath {
+					c.health.route = matchRouteLabel(c.set)
+				}
+			}
+		}
+		c.health.sample(silence, now)
+		if len(display.peers) > 0 {
+			if ps := observePeerFlows(e, display); ps.Matched > 0 || c.health.peers.Peers == 0 {
+				c.health.peers = ps
+			}
+		}
+		channel := ""
+		if logReady && !c.networkChanged && display.phase == confirmedMatch && display.at.Equal(silence.channel.entry) {
+			channel = silence.channel.live
+		}
+		if channel != c.health.channel {
+			changed = true
+		}
+		c.health.channel = channel
+		if display.phase == confirmedMatch {
+			display.detail = c.health.problem(display.at, now)
+			if display.detail != "" {
+				silence.unstable = true
+			}
+			if display.detail != c.match.detail {
 				changed = true
 			}
-			if (current.phase == confirmedMatch || current.phase == joinedSession || current.phase == searchingMatch || current.phase == failedMatch) && !c.health.matchAt.Equal(current.at) {
-				c.health = matchHealth{route: c.health.route, matchAt: current.at}
-			}
-			if current.phase == confirmedMatch {
-				latest := cursor.quality
-				if c.match.phase == returnedMatch && c.match.at.Equal(current.at) {
-					// Later frontend announcements must not slide the cutoff and
-					// admit a lobby sample into the completed match.
-					latest = c.health.quality
-				}
-				q := qualityInsideMatch(latest, c.health.quality, current.at, cursor.guide.frontendAt, now)
-				if q != c.health.quality {
-					c.health.quality = q
-					changed = true
-				}
-				if logReady && display.phase == confirmedMatch && c.canRecordQualityLocked(e) && silence.sessionReplies(current, now) >= qos.PassMin {
-					c.observePing(routeKey{e.sessionNetwork, e.sessionNode}, q, now)
-				}
-			}
-			if e.trial != nil {
-				if pick := e.trial.pick.Load(); pick != nil {
-					c.health.route = pick.route
-					if pick.route == originalPath {
-						c.health.route = matchRouteLabel(c.set)
-					}
+		}
+		replies := silence.sessionReplies(display, now)
+		save := logReady && c.canRecordQualityLocked(e) && replies >= qos.PassMin && !savedAt.Equal(display.at) && silence.stable(now)
+		if save {
+			savedAt, savedReplies = display.at, replies
+		} else if display.phase == confirmedMatch && savedAt.Equal(display.at) {
+			savedReplies = max(savedReplies, replies)
+		}
+		if c.watchCursor.regions != cursor.regions || c.watchCursor.registration != cursor.registration || c.watchCursor.unavailable != cursor.unavailable || c.guide.phaseAt != cursor.guide.phaseAt || c.guide.logAt.IsZero() != cursor.guide.logAt.IsZero() {
+			changes.Add(1)
+		}
+		c.guide, c.watchPath, c.watchCursor = cursor.guide, path, cursor
+		if c.content != cursor.content {
+			c.content = cursor.content
+			if c.tcp != nil && c.set.Connection.Enabled && c.set.Connection.Epic && !c.set.Connection.EpicAlways && !c.set.Connection.AllIPv4 {
+				if c.content.problem(now) {
+					c.tcp.assetUntil.Store(c.content.at.Add(150 * time.Second).Unix())
+				} else if c.content.at.IsZero() {
+					c.tcp.assetUntil.Store(0)
 				}
 			}
-			c.health.sample(silence, now)
-			if len(display.peers) > 0 {
-				if ps := observePeerFlows(e, display); ps.Matched > 0 || c.health.peers.Peers == 0 {
-					c.health.peers = ps
-				}
-			}
-			channel := ""
-			if logReady && !c.networkChanged && display.phase == confirmedMatch && display.at.Equal(silence.channel.entry) {
-				channel = silence.channel.live
-			}
-			if channel != c.health.channel {
-				changed = true
-			}
-			c.health.channel = channel
-			if display.phase == confirmedMatch {
-				display.detail = c.health.problem(display.at, now)
-				if display.detail != "" {
-					silence.unstable = true
-				}
-				if display.detail != c.match.detail {
-					changed = true
-				}
-			}
-			replies := silence.sessionReplies(display, now)
-			save := logReady && c.canRecordQualityLocked(e) && replies >= qos.PassMin && !savedAt.Equal(display.at) && silence.stable(now)
-			if save {
-				savedAt, savedReplies = display.at, replies
-			} else if display.phase == confirmedMatch && savedAt.Equal(display.at) {
-				savedReplies = max(savedReplies, replies)
-			}
-			if c.watchCursor.regions != cursor.regions || c.watchCursor.registration != cursor.registration || c.watchCursor.unavailable != cursor.unavailable || c.guide.phaseAt != cursor.guide.phaseAt || c.guide.logAt.IsZero() != cursor.guide.logAt.IsZero() {
-				changes.Add(1)
-			}
-			c.guide, c.watchPath, c.watchCursor = cursor.guide, path, cursor
-			if c.content != cursor.content {
-				c.content = cursor.content
-				if c.tcp != nil && c.set.Connection.Enabled && c.set.Connection.Epic && !c.set.Connection.EpicAlways && !c.set.Connection.AllIPv4 {
-					if c.content.problem(now) {
-						c.tcp.assetUntil.Store(c.content.at.Add(150 * time.Second).Unix())
-					} else if c.content.at.IsZero() {
-						c.tcp.assetUntil.Store(0)
-					}
-				}
-				changes.Add(1)
-			}
-			c.support.observe(now, display, c.health, c.content, cursor.registration)
-			if !changed && !save {
-				c.mu.Unlock()
-				continue
-			}
+			changes.Add(1)
+		}
+		c.support.observe(now, display, c.health, c.content, cursor.registration)
+		if changed || save {
 			c.match = display
 			node := c.activeGameIDLocked()
 			if !c.networkChanged && !display.pendingEntry() && display.repair && !display.repairAssets(c.set) {
@@ -440,32 +433,68 @@ func (c *controller) watchMatch(e *engine, started time.Time, stop <-chan struct
 				delete(c.failedRoutes, routeKey{e.sessionNetwork, node})
 				delete(c.manualExcluded, routeKey{e.sessionNetwork, node})
 			}
-			finalHealth := c.health
+		}
+		finalHealth := c.health
+		c.mu.Unlock()
+
+		// Ensure regional AWS game routes outside c.mu so Win32 route calls never block UI state.
+		curRegion := cursor.regions.current(now)
+		targetRegion := preferredGameRegion(curRegion)
+		if targetRegion == "EU" {
+			if regRegion := regionCode(cursor.registration.region); regRegion != "" && regRegion != "AUTO" && regRegion != "EU" {
+				targetRegion = regRegion
+			}
+		}
+		targetSite := cursor.registration.info.Site
+		if targetRegion != "EU" || targetSite != "" {
+			e.ensureGameRegions(targetRegion, targetSite)
+		}
+
+		if !changed && !save {
+			return true
+		}
+		if finished {
+			if finalHealth.peers.Peers > 0 {
+				logf("Диагностика матча: адресов %d, совпало потоков %d (в игровых сетях %d, 9k=%d/15k=%d/др=%d), исх/вх %d/%d",
+					finalHealth.peers.Peers, finalHealth.peers.Matched, finalHealth.peers.InRoutes,
+					finalHealth.peers.Port9k, finalHealth.peers.Port15k, finalHealth.peers.PortOther,
+					finalHealth.peers.Out, finalHealth.peers.In)
+			}
+			c.applyMu.Lock()
+			c.mu.Lock()
+			confirmedRoute := c.canRecordQualityLocked(e)
 			c.mu.Unlock()
-			if finished {
-				if finalHealth.peers.Peers > 0 {
-					logf("Диагностика матча: адресов %d, совпало потоков %d (в awsEU %d, 9k=%d/15k=%d/др=%d), исх/вх %d/%d",
-						finalHealth.peers.Peers, finalHealth.peers.Matched, finalHealth.peers.InRoutes,
-						finalHealth.peers.Port9k, finalHealth.peers.Port15k, finalHealth.peers.PortOther,
-						finalHealth.peers.Out, finalHealth.peers.In)
-				}
-				c.applyMu.Lock()
-				c.mu.Lock()
-				confirmedRoute := c.canRecordQualityLocked(e)
-				c.mu.Unlock()
-				if confirmedRoute {
-					recordQuality(e, display.at, finalHealth, savedReplies)
-				}
-				c.applyMu.Unlock()
+			if confirmedRoute {
+				recordQuality(e, display.at, finalHealth, savedReplies)
 			}
-			if changed {
-				c.recordIncident(e, display)
+			c.applyMu.Unlock()
+		}
+		if changed {
+			c.recordIncident(e, display)
+		}
+		changes.Add(1)
+		if save {
+			if err := c.saveConfirmed(e, display.at, replies); err != nil {
+				logf("Не удалось сохранить рабочий профиль матча")
 			}
-			changes.Add(1)
-			if save {
-				if err := c.saveConfirmed(e, display.at, replies); err != nil {
-					logf("Не удалось сохранить рабочий профиль матча")
-				}
+		}
+		return true
+	}
+	select {
+	case <-stop:
+		return
+	default:
+	}
+	if !poll(time.Now()) {
+		return
+	}
+	for {
+		select {
+		case <-stop:
+			return
+		case now := <-tick.C:
+			if !poll(now) {
+				return
 			}
 		}
 	}
@@ -716,7 +745,7 @@ func observePeerFlows(e *engine, event matchEvent) peerUDPStats {
 			continue
 		}
 		st.Matched++
-		if inPrefixes(k.dst.Addr(), e.cfg.routes) {
+		if e.cfg.inGameRoutes(k.dst.Addr()) {
 			st.InRoutes++
 		}
 		port := k.dst.Port()

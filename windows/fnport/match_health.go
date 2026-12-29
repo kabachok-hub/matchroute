@@ -145,7 +145,7 @@ func (c *controller) shortReportAt(now time.Time) string {
 		report += " " + info
 	}
 	if h.received == 0 && h.peers.Peers > 0 && (h.peers.Matched > 0 || m.entered() || m.phase == returnedMatch) {
-		report += fmt.Sprintf(" UDP к адресам матча: адресов %d, потоков %d (в awsEU %d, 9k=%d/15k=%d/др=%d), исх/вх %d/%d.",
+		report += fmt.Sprintf(" UDP к адресам матча: адресов %d, потоков %d (в игровых сетях %d, 9k=%d/15k=%d/др=%d), исх/вх %d/%d.",
 			h.peers.Peers, h.peers.Matched, h.peers.InRoutes, h.peers.Port9k, h.peers.Port15k, h.peers.PortOther, h.peers.Out, h.peers.In)
 	}
 	if on && eng != nil && eng.trial != nil {
