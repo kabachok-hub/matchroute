@@ -11,7 +11,7 @@ import (
 
 func (e *engine) assignConnection(f *uflow) {
 	router := e.connection
-	if e.trialMatch(f) && e.trial.routeForFlow() == warpPath && e.trial.standalone != nil {
+	if e.trialMatch(f) && e.trial.usesStandalone(f.key.dst) {
 		router = e.trial.standalone
 	} else if f.game && router.game != nil {
 		router = router.game

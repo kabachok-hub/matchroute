@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/YUNGSLXRD/fnport/windows/internal/fakes"
+	"github.com/YUNGSLXRD/fnport/windows/internal/geo"
 	"github.com/YUNGSLXRD/fnport/windows/internal/wnet"
 )
 
@@ -375,24 +376,29 @@ func (e *engine) assign(f *uflow) {
 	if e.trialMatch(f) {
 		route := e.trial.routeForFlow()
 		if route == relayPath {
-			if c, err := e.trial.dial(e.tcp.ctx, dst); err == nil {
+			if cloud := geo.CloudOf(dst.Addr()); cloud.IsNonEurope() {
+				fallback := e.trial.nonEUBackup()
+				logf("MASQUE (Европа) пропущен для сервера %s — использую %s", cloud.Label(), fallback)
+				route = fallback
+			} else if c, err := e.trial.dial(e.tcp.ctx, dst); err == nil {
 
 				e.attachTunnel(f, c, relayPath)
 				return
+			} else {
+				e.trial.failed.Add(1)
+				prev := e.trial.pick.Load()
+				route = prev.backup
+				next := *prev
+				next.route, next.detail = route, "MASQUE недоступен. Использую резерв."
+				if prev.diagnostics != nil {
+					stats := *prev.diagnostics
+					stats.Fallback = true
+					next.diagnostics = &stats
+				}
+				e.trial.pick.CompareAndSwap(prev, &next)
+				logf("MASQUE недоступен. Резерв — %s", route)
+				changes.Add(1)
 			}
-			e.trial.failed.Add(1)
-			prev := e.trial.pick.Load()
-			route = prev.backup
-			next := *prev
-			next.route, next.detail = route, "MASQUE недоступен. Использую резерв."
-			if prev.diagnostics != nil {
-				stats := *prev.diagnostics
-				stats.Fallback = true
-				next.diagnostics = &stats
-			}
-			e.trial.pick.CompareAndSwap(prev, &next)
-			logf("MASQUE недоступен. Резерв — %s", route)
-			changes.Add(1)
 		}
 		if route == warpPath {
 			e.assignConnection(f)

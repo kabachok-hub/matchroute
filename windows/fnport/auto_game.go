@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"fmt"
+	"github.com/YUNGSLXRD/fnport/windows/internal/geo"
 	"github.com/YUNGSLXRD/fnport/windows/internal/qos"
 	"github.com/YUNGSLXRD/fnport/windows/internal/support"
 	"github.com/YUNGSLXRD/fnport/windows/internal/wnet"
@@ -69,13 +70,21 @@ func chooseGameFor(d, w, m tunnelUDPReport, allowDirect bool) gamePick {
 type gameDial func(context.Context, netip.AddrPort) (net.Conn, error)
 
 func measureGame(ctx context.Context, dial gameDial) tunnelUDPReport {
-	var sum tunnelUDPReport
+	targets := make([]netip.Addr, 0, 2)
 	for _, ip := range beaconFallback[:2] {
+		targets = append(targets, netip.MustParseAddr(ip))
+	}
+	return measureGameTargets(ctx, dial, targets)
+}
+
+func measureGameTargets(ctx context.Context, dial gameDial, targets []netip.Addr) tunnelUDPReport {
+	var sum tunnelUDPReport
+	for _, addr := range targets {
 		if ctx.Err() != nil {
 			sum.OK = false
 			return sum
 		}
-		c, err := dial(ctx, netip.AddrPortFrom(netip.MustParseAddr(ip), qos.EchoPort))
+		c, err := dial(ctx, netip.AddrPortFrom(addr, qos.EchoPort))
 		if err != nil {
 			sum.OK = false
 			return sum
@@ -96,39 +105,41 @@ func gameMetric(v tunnelUDPReport) string {
 	}
 	return fmt.Sprintf("%d/%d, %d мс, разброс %d мс", v.Got, v.Sent, v.MedianRTT.Milliseconds(), v.Jitter.Milliseconds())
 }
-func (e *engine) selectGame(parent context.Context, s settings) {
+func (e *engine) selectGame(parent context.Context, s settings, region string) {
 	g := e.trial
 	defer close(g.done)
 	ctx, cancel := context.WithTimeout(parent, 33*time.Second)
 	defer cancel()
+	isNonEU := region != "" && region != "EU" && region != "AUTO"
+	targets := resolveRegionBeacons(ctx, region)
 	var d, w, m tunnelUDPReport
 	allowDirect := gameRouteID(s) == "direct"
 	// Always measure direct (via physical interface) when not excluded so full-IPv4
 	// profiles still record whether direct is markedly faster, without auto-forcing it.
-	if !g.excluded["direct"] {
+	if !g.excluded["direct"] && len(targets) > 0 {
 		if allowDirect {
-			d = measureGame(ctx, wnet.DialUDP)
+			d = measureGameTargets(ctx, wnet.DialUDP, targets)
 		} else {
 			dc, dend := context.WithTimeout(ctx, 8*time.Second)
-			d = measureGame(dc, wnet.DialUDP)
+			d = measureGameTargets(dc, wnet.DialUDP, targets)
 			dend()
 		}
 	}
-	if !g.excluded["warp"] && !s.Connection.Enabled && s.Warp.ready() && qualityCost(d) >= 85 && g.pick.Load() == nil {
+	if !g.excluded["warp"] && !s.Connection.Enabled && s.Warp.ready() && len(targets) > 0 && qualityCost(d) >= 85 && g.pick.Load() == nil {
 		life, stop := context.WithCancel(parent)
 		timer := time.AfterFunc(13*time.Second, stop)
 		r, _, cleanup, why := openCandidateRouter(life, s, "", connectionSettings{Enabled: true, Protocol: "warp"}, 2)
 		if timer.Stop() && why == "" && life.Err() == nil {
 			g.standalone = r
 			g.release = func() { cleanup(); stop() }
-			w = measureGame(ctx, func(c context.Context, dst netip.AddrPort) (net.Conn, error) { return r.dial(c, dst, true) })
+			w = measureGameTargets(ctx, func(c context.Context, dst netip.AddrPort) (net.Conn, error) { return r.dial(c, dst, true) }, targets)
 		} else {
 			cleanup()
 			stop()
 		}
-	} else if !g.excluded["warp"] && s.Connection.Enabled && s.Connection.Protocol == "warp" && s.Warp.ready() && e.connection.game == nil {
+	} else if !g.excluded["warp"] && s.Connection.Enabled && s.Connection.Protocol == "warp" && s.Warp.ready() && len(targets) > 0 && e.connection.game == nil {
 		wc, end := context.WithTimeout(ctx, 16*time.Second)
-		w = measureGame(wc, func(c context.Context, dst netip.AddrPort) (net.Conn, error) { return e.connection.dial(c, dst, true) })
+		w = measureGameTargets(wc, func(c context.Context, dst netip.AddrPort) (net.Conn, error) { return e.connection.dial(c, dst, true) }, targets)
 		end()
 	}
 	cost := qualityCost(w)
@@ -137,7 +148,9 @@ func (e *engine) selectGame(parent context.Context, s settings) {
 	}
 	relay := "не требовался"
 	reason := "проверка не понадобилась"
-	if g.excluded["masque"] {
+	if isNonEU {
+		reason = "сервер не в Европе (" + region + ")"
+	} else if g.excluded["masque"] {
 		// Keep support.Selection.Relay within the v0.10.2 reportserver allowlist.
 		relay = "исключён после ошибки"
 		if g.manualExcluded["masque"] {
@@ -153,7 +166,7 @@ func (e *engine) selectGame(parent context.Context, s settings) {
 			reason = "не удалось получить доступ, сохранён резерв"
 		} else {
 			probe := &gameTrial{conf: g.conf, endpoint: g.endpoint}
-			m = measureGame(ctx, probe.dial)
+			m = measureGameTargets(ctx, probe.dial, targets)
 			relay = "проверен"
 			reason = gameMetric(m)
 			if m.Sent == 0 {
@@ -163,7 +176,7 @@ func (e *engine) selectGame(parent context.Context, s settings) {
 		}
 	}
 	p := chooseGameFor(d, w, m, allowDirect)
-	if ctx.Err() != nil && cost >= 85 && !g.excluded["masque"] {
+	if ctx.Err() != nil && !isNonEU && cost >= 85 && !g.excluded["masque"] {
 		relay = "проверка прервана"
 	}
 	p.diagnostics = &support.Selection{Direct: probeStats(d), Warp: probeStats(w), Masque: probeStats(m), Relay: relay}
@@ -184,6 +197,28 @@ func (g *gameTrial) routeForFlow() string {
 		g.pick.CompareAndSwap(nil, &gamePick{route: originalPath, backup: originalPath, detail: "Игра началась до завершения проверки."})
 	}
 	return g.pick.Load().route
+}
+
+func (g *gameTrial) nonEUBackup() string {
+	p := g.pick.Load()
+	if p == nil {
+		return originalPath
+	}
+	if p.backup == warpPath || p.backup == directPath {
+		return p.backup
+	}
+	return originalPath
+}
+
+func (g *gameTrial) usesStandalone(dst netip.AddrPort) bool {
+	if g.standalone == nil {
+		return false
+	}
+	route := g.routeForFlow()
+	if route == warpPath {
+		return true
+	}
+	return route == relayPath && geo.CloudOf(dst.Addr()).IsNonEurope() && g.nonEUBackup() == warpPath
 }
 func (g *gameTrial) status() string {
 	p := g.pick.Load()

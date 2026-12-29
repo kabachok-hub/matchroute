@@ -25,6 +25,73 @@ const (
 
 var beaconFallback = []string{"3.66.90.173", "18.133.162.202", "13.37.148.3"}
 
+var regionalBeaconHosts = map[string]string{
+	"EU":   beaconName,
+	"ASIA": "ping-asia.ds.on.epicgames.com",
+	"ME":   "ping-me.ds.on.epicgames.com",
+	"NA":   "ping-nae.ds.on.epicgames.com",
+	"NAE":  "ping-nae.ds.on.epicgames.com",
+	"NAW":  "ping-naw.ds.on.epicgames.com",
+	"NAC":  "ping-nac.ds.on.epicgames.com",
+	"BR":   "ping-br.ds.on.epicgames.com",
+	"OCE":  "ping-oce.ds.on.epicgames.com",
+}
+
+func regionalBeaconHost(region string) string {
+	return regionalBeaconHosts[region]
+}
+
+// resolveRegionBeacons returns up to 2 public IPv4 QoS beacons for a known non-EU Fortnite region.
+// For EU or unknown regions, it returns the fast European fallback addresses directly.
+func resolveRegionBeacons(parent context.Context, region string) []netip.Addr {
+	if region == "" || region == "EU" || region == "AUTO" {
+		out := make([]netip.Addr, 0, 2)
+		for _, s := range beaconFallback[:2] {
+			out = append(out, netip.MustParseAddr(s))
+		}
+		return out
+	}
+	host := regionalBeaconHost(region)
+	if host == "" {
+		return nil
+	}
+	try := func(server string) []netip.Addr {
+		r := net.DefaultResolver
+		if server != "" {
+			ap := netip.MustParseAddrPort(server)
+			r = &net.Resolver{PreferGo: true, Dial: func(ctx context.Context, _, _ string) (net.Conn, error) {
+				return wnet.DialUDP(ctx, ap)
+			}}
+		}
+		if parent.Err() != nil {
+			return nil
+		}
+		ctx, cancel := context.WithTimeout(parent, 3*time.Second)
+		defer cancel()
+		ips, _ := r.LookupNetIP(ctx, "ip4", host)
+		var out []netip.Addr
+		seen := map[netip.Addr]bool{}
+		for _, ip := range ips {
+			ip = ip.Unmap()
+			if geo.IsPublic(ip) && !seen[ip] {
+				seen[ip] = true
+				out = append(out, ip)
+				if len(out) >= 2 {
+					break
+				}
+			}
+		}
+		return out
+	}
+	ips := try("")
+	for _, s := range []string{"77.88.8.8:53", "8.8.8.8:53"} {
+		if len(ips) == 0 {
+			ips = try(s)
+		}
+	}
+	return ips
+}
+
 type beacon struct {
 	City    string // in Russian
 	Addr    netip.Addr

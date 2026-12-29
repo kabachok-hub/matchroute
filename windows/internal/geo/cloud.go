@@ -58,6 +58,17 @@ func (r CloudRegion) CountryCode() string {
 	return regionalNames[r.Region].country
 }
 
+// IsEurope reports whether a known cloud allocation belongs to a European region.
+func (r CloudRegion) IsEurope() bool {
+	return strings.HasPrefix(r.Region, "eu-") || strings.HasPrefix(r.Region, "europe-") || strings.HasPrefix(r.Region, "eusc-")
+}
+
+// IsNonEurope reports whether the address belongs to a known cloud region outside Europe
+// (for example ap-northeast-1, me-south-1, us-east-1, sa-east-1, ap-southeast-2).
+func (r CloudRegion) IsNonEurope() bool {
+	return r.Provider != "" && r.Region != "" && !r.IsEurope()
+}
+
 func (r CloudRegion) DisplayLabel() string {
 	if name, ok := regionalNames[r.Region]; ok {
 		r.Region = name.name

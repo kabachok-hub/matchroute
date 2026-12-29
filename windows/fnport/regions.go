@@ -78,6 +78,18 @@ func regionCode(v string) string {
 	return c
 }
 
+// preferredGameRegion picks the player's most reliable recent Fortnite matchmaking region.
+// Prefer UserRegion and BestRegion over PartyRegion so a stale/default party label does not
+// override the region the player actually selected (for example ASIA / TOK).
+func preferredGameRegion(info support.RegionInfo) string {
+	for _, code := range []string{info.UserRegion, info.BestRegion, info.PartyRegion} {
+		if code != "" && code != "AUTO" && support.RegionName(code) != "" {
+			return code
+		}
+	}
+	return "EU"
+}
+
 func (r regionLog) current(now time.Time) support.RegionInfo {
 	info := r.info
 	if now.Sub(r.bestAt) > 15*time.Minute {

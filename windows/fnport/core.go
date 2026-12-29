@@ -111,6 +111,7 @@ type controller struct {
 	lastSelection       *support.Selection
 	lastRelayOut        int64
 	lastRelayIn         int64
+	lastRegions         regionLog
 	lastSkippedConflict string
 	fortniteRoutes      fortniteRoutes
 	applyMu        sync.Mutex           // serializes settings changes and engine lifecycle
@@ -571,13 +572,14 @@ func (c *controller) startLocked() {
 		c.health.route = "автоподбор"
 	}
 	started := c.since
+	initialRegion := preferredGameRegion(c.lastRegions.current(started))
 	c.watchCursor = matchLogCursor{}
 	c.support.registration = matchRegistration{}
 	c.support.lastPhase = returnedMatch
 	c.support.record(started, c.match, c.health, c.content)
 	c.mu.Unlock()
 	if e.trial != nil {
-		go e.selectGame(life, set)
+		go e.selectGame(life, set, initialRegion)
 	}
 	go c.watchMatch(e, started, stop)
 	go c.watchNetwork(e, set.Adapter, stop)
@@ -656,6 +658,7 @@ func (c *controller) stopIfLocked(allowed func() bool) bool {
 	close(ticker)
 
 	c.mu.Lock()
+	c.lastRegions = c.watchCursor.regions
 	if e.trial != nil {
 		c.lastRelayOut = e.trial.sent.Load()
 		c.lastRelayIn = e.trial.received.Load()

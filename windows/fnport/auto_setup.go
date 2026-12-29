@@ -1502,6 +1502,27 @@ func decideAutoSetupPlan(base settings, directPingMs int, prov *checkResult, dir
 		return res, &next
 	}
 
+	// Case 4b: Partial direct fake passed (40–69%) with Epic reachable directly, and no VPN connected.
+	// Enable the direct game-only route so players can still try matches in one click instead of stopping at "blocked".
+	if directGamePct >= 40 && directSvc.EpicOK && !directSvc.repairAssets && base.Fake != "" {
+		next.Connection.Enabled = false
+		res.Success = true
+		res.ChosenMode = "partial_direct"
+		res.ReadyPct = directGamePct
+		res.NeedsCustomVPN = true
+		whyVPN := "подходящий ВПН не найден"
+		if warpRegErr != nil {
+			whyVPN = "не удалось получить ключ WARP"
+		} else if vpnBest != nil && vpnBest.ConnectErr != "" {
+			whyVPN = vpnBest.ConnectErr
+		}
+		res.SummaryLines = append(res.SummaryLines, "ВПН для сервисов не подключился: "+whyVPN+".")
+		res.SummaryLines = append(res.SummaryLines, fmt.Sprintf("Включён игровой режим вне ВПН MatchRoute (%s).", fakeDesc))
+		res.Headline = "Игра напрямую включена · часть сайтов недоступна"
+		res.ActionHint = "Пробуйте вход в матч на прямом маршруте. Для YouTube, Discord или если не пустит в матч — добавьте ключ VLESS, Hysteria 2 или AmneziaWG в «Подключениях»."
+		return res, &next
+	}
+
 	// Case 5: Neither direct game nor any VPN passed.
 	res.Success = false
 	res.ChosenMode = "blocked"
